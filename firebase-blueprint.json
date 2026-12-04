@@ -1,0 +1,1220 @@
+{
+  "entities": {
+    "UserAuthProfile": {
+      "title": "UserAuthProfile",
+      "description": "Authenticated Firebase Email/Password, Google, or Phone user profile stored privately per UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "description": "User full name",
+          "maxLength": 120
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name alias",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "User email address",
+          "maxLength": 160
+        },
+        "mobileNumber": {
+          "type": "string",
+          "description": "Customer or partner mobile number",
+          "maxLength": 32
+        },
+        "phoneNumber": {
+          "type": "string",
+          "description": "Verified E.164 phone number",
+          "maxLength": 32
+        },
+        "country": {
+          "type": "string",
+          "description": "Account country name (e.g. UAE)",
+          "maxLength": 80
+        },
+        "countryCode": {
+          "type": "string",
+          "description": "ISO 2-letter country code (e.g. AE)",
+          "maxLength": 16
+        },
+        "currency": {
+          "type": "string",
+          "description": "Account currency code (e.g. AED)",
+          "maxLength": 16
+        },
+        "role": {
+          "type": "string",
+          "enum": ["customer", "driver", "admin"],
+          "description": "Selected portal role"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected", "blocked"],
+          "description": "Account approval status"
+        },
+        "profileCompleted": {
+          "type": "boolean",
+          "description": "Whether the user has completed required profile fields"
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Profile avatar URL",
+          "maxLength": 2048
+        },
+        "documents": {
+          "type": "object",
+          "description": "Optional KYC document photo URLs keyed by slot name (profile_photo, emirates_id_front, emirates_id_back, passport_photo, driving_license_or_visa, live_selfie)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": ["uid", "role", "updatedAt"]
+    },
+    "Booking": {
+      "title": "Booking",
+      "description": "Primary real-time cross-device booking record synced between Customer Mobile and Partner Mobile.",
+      "type": "object",
+      "properties": {
+        "bookingId": {
+          "type": "string",
+          "description": "Unique booking identifier matching document ID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the customer who placed the booking",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "description": "Customer display name",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "partnerId": {
+          "type": "string",
+          "description": "Assigned partner ID matching loggedInPartnerId on Partner Mobile",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partnerUid": {
+          "type": "string",
+          "description": "Optional Firebase Auth UID of assigned partner",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partnerName": {
+          "type": "string",
+          "description": "Assigned partner display name",
+          "maxLength": 80
+        },
+        "serviceId": {
+          "type": "string",
+          "enum": ["mart", "eats", "marketplace", "drive", "homeservices", "spa", "taxi", "delivery"],
+          "description": "Normalized service category ID"
+        },
+        "rawServiceId": {
+          "type": "string",
+          "description": "Specific service sub-identifier",
+          "maxLength": 32
+        },
+        "serviceName": {
+          "type": "string",
+          "description": "Service title or trade name (e.g. AC Service, Plumbing, Spa, Taxi)",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "summary": {
+          "type": "string",
+          "description": "Booking items or visit description",
+          "maxLength": 200
+        },
+        "amount": {
+          "type": "number",
+          "description": "Total booking amount in active currency"
+        },
+        "countryCode": {
+          "type": "string",
+          "description": "ISO country code",
+          "maxLength": 8
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "in_progress", "completed", "cancelled"],
+          "description": "Real-time booking lifecycle status"
+        },
+        "address": {
+          "type": "string",
+          "description": "Service, pickup/dropoff, or delivery location summary",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "date": {
+          "type": "string",
+          "description": "Scheduled booking date",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "time": {
+          "type": "string",
+          "description": "Scheduled booking time",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "payment": {
+          "type": "string",
+          "description": "Payment method selected by customer",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "flowStageIndex": {
+          "type": "integer",
+          "description": "Numeric progression stage index"
+        },
+        "flowStageLabel": {
+          "type": "string",
+          "description": "Human-readable progression stage label",
+          "maxLength": 64
+        },
+        "collectedPaymentType": {
+          "type": "string",
+          "enum": ["CASH", "CARD", "ONLINE"],
+          "description": "Payment collection type chosen by partner on delivery/completion"
+        },
+        "paymentClearStatus": {
+          "type": "string",
+          "enum": ["Pending", "Pending Cash Settlement", "On Hold", "Clear", "Refunded"],
+          "description": "Payment settlement clear status visible to Admin"
+        },
+        "collectedByPartnerName": {
+          "type": "string",
+          "description": "Partner display name who collected payment",
+          "maxLength": 80
+        },
+        "paymentCollectedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp when partner confirmed payment collection",
+          "maxLength": 48
+        },
+        "deliveryOtp": {
+          "type": "string",
+          "description": "4-digit completion verification PIN/OTP",
+          "maxLength": 16
+        },
+        "vehicleType": {
+          "type": "string",
+          "description": "Requested or assigned vehicle category (e.g. bike, car, taxi, pickup1ton)",
+          "maxLength": 48
+        },
+        "vehicleLabel": {
+          "type": "string",
+          "description": "Human-readable vehicle label",
+          "maxLength": 64
+        },
+        "plateNumber": {
+          "type": "string",
+          "description": "Assigned vehicle plate number",
+          "maxLength": 32
+        },
+        "orderCity": {
+          "type": "string",
+          "description": "Order city for same-city matching",
+          "maxLength": 64
+        },
+        "category": {
+          "type": "string",
+          "description": "Service specialization or sub-category",
+          "maxLength": 80
+        },
+        "customerLat": {
+          "type": "number",
+          "description": "Customer pickup/service latitude"
+        },
+        "customerLng": {
+          "type": "number",
+          "description": "Customer pickup/service longitude"
+        },
+        "orderPhoto": {
+          "type": "string",
+          "description": "Primary ordered item/service/vehicle/issue photo URL or bounded data URI shown to the customer",
+          "maxLength": 100000
+        },
+        "customerPhoto": {
+          "type": "string",
+          "description": "Customer profile photo URL or bounded data URI",
+          "maxLength": 100000
+        },
+        "cancelledBy": {
+          "type": "string",
+          "enum": ["customer", "partner", "admin"],
+          "description": "Actor who cancelled the booking"
+        },
+        "cancelReason": {
+          "type": "string",
+          "description": "Short cancellation reason",
+          "maxLength": 160
+        },
+        "customerRating": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "description": "Post-delivery 1-to-5 star customer rating"
+        },
+        "customerReview": {
+          "type": "string",
+          "description": "Optional post-delivery customer review text",
+          "maxLength": 500
+        },
+        "ratedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp when customer submitted rating/review",
+          "maxLength": 48
+        },
+        "fulfillmentType": {
+          "type": "string",
+          "enum": ["delivery", "pickup"],
+          "description": "Delivery by Smart Choice Rider vs Customer Pickup"
+        },
+        "deliveryCharge": {
+          "type": "number",
+          "description": "Calculated rider delivery fee"
+        },
+        "distanceKm": {
+          "type": "number",
+          "description": "Estimated delivery route distance in kilometers"
+        },
+        "assignedRiderId": {
+          "type": "string",
+          "description": "Assigned Delivery Boy rider identifier",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "assignedRiderName": {
+          "type": "string",
+          "description": "Assigned Delivery Boy rider display name",
+          "maxLength": 80
+        },
+        "assignedRiderMobile": {
+          "type": "string",
+          "description": "Assigned Delivery Boy rider contact number",
+          "maxLength": 32
+        },
+        "assignedRiderVehicleType": {
+          "type": "string",
+          "description": "Assigned Delivery Boy rider vehicle type",
+          "maxLength": 40
+        },
+        "assignedRiderPlateNumber": {
+          "type": "string",
+          "description": "Assigned Delivery Boy rider plate number",
+          "maxLength": 32
+        },
+        "deliveryDispatchStatus": {
+          "type": "string",
+          "description": "Delivery dispatch stage",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": [
+        "bookingId",
+        "customerId",
+        "customerName",
+        "partnerId",
+        "serviceName",
+        "status",
+        "address",
+        "date",
+        "time",
+        "payment",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PartnerDirectoryEntry": {
+      "title": "PartnerDirectoryEntry",
+      "description": "Non-PII live partner availability entry shared across devices for booking assignment.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Canonical partnerId matching Firebase UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partnerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the partner",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "serviceId": {
+          "type": "string",
+          "enum": ["mart", "eats", "marketplace", "drive", "homeservices", "spa", "taxi", "delivery"],
+          "description": "Service operated by partner"
+        },
+        "name": {
+          "type": "string",
+          "description": "Partner display name",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "businessName": {
+          "type": "string",
+          "description": "Business or shop display name",
+          "maxLength": 100
+        },
+        "countryCode": {
+          "type": "string",
+          "description": "ISO country code",
+          "maxLength": 8
+        },
+        "city": {
+          "type": "string",
+          "description": "City name",
+          "maxLength": 64
+        },
+        "area": {
+          "type": "string",
+          "description": "District or coverage area",
+          "maxLength": 120
+        },
+        "specialty": {
+          "type": "string",
+          "description": "Trade skill, cuisine, or vehicle category",
+          "maxLength": 100
+        },
+        "vehicleType": {
+          "type": "string",
+          "description": "Registered partner vehicle type for strict ride/delivery matching",
+          "maxLength": 48
+        },
+        "isOnline": {
+          "type": "boolean",
+          "description": "Live online availability flag"
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected", "cancelled", "more_docs_requested", "blocked", "suspended"],
+          "description": "Partner approval state"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "partnerUid",
+        "serviceId",
+        "name",
+        "countryCode",
+        "isOnline",
+        "approvalStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ServiceOrder": {
+      "title": "ServiceOrder",
+      "description": "Cross-device non-PII service booking and status record synced between customer and partner.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique booking or order identifier",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "serviceId": {
+          "type": "string",
+          "enum": ["mart", "eats", "marketplace", "drive", "homeservices", "spa", "taxi", "delivery"],
+          "description": "Primary platform service category"
+        },
+        "rawServiceId": {
+          "type": "string",
+          "description": "Specific service card identifier",
+          "maxLength": 32
+        },
+        "customerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the customer who placed the order",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "description": "Customer display name without phone/email PII",
+          "maxLength": 80
+        },
+        "areaShort": {
+          "type": "string",
+          "description": "District or city summary label",
+          "maxLength": 120
+        },
+        "summary": {
+          "type": "string",
+          "description": "Service and sub-service description",
+          "maxLength": 200
+        },
+        "amount": {
+          "type": "number",
+          "description": "Total booking amount in base currency"
+        },
+        "countryCode": {
+          "type": "string",
+          "description": "ISO country code",
+          "maxLength": 8
+        },
+        "vehicleType": {
+          "type": "string",
+          "description": "Requested vehicle type",
+          "maxLength": 48
+        },
+        "orderCity": {
+          "type": "string",
+          "description": "Order city",
+          "maxLength": 64
+        },
+        "category": {
+          "type": "string",
+          "description": "Service trade skill or sub-category",
+          "maxLength": 80
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Payment method label",
+          "maxLength": 32
+        },
+        "bookingStatus": {
+          "type": "string",
+          "enum": ["pending", "accepted", "in_progress", "completed", "cancelled"],
+          "description": "Live booking lifecycle status"
+        },
+        "flowStageIndex": {
+          "type": "integer",
+          "description": "Numeric flow progression stage"
+        },
+        "flowStageLabel": {
+          "type": "string",
+          "description": "Human-readable flow progression stage",
+          "maxLength": 64
+        },
+        "partnerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the accepting partner",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partnerId": {
+          "type": "string",
+          "description": "Partner directory identifier",
+          "maxLength": 128
+        },
+        "partnerName": {
+          "type": "string",
+          "description": "Assigned or accepting partner display name",
+          "maxLength": 80
+        },
+        "scheduledDate": {
+          "type": "string",
+          "description": "Requested booking date",
+          "maxLength": 32
+        },
+        "scheduledTime": {
+          "type": "string",
+          "description": "Requested booking time",
+          "maxLength": 32
+        },
+        "cancelledBy": {
+          "type": "string",
+          "enum": ["customer", "partner", "admin"],
+          "description": "Actor who cancelled the booking"
+        },
+        "cancelReason": {
+          "type": "string",
+          "description": "Short reason for cancellation",
+          "maxLength": 160
+        },
+        "customerRating": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "description": "Post-delivery 1-to-5 star customer rating"
+        },
+        "customerReview": {
+          "type": "string",
+          "description": "Optional post-delivery customer review text",
+          "maxLength": 500
+        },
+        "ratedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp when customer submitted rating/review",
+          "maxLength": 48
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "serviceId",
+        "customerUid",
+        "customerName",
+        "summary",
+        "amount",
+        "countryCode",
+        "paymentMethod",
+        "bookingStatus",
+        "flowStageIndex",
+        "flowStageLabel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PartnerRegistration": {
+      "title": "PartnerRegistration",
+      "description": "First-time partner onboarding request awaiting Admin Accept, Reject, or Cancel decision.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique partner registration ID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partnerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the partner applicant",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "serviceId": {
+          "type": "string",
+          "enum": ["mart", "eats", "marketplace", "drive", "homeservices", "spa", "taxi", "delivery"],
+          "description": "Normalized service category"
+        },
+        "rawServiceId": {
+          "type": "string",
+          "description": "Specific service card ID",
+          "maxLength": 32
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Partner display name",
+          "maxLength": 80
+        },
+        "businessName": {
+          "type": "string",
+          "description": "Optional business or salon name",
+          "maxLength": 100
+        },
+        "countryCode": {
+          "type": "string",
+          "description": "ISO country code",
+          "maxLength": 8
+        },
+        "city": {
+          "type": "string",
+          "description": "City name",
+          "maxLength": 64
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected", "cancelled", "more_docs_requested", "blocked", "suspended"],
+          "description": "Admin approval workflow status"
+        },
+        "rejectReason": {
+          "type": "string",
+          "description": "Reason provided by Admin if rejected or cancelled",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "partnerUid",
+        "serviceId",
+        "displayName",
+        "countryCode",
+        "approvalStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PartnerDocumentPhoto": {
+      "title": "PartnerDocumentPhoto",
+      "description": "Uploaded partner KYC / vehicle / shop document photo stored in Firebase Storage at partners/{partnerId}/{service}/{documentName} and indexed in Firestore partners/{partnerId}/documents/{docKey}.",
+      "type": "object",
+      "properties": {
+        "docKey": {
+          "type": "string",
+          "description": "Canonical document slot identifier matching document ID",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentName": {
+          "type": "string",
+          "description": "Storage filename such as driving_license_front.jpg",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-readable document label displayed to Admin and Partner",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "serviceId": {
+          "type": "string",
+          "enum": ["mart", "eats", "marketplace", "drive", "homeservices", "spa", "taxi", "delivery", "customer"],
+          "description": "Partner or customer KYC service category"
+        },
+        "partnerId": {
+          "type": "string",
+          "description": "Canonical Partner ID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partnerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the partner owner",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storagePath": {
+          "type": "string",
+          "description": "Firebase Storage path partners/{partnerId}/{service}/{documentName}",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "downloadUrl": {
+          "type": "string",
+          "description": "Firebase Storage download HTTPS URL",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Admin verification decision for this individual document photo"
+        },
+        "rejectReason": {
+          "type": "string",
+          "description": "Optional reason when Admin rejects this document photo",
+          "maxLength": 200
+        },
+        "reviewedAt": {
+          "type": "string",
+          "description": "ISO timestamp when Admin approved or rejected this document",
+          "maxLength": 48
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": [
+        "docKey",
+        "documentName",
+        "label",
+        "serviceId",
+        "partnerId",
+        "partnerUid",
+        "storagePath",
+        "downloadUrl",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeliverySettings": {
+      "title": "DeliverySettings",
+      "description": "Admin delivery charge, incentive, penalty, geofence, and SOS parameters (commission rates are isolated in an admin-only document).",
+      "type": "object",
+      "properties": {
+        "baseFare": { "type": "number", "description": "Delivery base fare" },
+        "perKmRate": { "type": "number", "description": "Per KM rate" },
+        "minCharge": { "type": "number", "description": "Minimum delivery fee" },
+        "maxCharge": { "type": "number", "description": "Maximum delivery fee" },
+        "cashLimit": { "type": "number", "description": "Rider company due auto-block threshold" },
+        "emergencyPhone": { "type": "string", "maxLength": 32, "description": "Admin emergency hotline number" },
+        "geofenceRadiusMeters": { "type": "number", "description": "Pickup/Delivery GPS geofence radius limit in meters" },
+        "rejectOrderFine": { "type": "number", "description": "Fine deducted when rider rejects an assigned order" },
+        "cancelAcceptedOrderFine": { "type": "number", "description": "Fine deducted when rider cancels an accepted order" },
+        "lateDeliveryFine": { "type": "number", "description": "Fine deducted for late delivery beyond threshold" },
+        "lateThresholdMinutes": { "type": "integer", "description": "Minutes after which a delivery is marked late" },
+        "dailyTargetOrders": { "type": "integer", "description": "Daily completed order target for daily bonus" },
+        "dailyTargetBonus": { "type": "number", "description": "Bonus amount for completing daily target orders" },
+        "weeklyTargetOrders": { "type": "integer", "description": "Weekly completed order target for weekly bonus" },
+        "weeklyTargetBonus": { "type": "number", "description": "Bonus amount for completing weekly target orders" },
+        "nightRainBonusPerOrder": { "type": "number", "description": "Extra per-order bonus during 10 PM-2 AM or Rain Mode" },
+        "rainModeActive": { "type": "boolean", "description": "Admin toggle enabling rain surge bonus per order" },
+        "weekendBonusPerOrder": { "type": "number", "description": "Extra per-order bonus on Saturday and Sunday" },
+        "lowRatingThreshold": { "type": "number", "description": "Average star rating threshold triggering Low Rated Rider warning" },
+        "batchEnabled": { "type": "boolean", "description": "Admin toggle enabling multi-order Batch Delivery" },
+        "maxBatchOrders": { "type": "integer", "description": "Maximum orders per Delivery Boy batch (e.g., 2, 3, or 4)" },
+        "maxBatchDistanceKm": { "type": "number", "description": "Maximum distance in KM between batched orders" },
+        "commissionType": { "type": "string", "enum": ["percentage", "fixed"] },
+        "commissionValue": { "type": "number", "description": "Admin-only hidden commission rate" },
+        "updatedAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["updatedAt"]
+    },
+    "DeliveryRider": {
+      "title": "DeliveryRider",
+      "description": "Delivery Boy live availability, GPS coordinates, rating summary, and auto-block status scoped to owner UID or Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 80 },
+        "idNumber": { "type": "string", "maxLength": 64 },
+        "mobile": { "type": "string", "maxLength": 32 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "city": { "type": "string", "maxLength": 64 },
+        "area": { "type": "string", "maxLength": 120 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "vehicleType": { "type": "string", "maxLength": 48 },
+        "isOnline": { "type": "boolean" },
+        "approvalStatus": { "type": "string", "enum": ["approved", "pending", "rejected", "blocked"] },
+        "isAutoBlocked": { "type": "boolean" },
+        "averageRating": { "type": "number", "description": "Average customer rating from 1 to 5 stars" },
+        "ratingCount": { "type": "integer", "description": "Total number of customer ratings received" },
+        "updatedAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["riderUid", "updatedAt"]
+    },
+    "DeliveryWallet": {
+      "title": "DeliveryWallet",
+      "description": "Delivery Boy real-time wallet tracking Cash in Hand, My Earning, Bonus, Penalties, and Company Due.",
+      "type": "object",
+      "properties": {
+        "riderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderName": { "type": "string", "maxLength": 80 },
+        "riderIdNumber": { "type": "string", "maxLength": 64 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "cashInHand": { "type": "number" },
+        "totalCashCollected": { "type": "number" },
+        "myEarning": { "type": "number" },
+        "totalBonus": { "type": "number" },
+        "totalPenalties": { "type": "number" },
+        "cardEarnings": { "type": "number" },
+        "companyDue": { "type": "number" },
+        "totalPaidToCompany": { "type": "number" },
+        "totalAdjustedFromCard": { "type": "number" },
+        "lastAutoAdjustAmount": { "type": "number" },
+        "lastAutoAdjustAtIso": { "type": "string", "maxLength": 48 },
+        "lastAutoAdjustMessage": { "type": "string", "maxLength": 160 },
+        "isBlocked": { "type": "boolean" },
+        "updatedAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["riderId", "riderUid", "companyDue", "isBlocked", "updatedAt"]
+    },
+    "DeliveryCashLedgerEntry": {
+      "title": "DeliveryCashLedgerEntry",
+      "description": "Immutable cash collection and settlement audit ledger entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderName": { "type": "string", "maxLength": 80 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "sourceServiceId": { "type": "string", "enum": ["eats", "mart", "marketplace"] },
+        "type": { "type": "string", "enum": ["cash_collected", "card_earning", "card_auto_adjust", "bank_deposit_approved", "office_cash_drop", "bonus_earned", "penalty_fine"] },
+        "cashAmount": { "type": "number" },
+        "riderEarning": { "type": "number" },
+        "companyDueDelta": { "type": "number" },
+        "adjustedAmount": { "type": "number" },
+        "paymentMethod": { "type": "string", "maxLength": 40 },
+        "receiptPhotoUrl": { "type": "string", "maxLength": 200000 },
+        "note": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "maxLength": 48 },
+        "createdAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "riderId", "riderUid", "type", "cashAmount", "companyDueDelta", "paymentMethod", "updatedAt"]
+    },
+    "DeliveryDepositReceipt": {
+      "title": "DeliveryDepositReceipt",
+      "description": "Rider bank transfer / cash deposit receipt uploaded for Admin approval.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderName": { "type": "string", "maxLength": 80 },
+        "riderIdNumber": { "type": "string", "maxLength": 64 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["Bank Transfer", "Cash Deposit"] },
+        "bankAccountId": { "type": "string", "maxLength": 128 },
+        "bankAccountLabel": { "type": "string", "maxLength": 160 },
+        "receiptPhotoUrl": { "type": "string", "maxLength": 200000 },
+        "note": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["Pending", "Approved", "Rejected"] },
+        "rejectReason": { "type": "string", "maxLength": 200 },
+        "reviewedBy": { "type": "string", "maxLength": 80 },
+        "reviewedAtIso": { "type": "string", "maxLength": 48 },
+        "createdAt": { "type": "string", "maxLength": 48 },
+        "createdAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["riderUid", "updatedAt"]
+    },
+    "DeliveryDispatchOrder": {
+      "title": "DeliveryDispatchOrder",
+      "description": "Unified EATS, MART, and Marketplace delivery order dispatched to nearest online Rider.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceServiceId": { "type": "string", "enum": ["eats", "mart", "marketplace"] },
+        "storePartnerId": { "type": "string", "maxLength": 128 },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "storeAddress": { "type": "string", "maxLength": 200 },
+        "storeLat": { "type": "number" },
+        "storeLng": { "type": "number" },
+        "customerName": { "type": "string", "maxLength": 80 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "customerAddress": { "type": "string", "maxLength": 200 },
+        "customerLat": { "type": "number" },
+        "customerLng": { "type": "number" },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "vehicleType": { "type": "string", "maxLength": 48 },
+        "summary": { "type": "string", "maxLength": 240 },
+        "orderTotal": { "type": "number" },
+        "deliveryCharge": { "type": "number" },
+        "distanceKm": { "type": "number" },
+        "paymentMethod": { "type": "string", "maxLength": 32 },
+        "isCashOrder": { "type": "boolean" },
+        "assignedRiderId": { "type": "string", "maxLength": 128 },
+        "assignedRiderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "assignedRiderName": { "type": "string", "maxLength": 80 },
+        "assignedRiderMobile": { "type": "string", "maxLength": 32 },
+        "assignedRiderPhoto": { "type": "string", "maxLength": 2048 },
+        "stage": { "type": "string", "enum": ["awaiting_store", "assigned", "picked_up", "out_for_delivery", "delivered", "cancelled"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "picked_up", "out_for_delivery", "delivered", "cancelled"] },
+        "offeredRiderId": { "type": "string", "maxLength": 128 },
+        "offeredRiderUid": { "type": "string", "maxLength": 128 },
+        "offerExpiresAtIso": { "type": "string", "maxLength": 48 },
+        "rejectedRiderIds": { "type": "array", "description": "Up to 50 rider IDs who rejected or timed out on this offer" },
+        "needsAdminManualAssign": { "type": "boolean" },
+        "cashCollectedRecorded": { "type": "boolean" },
+        "cashCollectedAmount": { "type": "number" },
+        "riderEarningAmount": { "type": "number" },
+        "companyDueAdded": { "type": "number" },
+        "cardAdjustedAmount": { "type": "number" },
+        "assignedAtIso": { "type": "string", "maxLength": 48 },
+        "pickedUpAtIso": { "type": "string", "maxLength": 48 },
+        "deliveredAtIso": { "type": "string", "maxLength": 48 },
+        "batchId": { "type": "string", "maxLength": 128 },
+        "batchSequence": { "type": "integer" },
+        "createdAt": { "type": "string", "maxLength": 48 },
+        "createdAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "sourceServiceId", "assignedRiderUid", "stage", "updatedAt"]
+    },
+    "DeliverySosAlert": {
+      "title": "DeliverySosAlert",
+      "description": "Emergency SOS alert triggered by a Delivery Boy with live GPS coordinates and reason.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderName": { "type": "string", "maxLength": 80 },
+        "riderIdNumber": { "type": "string", "maxLength": 64 },
+        "riderMobile": { "type": "string", "maxLength": 32 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "address": { "type": "string", "maxLength": 200 },
+        "reason": { "type": "string", "enum": ["Accident", "Robbery", "Bike Breakdown", "Medical", "Other"] },
+        "note": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["Pending", "Resolved"] },
+        "resolvedBy": { "type": "string", "maxLength": 80 },
+        "resolvedAtIso": { "type": "string", "maxLength": 48 },
+        "createdAt": { "type": "string", "maxLength": 48 },
+        "createdAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "riderId", "riderUid", "riderName", "lat", "lng", "reason", "status", "updatedAt"]
+    },
+    "DeliveryAccidentReport": {
+      "title": "DeliveryAccidentReport",
+      "description": "Accident and insurance claim report submitted by a Delivery Boy with up to 4 photos and GPS coordinates.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderName": { "type": "string", "maxLength": 80 },
+        "riderIdNumber": { "type": "string", "maxLength": 64 },
+        "riderMobile": { "type": "string", "maxLength": 32 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "locationText": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 500 },
+        "photos": { "type": "array", "description": "Up to 4 accident photo URLs or compressed data URIs" },
+        "status": { "type": "string", "enum": ["Pending", "Helped", "Insurance Claimed"] },
+        "insuranceClaimAmount": { "type": "number" },
+        "adminNotes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "maxLength": 48 },
+        "createdAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "riderId", "riderUid", "riderName", "description", "photos", "status", "insuranceClaimAmount", "updatedAt"]
+    },
+    "DeliveryShiftLog": {
+      "title": "DeliveryShiftLog",
+      "description": "Date-wise duty tracking log recording rider Online/Offline time, Duty Hours, KM driven, and Completed Orders.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderName": { "type": "string", "maxLength": 80 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "dateKey": { "type": "string", "maxLength": 16 },
+        "onlineTimeIso": { "type": "string", "maxLength": 48 },
+        "offlineTimeIso": { "type": "string", "maxLength": 48 },
+        "totalDutySeconds": { "type": "integer" },
+        "totalKm": { "type": "number" },
+        "totalOrders": { "type": "integer" },
+        "updatedAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "riderId", "riderUid", "dateKey", "totalDutySeconds", "totalKm", "totalOrders", "updatedAt"]
+    },
+    "DeliveryFraudAlert": {
+      "title": "DeliveryFraudAlert",
+      "description": "Fake GPS detection and pickup/delivery geofence violation audit alerts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderName": { "type": "string", "maxLength": 80 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "type": { "type": "string", "enum": ["fake_gps", "pickup_geofence", "delivery_geofence"] },
+        "message": { "type": "string", "maxLength": 240 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "distanceMeters": { "type": "integer" },
+        "createdAt": { "type": "string", "maxLength": 48 },
+        "createdAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "riderId", "riderUid", "type", "message", "updatedAt"]
+    },
+    "DeliveryBatch": {
+      "title": "DeliveryBatch",
+      "description": "Multi-order Batch Delivery group assigned to a single Delivery Boy with computed Smart Route totals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderName": { "type": "string", "maxLength": 80 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "orderIds": { "type": "array", "description": "Ordered list of dispatch order IDs in this batch" },
+        "status": { "type": "string", "enum": ["active", "completed", "cancelled"] },
+        "totalDistanceKm": { "type": "number" },
+        "estimatedMinutes": { "type": "integer" },
+        "totalRiderEarning": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 48 },
+        "createdAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "riderId", "riderUid", "orderIds", "status", "totalDistanceKm", "estimatedMinutes", "totalRiderEarning", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserAuthProfile"
+      },
+      "description": "Owner-only authenticated user metadata synced after real Firebase Phone OTP or Google sign-in."
+    },
+    "/bookings/{bookingId}": {
+      "schema": {
+        "$ref": "#/entities/Booking"
+      },
+      "description": "Primary real-time cross-device bookings collection listened to by Partner App via onSnapshot(where partnerId == loggedInPartnerId AND status == 'pending')."
+    },
+    "/partners/{partnerId}": {
+      "schema": {
+        "$ref": "#/entities/PartnerDirectoryEntry"
+      },
+      "description": "Live non-PII partner availability directory synced across devices for assigning customer bookings."
+    },
+    "/partners/{partnerId}/documents/{docKey}": {
+      "schema": {
+        "$ref": "#/entities/PartnerDocumentPhoto"
+      },
+      "description": "Uploaded partner KYC, vehicle, and business document photo URLs linked from Firebase Storage."
+    },
+    "/service_orders/{orderId}": {
+      "schema": {
+        "$ref": "#/entities/ServiceOrder"
+      },
+      "description": "Legacy service bookings mirror synced for backward compatibility."
+    },
+    "/partner_registrations/{partnerId}": {
+      "schema": {
+        "$ref": "#/entities/PartnerRegistration"
+      },
+      "description": "Partner account creation requests synced for Admin Accept, Reject, or Cancel review."
+    },
+    "/delivery_settings/{settingId}": {
+      "schema": {
+        "$ref": "#/entities/DeliverySettings"
+      },
+      "description": "Public delivery charge parameters at /global and Admin-only hidden commission parameters at /commission."
+    },
+    "/delivery_riders/{riderId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryRider"
+      },
+      "description": "Delivery Boy profiles, online status, live coordinates, and auto-block flags scoped to riderUid or Admin."
+    },
+    "/delivery_wallets/{riderId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryWallet"
+      },
+      "description": "Delivery Boy cash-in-hand, earnings, and company due ledger scoped to riderUid or Admin."
+    },
+    "/delivery_cash_ledger/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryCashLedgerEntry"
+      },
+      "description": "Delivery Boy cash collection, card auto-adjust, bank deposit approval, and office cash drop history."
+    },
+    "/delivery_deposit_receipts/{receiptId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryDepositReceipt"
+      },
+      "description": "Rider deposit receipt uploads awaiting Admin approval."
+    },
+    "/delivery_dispatch_orders/{orderId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryDispatchOrder"
+      },
+      "description": "EATS, MART, and Marketplace orders assigned to Smart Choice Delivery Boys."
+    },
+    "/delivery_sos_alerts/{alertId}": {
+      "schema": {
+        "$ref": "#/entities/DeliverySosAlert"
+      },
+      "description": "Emergency SOS alerts sent by Delivery Boys with live GPS location and reason."
+    },
+    "/delivery_accident_reports/{reportId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryAccidentReport"
+      },
+      "description": "Accident and insurance claim reports submitted by Delivery Boys."
+    },
+    "/delivery_shift_logs/{shiftId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryShiftLog"
+      },
+      "description": "Date-wise duty shift hours, KM driven, and orders completed per rider."
+    },
+    "/delivery_fraud_alerts/{alertId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryFraudAlert"
+      },
+      "description": "Fake GPS and pickup/delivery geofence violation audit alerts."
+    },
+    "/delivery_batches/{batchId}": {
+      "schema": {
+        "$ref": "#/entities/DeliveryBatch"
+      },
+      "description": "Real-time Batch Delivery order groups & Smart Route metrics per Rider."
+    }
+  }
+}

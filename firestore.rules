@@ -1,0 +1,1413 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && (
+        (request.auth.token.phone_number is string && request.auth.token.phone_number.size() > 0) ||
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'password'
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email == 'saminaqueen36@gmail.com' && request.auth.token.email_verified == true) ||
+        (request.auth.token.email == 'muhammadfaisalshahzad4@gmail.com' && request.auth.token.email_verified == true) ||
+        (request.auth.token.email == 'daralbathaa@gmail.com' && request.auth.token.email_verified == true) ||
+        (request.auth.token.email == 'smartchoiceservice1@gmail.com' && request.auth.token.email_verified == true)
+      );
+    }
+
+    function isRegisteredPartner() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'driver';
+    }
+
+    function isValidDocumentsMap(docs) {
+      return docs is map
+        && docs.size() <= 20
+        && docs.keys().hasOnly([
+          'profile_photo', 'emirates_id_front', 'emirates_id_back',
+          'passport_photo', 'driving_license_or_visa', 'live_selfie',
+          'selfie_with_id', 'driving_license_front', 'driving_license_back',
+          'profilePhoto', 'idFrontPhoto', 'idBackPhoto',
+          'passportPhoto', 'drivingLicenseOrVisaPhoto', 'selfiePhoto'
+        ])
+        && (!('profile_photo' in docs) || (docs.profile_photo is string && docs.profile_photo.size() <= 2048))
+        && (!('emirates_id_front' in docs) || (docs.emirates_id_front is string && docs.emirates_id_front.size() <= 2048))
+        && (!('emirates_id_back' in docs) || (docs.emirates_id_back is string && docs.emirates_id_back.size() <= 2048))
+        && (!('passport_photo' in docs) || (docs.passport_photo is string && docs.passport_photo.size() <= 2048))
+        && (!('driving_license_or_visa' in docs) || (docs.driving_license_or_visa is string && docs.driving_license_or_visa.size() <= 2048))
+        && (!('live_selfie' in docs) || (docs.live_selfie is string && docs.live_selfie.size() <= 2048))
+        && (!('selfie_with_id' in docs) || (docs.selfie_with_id is string && docs.selfie_with_id.size() <= 2048))
+        && (!('driving_license_front' in docs) || (docs.driving_license_front is string && docs.driving_license_front.size() <= 2048))
+        && (!('driving_license_back' in docs) || (docs.driving_license_back is string && docs.driving_license_back.size() <= 2048))
+        && (!('profilePhoto' in docs) || (docs.profilePhoto is string && docs.profilePhoto.size() <= 2048))
+        && (!('idFrontPhoto' in docs) || (docs.idFrontPhoto is string && docs.idFrontPhoto.size() <= 2048))
+        && (!('idBackPhoto' in docs) || (docs.idBackPhoto is string && docs.idBackPhoto.size() <= 2048))
+        && (!('passportPhoto' in docs) || (docs.passportPhoto is string && docs.passportPhoto.size() <= 2048))
+        && (!('drivingLicenseOrVisaPhoto' in docs) || (docs.drivingLicenseOrVisaPhoto is string && docs.drivingLicenseOrVisaPhoto.size() <= 2048))
+        && (!('selfiePhoto' in docs) || (docs.selfiePhoto is string && docs.selfiePhoto.size() <= 2048));
+    }
+
+    function isValidUserAuthProfile(data) {
+      return data.keys().hasAll(['uid', 'role', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'fullName', 'name', 'email', 'mobileNumber', 'phoneNumber',
+          'country', 'countryCode', 'currency', 'role', 'status',
+          'profileCompleted', 'photoUrl', 'documents', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.role is string
+        && data.role in ['customer', 'driver', 'admin']
+        && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 120))
+        && (!('name' in data) || (data.name is string && data.name.size() <= 120))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('mobileNumber' in data) || (data.mobileNumber is string && data.mobileNumber.size() <= 32))
+        && (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32))
+        && (!('country' in data) || (data.country is string && data.country.size() <= 80))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 16))
+        && (!('currency' in data) || (data.currency is string && data.currency.size() <= 16))
+        && (!('status' in data) || (data.status is string && data.status in ['pending', 'approved', 'rejected', 'blocked']))
+        && (!('profileCompleted' in data) || data.profileCompleted is bool)
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 2048))
+        && (!('documents' in data) || isValidDocumentsMap(data.documents))
+        && (!('createdAt' in data) || data.createdAt is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBooking(data) {
+      return data.keys().hasAll([
+          'bookingId', 'customerId', 'customerName', 'partnerId',
+          'serviceName', 'status', 'address', 'date', 'time', 'payment',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bookingId', 'customerId', 'customerName', 'partnerId',
+          'partnerUid', 'partnerName', 'serviceId', 'rawServiceId',
+          'serviceName', 'summary', 'amount', 'countryCode', 'status',
+          'address', 'date', 'time', 'payment', 'flowStageIndex',
+          'flowStageLabel', 'collectedPaymentType', 'paymentClearStatus',
+          'collectedByPartnerName', 'paymentCollectedAtIso',
+          'deliveryOtp', 'vehicleType', 'vehicleLabel', 'plateNumber',
+          'orderCity', 'category', 'customerLat', 'customerLng',
+          'orderPhoto', 'customerPhoto',
+          'cancelledBy', 'cancelReason',
+          'customerRating', 'customerReview', 'ratedAtIso',
+          'fulfillmentType', 'deliveryCharge', 'distanceKm',
+          'assignedRiderId', 'assignedRiderName', 'assignedRiderMobile',
+          'assignedRiderVehicleType', 'assignedRiderPlateNumber', 'deliveryDispatchStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && data.bookingId is string
+        && isValidId(data.bookingId)
+        && data.customerId is string
+        && isValidId(data.customerId)
+        && data.customerName is string
+        && data.customerName.size() >= 1 && data.customerName.size() <= 80
+        && data.partnerId is string
+        && isValidId(data.partnerId)
+        && (!('partnerUid' in data) || (data.partnerUid is string && isValidId(data.partnerUid)))
+        && (!('partnerName' in data) || (data.partnerName is string && data.partnerName.size() <= 80))
+        && (!('serviceId' in data) || (data.serviceId is string && data.serviceId in ['mart', 'eats', 'marketplace', 'drive', 'homeservices', 'spa', 'taxi', 'delivery']))
+        && (!('rawServiceId' in data) || (data.rawServiceId is string && data.rawServiceId.size() <= 32))
+        && data.serviceName is string
+        && data.serviceName.size() >= 1 && data.serviceName.size() <= 100
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 200))
+        && (!('amount' in data) || ((data.amount is int || data.amount is float) && data.amount >= 0 && data.amount <= 1000000))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() >= 2 && data.countryCode.size() <= 8))
+        && data.status is string
+        && data.status in ['pending', 'accepted', 'in_progress', 'completed', 'cancelled']
+        && data.address is string
+        && data.address.size() >= 1 && data.address.size() <= 200
+        && data.date is string
+        && data.date.size() >= 1 && data.date.size() <= 32
+        && data.time is string
+        && data.time.size() >= 1 && data.time.size() <= 32
+        && data.payment is string
+        && data.payment.size() >= 1 && data.payment.size() <= 32
+        && (!('flowStageIndex' in data) || (data.flowStageIndex is int && data.flowStageIndex >= 0 && data.flowStageIndex <= 10))
+        && (!('flowStageLabel' in data) || (data.flowStageLabel is string && data.flowStageLabel.size() >= 1 && data.flowStageLabel.size() <= 64))
+        && (!('collectedPaymentType' in data) || (data.collectedPaymentType is string && data.collectedPaymentType in ['CASH', 'CARD', 'ONLINE']))
+        && (!('paymentClearStatus' in data) || (data.paymentClearStatus is string && data.paymentClearStatus in ['Pending', 'Pending Cash Settlement', 'On Hold', 'Clear', 'Refunded']))
+        && (!('collectedByPartnerName' in data) || (data.collectedByPartnerName is string && data.collectedByPartnerName.size() <= 80))
+        && (!('paymentCollectedAtIso' in data) || (data.paymentCollectedAtIso is string && data.paymentCollectedAtIso.size() <= 48))
+        && (!('deliveryOtp' in data) || (data.deliveryOtp is string && data.deliveryOtp.size() <= 16))
+        && (!('vehicleType' in data) || (data.vehicleType is string && data.vehicleType.size() <= 48))
+        && (!('vehicleLabel' in data) || (data.vehicleLabel is string && data.vehicleLabel.size() <= 64))
+        && (!('plateNumber' in data) || (data.plateNumber is string && data.plateNumber.size() <= 32))
+        && (!('orderCity' in data) || (data.orderCity is string && data.orderCity.size() <= 64))
+        && (!('category' in data) || (data.category is string && data.category.size() <= 80))
+        && (!('customerLat' in data) || (data.customerLat is int || data.customerLat is float))
+        && (!('customerLng' in data) || (data.customerLng is int || data.customerLng is float))
+        && (!('orderPhoto' in data) || (data.orderPhoto is string && data.orderPhoto.size() <= 100000))
+        && (!('customerPhoto' in data) || (data.customerPhoto is string && data.customerPhoto.size() <= 100000))
+        && (!('cancelledBy' in data) || (data.cancelledBy is string && data.cancelledBy in ['customer', 'partner', 'admin']))
+        && (!('cancelReason' in data) || (data.cancelReason is string && data.cancelReason.size() <= 160))
+        && (!('customerRating' in data) || (data.customerRating is int && data.customerRating >= 1 && data.customerRating <= 5))
+        && (!('customerReview' in data) || (data.customerReview is string && data.customerReview.size() <= 500))
+        && (!('ratedAtIso' in data) || (data.ratedAtIso is string && data.ratedAtIso.size() <= 48))
+        && (!('fulfillmentType' in data) || (data.fulfillmentType is string && data.fulfillmentType in ['delivery', 'pickup']))
+        && (!('deliveryCharge' in data) || ((data.deliveryCharge is int || data.deliveryCharge is float) && data.deliveryCharge >= 0 && data.deliveryCharge <= 50000))
+        && (!('distanceKm' in data) || ((data.distanceKm is int || data.distanceKm is float) && data.distanceKm >= 0 && data.distanceKm <= 5000))
+        && (!('assignedRiderId' in data) || (data.assignedRiderId is string && data.assignedRiderId.size() <= 128))
+        && (!('assignedRiderName' in data) || (data.assignedRiderName is string && data.assignedRiderName.size() <= 80))
+        && (!('assignedRiderMobile' in data) || (data.assignedRiderMobile is string && data.assignedRiderMobile.size() <= 32))
+        && (!('assignedRiderVehicleType' in data) || (data.assignedRiderVehicleType is string && data.assignedRiderVehicleType.size() <= 40))
+        && (!('assignedRiderPlateNumber' in data) || (data.assignedRiderPlateNumber is string && data.assignedRiderPlateNumber.size() <= 32))
+        && (!('deliveryDispatchStatus' in data) || (data.deliveryDispatchStatus is string && data.deliveryDispatchStatus.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPartnerDirectoryEntry(data) {
+      return data.keys().hasAll([
+          'id', 'partnerUid', 'serviceId', 'name',
+          'countryCode', 'isOnline', 'approvalStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'partnerUid', 'serviceId', 'name', 'businessName',
+          'countryCode', 'city', 'area', 'specialty', 'vehicleType',
+          'isOnline', 'approvalStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.partnerUid is string
+        && isValidId(data.partnerUid)
+        && data.serviceId is string
+        && data.serviceId in ['mart', 'eats', 'marketplace', 'drive', 'homeservices', 'spa', 'taxi', 'delivery']
+        && data.name is string
+        && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('businessName' in data) || (data.businessName is string && data.businessName.size() <= 100))
+        && data.countryCode is string
+        && data.countryCode.size() >= 2 && data.countryCode.size() <= 8
+        && (!('city' in data) || (data.city is string && data.city.size() <= 64))
+        && (!('area' in data) || (data.area is string && data.area.size() <= 120))
+        && (!('specialty' in data) || (data.specialty is string && data.specialty.size() <= 100))
+        && (!('vehicleType' in data) || (data.vehicleType is string && data.vehicleType.size() <= 48))
+        && data.isOnline is bool
+        && data.approvalStatus is string
+        && data.approvalStatus in ['pending', 'approved', 'rejected', 'cancelled', 'more_docs_requested', 'blocked', 'suspended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidServiceOrder(data) {
+      return data.keys().hasAll([
+          'id', 'serviceId', 'customerUid', 'customerName', 'summary',
+          'amount', 'countryCode', 'paymentMethod', 'bookingStatus',
+          'flowStageIndex', 'flowStageLabel', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'serviceId', 'rawServiceId', 'customerUid', 'customerName',
+          'areaShort', 'summary', 'amount', 'countryCode', 'vehicleType', 'orderCity', 'category',
+          'paymentMethod', 'bookingStatus', 'flowStageIndex', 'flowStageLabel', 'partnerUid',
+          'partnerId', 'partnerName', 'scheduledDate', 'scheduledTime',
+          'cancelledBy', 'cancelReason',
+          'customerRating', 'customerReview', 'ratedAtIso',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.serviceId is string
+        && data.serviceId in ['mart', 'eats', 'marketplace', 'drive', 'homeservices', 'spa', 'taxi', 'delivery']
+        && (!('rawServiceId' in data) || (data.rawServiceId is string && data.rawServiceId.size() <= 32))
+        && data.customerUid is string
+        && isValidId(data.customerUid)
+        && data.customerName is string
+        && data.customerName.size() >= 1 && data.customerName.size() <= 80
+        && (!('areaShort' in data) || (data.areaShort is string && data.areaShort.size() <= 120))
+        && data.summary is string
+        && data.summary.size() >= 1 && data.summary.size() <= 200
+        && (data.amount is int || data.amount is float)
+        && data.amount >= 0 && data.amount <= 1000000
+        && data.countryCode is string
+        && data.countryCode.size() >= 2 && data.countryCode.size() <= 8
+        && (!('vehicleType' in data) || (data.vehicleType is string && data.vehicleType.size() <= 48))
+        && (!('orderCity' in data) || (data.orderCity is string && data.orderCity.size() <= 64))
+        && (!('category' in data) || (data.category is string && data.category.size() <= 80))
+        && data.paymentMethod is string
+        && data.paymentMethod.size() >= 1 && data.paymentMethod.size() <= 32
+        && data.bookingStatus is string
+        && data.bookingStatus in ['pending', 'accepted', 'in_progress', 'completed', 'cancelled']
+        && data.flowStageIndex is int
+        && data.flowStageIndex >= 0 && data.flowStageIndex <= 10
+        && data.flowStageLabel is string
+        && data.flowStageLabel.size() >= 1 && data.flowStageLabel.size() <= 64
+        && (!('partnerUid' in data) || (data.partnerUid is string && isValidId(data.partnerUid)))
+        && (!('partnerId' in data) || (data.partnerId is string && data.partnerId.size() <= 128))
+        && (!('partnerName' in data) || (data.partnerName is string && data.partnerName.size() <= 80))
+        && (!('scheduledDate' in data) || (data.scheduledDate is string && data.scheduledDate.size() <= 32))
+        && (!('scheduledTime' in data) || (data.scheduledTime is string && data.scheduledTime.size() <= 32))
+        && (!('cancelledBy' in data) || (data.cancelledBy is string && data.cancelledBy in ['customer', 'partner', 'admin']))
+        && (!('cancelReason' in data) || (data.cancelReason is string && data.cancelReason.size() <= 160))
+        && (!('customerRating' in data) || (data.customerRating is int && data.customerRating >= 1 && data.customerRating <= 5))
+        && (!('customerReview' in data) || (data.customerReview is string && data.customerReview.size() <= 500))
+        && (!('ratedAtIso' in data) || (data.ratedAtIso is string && data.ratedAtIso.size() <= 48))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPartnerRegistration(data) {
+      return data.keys().hasAll([
+          'id', 'partnerUid', 'serviceId', 'displayName',
+          'countryCode', 'approvalStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'partnerUid', 'serviceId', 'rawServiceId',
+          'displayName', 'businessName', 'countryCode', 'city',
+          'approvalStatus', 'rejectReason', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.partnerUid is string
+        && isValidId(data.partnerUid)
+        && data.serviceId is string
+        && data.serviceId in ['mart', 'eats', 'marketplace', 'drive', 'homeservices', 'spa', 'taxi', 'delivery']
+        && (!('rawServiceId' in data) || (data.rawServiceId is string && data.rawServiceId.size() <= 32))
+        && data.displayName is string
+        && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && (!('businessName' in data) || (data.businessName is string && data.businessName.size() <= 100))
+        && data.countryCode is string
+        && data.countryCode.size() >= 2 && data.countryCode.size() <= 8
+        && (!('city' in data) || (data.city is string && data.city.size() <= 64))
+        && data.approvalStatus is string
+        && data.approvalStatus in ['pending', 'approved', 'rejected', 'cancelled', 'more_docs_requested', 'blocked', 'suspended']
+        && (!('rejectReason' in data) || (data.rejectReason is string && data.rejectReason.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPartnerDocument(data) {
+      return data.keys().hasAll([
+          'docKey', 'documentName', 'label', 'serviceId',
+          'partnerId', 'partnerUid', 'storagePath', 'downloadUrl',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'docKey', 'documentName', 'label', 'serviceId',
+          'partnerId', 'partnerUid', 'storagePath', 'downloadUrl',
+          'status', 'rejectReason', 'reviewedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.docKey is string
+        && isValidId(data.docKey)
+        && data.docKey.size() <= 64
+        && data.documentName is string
+        && data.documentName.size() >= 1 && data.documentName.size() <= 128
+        && data.label is string
+        && data.label.size() >= 1 && data.label.size() <= 120
+        && data.serviceId is string
+        && data.serviceId in ['mart', 'eats', 'marketplace', 'drive', 'homeservices', 'spa', 'taxi', 'delivery', 'customer']
+        && data.partnerId is string
+        && isValidId(data.partnerId)
+        && data.partnerUid is string
+        && isValidId(data.partnerUid)
+        && data.storagePath is string
+        && data.storagePath.size() >= 1 && data.storagePath.size() <= 300
+        && data.downloadUrl is string
+        && data.downloadUrl.size() >= 1 && data.downloadUrl.size() <= 2048
+        && data.status is string
+        && data.status in ['pending', 'approved', 'rejected']
+        && (!('rejectReason' in data) || (data.rejectReason is string && data.rejectReason.size() <= 200))
+        && (!('reviewedAt' in data) || (data.reviewedAt is string && data.reviewedAt.size() <= 48))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliverySettings(data) {
+      return data.keys().hasAll(['updatedAt'])
+        && data.keys().hasOnly([
+          'baseFare', 'perKmRate', 'minCharge', 'maxCharge', 'cashLimit',
+          'emergencyPhone', 'geofenceRadiusMeters',
+          'rejectOrderFine', 'cancelAcceptedOrderFine', 'lateDeliveryFine', 'lateThresholdMinutes',
+          'dailyTargetOrders', 'dailyTargetBonus', 'weeklyTargetOrders', 'weeklyTargetBonus',
+          'nightRainBonusPerOrder', 'rainModeActive', 'weekendBonusPerOrder', 'lowRatingThreshold',
+          'batchEnabled', 'maxBatchOrders', 'maxBatchDistanceKm',
+          'commissionType', 'commissionValue', 'updatedAtIso', 'updatedAt'
+        ])
+        && (!('baseFare' in data) || ((data.baseFare is int || data.baseFare is float) && data.baseFare >= 0 && data.baseFare <= 5000))
+        && (!('perKmRate' in data) || ((data.perKmRate is int || data.perKmRate is float) && data.perKmRate >= 0 && data.perKmRate <= 1000))
+        && (!('minCharge' in data) || ((data.minCharge is int || data.minCharge is float) && data.minCharge >= 0 && data.minCharge <= 5000))
+        && (!('maxCharge' in data) || ((data.maxCharge is int || data.maxCharge is float) && data.maxCharge >= 0 && data.maxCharge <= 50000))
+        && (!('cashLimit' in data) || ((data.cashLimit is int || data.cashLimit is float) && data.cashLimit >= 0 && data.cashLimit <= 100000))
+        && (!('emergencyPhone' in data) || (data.emergencyPhone is string && data.emergencyPhone.size() <= 32))
+        && (!('geofenceRadiusMeters' in data) || ((data.geofenceRadiusMeters is int || data.geofenceRadiusMeters is float) && data.geofenceRadiusMeters >= 20 && data.geofenceRadiusMeters <= 5000))
+        && (!('rejectOrderFine' in data) || ((data.rejectOrderFine is int || data.rejectOrderFine is float) && data.rejectOrderFine >= 0 && data.rejectOrderFine <= 5000))
+        && (!('cancelAcceptedOrderFine' in data) || ((data.cancelAcceptedOrderFine is int || data.cancelAcceptedOrderFine is float) && data.cancelAcceptedOrderFine >= 0 && data.cancelAcceptedOrderFine <= 5000))
+        && (!('lateDeliveryFine' in data) || ((data.lateDeliveryFine is int || data.lateDeliveryFine is float) && data.lateDeliveryFine >= 0 && data.lateDeliveryFine <= 5000))
+        && (!('lateThresholdMinutes' in data) || (data.lateThresholdMinutes is int && data.lateThresholdMinutes >= 5 && data.lateThresholdMinutes <= 360))
+        && (!('dailyTargetOrders' in data) || (data.dailyTargetOrders is int && data.dailyTargetOrders >= 1 && data.dailyTargetOrders <= 500))
+        && (!('dailyTargetBonus' in data) || ((data.dailyTargetBonus is int || data.dailyTargetBonus is float) && data.dailyTargetBonus >= 0 && data.dailyTargetBonus <= 10000))
+        && (!('weeklyTargetOrders' in data) || (data.weeklyTargetOrders is int && data.weeklyTargetOrders >= 1 && data.weeklyTargetOrders <= 2000))
+        && (!('weeklyTargetBonus' in data) || ((data.weeklyTargetBonus is int || data.weeklyTargetBonus is float) && data.weeklyTargetBonus >= 0 && data.weeklyTargetBonus <= 50000))
+        && (!('nightRainBonusPerOrder' in data) || ((data.nightRainBonusPerOrder is int || data.nightRainBonusPerOrder is float) && data.nightRainBonusPerOrder >= 0 && data.nightRainBonusPerOrder <= 500))
+        && (!('rainModeActive' in data) || data.rainModeActive is bool)
+        && (!('weekendBonusPerOrder' in data) || ((data.weekendBonusPerOrder is int || data.weekendBonusPerOrder is float) && data.weekendBonusPerOrder >= 0 && data.weekendBonusPerOrder <= 500))
+        && (!('lowRatingThreshold' in data) || ((data.lowRatingThreshold is int || data.lowRatingThreshold is float) && data.lowRatingThreshold >= 1 && data.lowRatingThreshold <= 5))
+        && (!('batchEnabled' in data) || data.batchEnabled is bool)
+        && (!('maxBatchOrders' in data) || (data.maxBatchOrders is int && data.maxBatchOrders >= 1 && data.maxBatchOrders <= 10))
+        && (!('maxBatchDistanceKm' in data) || ((data.maxBatchDistanceKm is int || data.maxBatchDistanceKm is float) && data.maxBatchDistanceKm >= 0.5 && data.maxBatchDistanceKm <= 100))
+        && (!('commissionType' in data) || (data.commissionType is string && data.commissionType in ['percentage', 'fixed']))
+        && (!('commissionValue' in data) || ((data.commissionValue is int || data.commissionValue is float) && data.commissionValue >= 0 && data.commissionValue <= 5000))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryRider(data) {
+      return data.keys().hasAll(['riderUid', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'riderUid', 'name', 'idNumber', 'mobile', 'countryCode',
+          'city', 'area', 'lat', 'lng', 'vehicleType', 'isOnline',
+          'approvalStatus', 'isAutoBlocked', 'averageRating', 'ratingCount',
+          'updatedAtIso', 'updatedAt'
+        ])
+        && data.riderUid is string && isValidId(data.riderUid)
+        && (!('id' in data) || (data.id is string && isValidId(data.id)))
+        && (!('name' in data) || (data.name is string && data.name.size() <= 80))
+        && (!('idNumber' in data) || (data.idNumber is string && data.idNumber.size() <= 64))
+        && (!('mobile' in data) || (data.mobile is string && data.mobile.size() <= 32))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('city' in data) || (data.city is string && data.city.size() <= 64))
+        && (!('area' in data) || (data.area is string && data.area.size() <= 120))
+        && (!('lat' in data) || (data.lat is int || data.lat is float))
+        && (!('lng' in data) || (data.lng is int || data.lng is float))
+        && (!('vehicleType' in data) || (data.vehicleType is string && data.vehicleType.size() <= 48))
+        && (!('isOnline' in data) || data.isOnline is bool)
+        && (!('approvalStatus' in data) || (data.approvalStatus is string && data.approvalStatus in ['approved', 'pending', 'rejected', 'blocked']))
+        && (!('isAutoBlocked' in data) || data.isAutoBlocked is bool)
+        && (!('averageRating' in data) || ((data.averageRating is int || data.averageRating is float) && data.averageRating >= 1 && data.averageRating <= 5))
+        && (!('ratingCount' in data) || (data.ratingCount is int && data.ratingCount >= 0 && data.ratingCount <= 1000000))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryWallet(data) {
+      return data.keys().hasAll(['riderId', 'riderUid', 'companyDue', 'isBlocked', 'updatedAt'])
+        && data.keys().hasOnly([
+          'riderId', 'riderUid', 'riderName', 'riderIdNumber', 'countryCode',
+          'cashInHand', 'totalCashCollected', 'myEarning', 'totalBonus', 'totalPenalties',
+          'cardEarnings', 'companyDue', 'totalPaidToCompany', 'totalAdjustedFromCard',
+          'lastAutoAdjustAmount', 'lastAutoAdjustAtIso', 'lastAutoAdjustMessage',
+          'isBlocked', 'updatedAtIso', 'updatedAt'
+        ])
+        && data.riderId is string && isValidId(data.riderId)
+        && data.riderUid is string && isValidId(data.riderUid)
+        && (data.companyDue is int || data.companyDue is float) && data.companyDue >= 0 && data.companyDue <= 1000000
+        && data.isBlocked is bool
+        && (!('riderName' in data) || (data.riderName is string && data.riderName.size() <= 80))
+        && (!('riderIdNumber' in data) || (data.riderIdNumber is string && data.riderIdNumber.size() <= 64))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('cashInHand' in data) || ((data.cashInHand is int || data.cashInHand is float) && data.cashInHand >= 0 && data.cashInHand <= 1000000))
+        && (!('totalCashCollected' in data) || ((data.totalCashCollected is int || data.totalCashCollected is float) && data.totalCashCollected >= 0 && data.totalCashCollected <= 10000000))
+        && (!('myEarning' in data) || ((data.myEarning is int || data.myEarning is float) && data.myEarning >= 0 && data.myEarning <= 10000000))
+        && (!('totalBonus' in data) || ((data.totalBonus is int || data.totalBonus is float) && data.totalBonus >= 0 && data.totalBonus <= 10000000))
+        && (!('totalPenalties' in data) || ((data.totalPenalties is int || data.totalPenalties is float) && data.totalPenalties >= 0 && data.totalPenalties <= 10000000))
+        && (!('cardEarnings' in data) || ((data.cardEarnings is int || data.cardEarnings is float) && data.cardEarnings >= 0 && data.cardEarnings <= 10000000))
+        && (!('totalPaidToCompany' in data) || ((data.totalPaidToCompany is int || data.totalPaidToCompany is float) && data.totalPaidToCompany >= 0 && data.totalPaidToCompany <= 10000000))
+        && (!('totalAdjustedFromCard' in data) || ((data.totalAdjustedFromCard is int || data.totalAdjustedFromCard is float) && data.totalAdjustedFromCard >= 0 && data.totalAdjustedFromCard <= 10000000))
+        && (!('lastAutoAdjustAmount' in data) || ((data.lastAutoAdjustAmount is int || data.lastAutoAdjustAmount is float) && data.lastAutoAdjustAmount >= 0))
+        && (!('lastAutoAdjustAtIso' in data) || (data.lastAutoAdjustAtIso is string && data.lastAutoAdjustAtIso.size() <= 48))
+        && (!('lastAutoAdjustMessage' in data) || (data.lastAutoAdjustMessage is string && data.lastAutoAdjustMessage.size() <= 160))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryCashLedgerEntry(data) {
+      return data.keys().hasAll(['id', 'riderId', 'riderUid', 'type', 'cashAmount', 'companyDueDelta', 'paymentMethod', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'riderId', 'riderUid', 'riderName', 'countryCode', 'orderId',
+          'sourceServiceId', 'type', 'cashAmount', 'riderEarning', 'companyDueDelta',
+          'adjustedAmount', 'paymentMethod', 'receiptPhotoUrl', 'note',
+          'createdAt', 'createdAtIso', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && data.riderId is string && isValidId(data.riderId)
+        && data.riderUid is string && isValidId(data.riderUid)
+        && data.type is string && data.type in ['cash_collected', 'card_earning', 'card_auto_adjust', 'bank_deposit_approved', 'office_cash_drop', 'bonus_earned', 'penalty_fine']
+        && (data.cashAmount is int || data.cashAmount is float) && data.cashAmount >= 0 && data.cashAmount <= 1000000
+        && (data.companyDueDelta is int || data.companyDueDelta is float) && data.companyDueDelta >= -1000000 && data.companyDueDelta <= 1000000
+        && data.paymentMethod is string && data.paymentMethod.size() <= 40
+        && (!('riderName' in data) || (data.riderName is string && data.riderName.size() <= 80))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('orderId' in data) || (data.orderId is string && data.orderId.size() <= 128))
+        && (!('sourceServiceId' in data) || (data.sourceServiceId is string && data.sourceServiceId in ['eats', 'mart', 'marketplace']))
+        && (!('riderEarning' in data) || ((data.riderEarning is int || data.riderEarning is float) && data.riderEarning >= 0))
+        && (!('adjustedAmount' in data) || ((data.adjustedAmount is int || data.adjustedAmount is float) && data.adjustedAmount >= 0))
+        && (!('receiptPhotoUrl' in data) || (data.receiptPhotoUrl is string && data.receiptPhotoUrl.size() <= 200000))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 48))
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryDepositReceipt(data) {
+      return data.keys().hasAll(['riderUid', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'riderId', 'riderUid', 'riderName', 'riderIdNumber', 'countryCode',
+          'amount', 'paymentMethod', 'bankAccountId', 'bankAccountLabel',
+          'receiptPhotoUrl', 'note', 'status', 'rejectReason', 'reviewedBy',
+          'reviewedAtIso', 'createdAt', 'createdAtIso', 'updatedAt'
+        ])
+        && data.riderUid is string && isValidId(data.riderUid)
+        && (!('id' in data) || (data.id is string && isValidId(data.id)))
+        && (!('riderId' in data) || (data.riderId is string && isValidId(data.riderId)))
+        && (!('riderName' in data) || (data.riderName is string && data.riderName.size() <= 80))
+        && (!('riderIdNumber' in data) || (data.riderIdNumber is string && data.riderIdNumber.size() <= 64))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('amount' in data) || ((data.amount is int || data.amount is float) && data.amount >= 0 && data.amount <= 1000000))
+        && (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod in ['Bank Transfer', 'Cash Deposit']))
+        && (!('bankAccountId' in data) || (data.bankAccountId is string && data.bankAccountId.size() <= 128))
+        && (!('bankAccountLabel' in data) || (data.bankAccountLabel is string && data.bankAccountLabel.size() <= 160))
+        && (!('receiptPhotoUrl' in data) || (data.receiptPhotoUrl is string && data.receiptPhotoUrl.size() <= 200000))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && (!('status' in data) || (data.status is string && data.status in ['Pending', 'Approved', 'Rejected']))
+        && (!('rejectReason' in data) || (data.rejectReason is string && data.rejectReason.size() <= 200))
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 80))
+        && (!('reviewedAtIso' in data) || (data.reviewedAtIso is string && data.reviewedAtIso.size() <= 48))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 48))
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryDispatchOrder(data) {
+      return data.keys().hasAll(['id', 'sourceServiceId', 'assignedRiderUid', 'stage', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'sourceServiceId', 'storePartnerId', 'storeName', 'storeAddress',
+          'storeLat', 'storeLng', 'customerName', 'customerPhone', 'customerAddress',
+          'customerLat', 'customerLng', 'countryCode', 'vehicleType', 'summary', 'orderTotal',
+          'deliveryCharge', 'distanceKm', 'paymentMethod', 'isCashOrder',
+          'assignedRiderId', 'assignedRiderUid', 'createdByUid', 'assignedRiderName',
+          'assignedRiderMobile', 'assignedRiderPhoto', 'stage', 'status',
+          'offeredRiderId', 'offeredRiderUid', 'offerExpiresAtIso',
+          'rejectedRiderIds', 'needsAdminManualAssign',
+          'cashCollectedRecorded', 'cashCollectedAmount', 'riderEarningAmount',
+          'companyDueAdded', 'cardAdjustedAmount', 'assignedAtIso',
+          'pickedUpAtIso', 'deliveredAtIso', 'batchId', 'batchSequence',
+          'createdAt', 'createdAtIso', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && data.sourceServiceId is string && data.sourceServiceId in ['eats', 'mart', 'marketplace']
+        && data.assignedRiderUid is string && isValidId(data.assignedRiderUid)
+        && (!('createdByUid' in data) || (data.createdByUid is string && isValidId(data.createdByUid)))
+        && data.stage is string && data.stage in ['awaiting_store', 'assigned', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled']
+        && (!('status' in data) || (data.status is string && data.status in ['pending', 'accepted', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled']))
+        && (!('offeredRiderId' in data) || (data.offeredRiderId is string && data.offeredRiderId.size() <= 128))
+        && (!('offeredRiderUid' in data) || (data.offeredRiderUid is string && data.offeredRiderUid.size() <= 128))
+        && (!('offerExpiresAtIso' in data) || (data.offerExpiresAtIso is string && data.offerExpiresAtIso.size() <= 48))
+        && (!('rejectedRiderIds' in data) || (data.rejectedRiderIds is list && data.rejectedRiderIds.size() <= 50 && (data.rejectedRiderIds.size() == 0 || (data.rejectedRiderIds[0] is string && data.rejectedRiderIds[0].size() <= 128))))
+        && (!('needsAdminManualAssign' in data) || data.needsAdminManualAssign is bool)
+        && (!('storePartnerId' in data) || (data.storePartnerId is string && data.storePartnerId.size() <= 128))
+        && (!('storeName' in data) || (data.storeName is string && data.storeName.size() <= 100))
+        && (!('storeAddress' in data) || (data.storeAddress is string && data.storeAddress.size() <= 200))
+        && (!('storeLat' in data) || (data.storeLat is int || data.storeLat is float))
+        && (!('storeLng' in data) || (data.storeLng is int || data.storeLng is float))
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 80))
+        && (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 32))
+        && (!('customerAddress' in data) || (data.customerAddress is string && data.customerAddress.size() <= 200))
+        && (!('customerLat' in data) || (data.customerLat is int || data.customerLat is float))
+        && (!('customerLng' in data) || (data.customerLng is int || data.customerLng is float))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('vehicleType' in data) || (data.vehicleType is string && data.vehicleType.size() <= 48))
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 240))
+        && (!('orderTotal' in data) || ((data.orderTotal is int || data.orderTotal is float) && data.orderTotal >= 0 && data.orderTotal <= 1000000))
+        && (!('deliveryCharge' in data) || ((data.deliveryCharge is int || data.deliveryCharge is float) && data.deliveryCharge >= 0 && data.deliveryCharge <= 50000))
+        && (!('distanceKm' in data) || ((data.distanceKm is int || data.distanceKm is float) && data.distanceKm >= 0 && data.distanceKm <= 5000))
+        && (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 32))
+        && (!('isCashOrder' in data) || data.isCashOrder is bool)
+        && (!('assignedRiderId' in data) || (data.assignedRiderId is string && data.assignedRiderId.size() <= 128))
+        && (!('assignedRiderName' in data) || (data.assignedRiderName is string && data.assignedRiderName.size() <= 80))
+        && (!('assignedRiderMobile' in data) || (data.assignedRiderMobile is string && data.assignedRiderMobile.size() <= 32))
+        && (!('assignedRiderPhoto' in data) || (data.assignedRiderPhoto is string && data.assignedRiderPhoto.size() <= 2048))
+        && (!('cashCollectedRecorded' in data) || data.cashCollectedRecorded is bool)
+        && (!('cashCollectedAmount' in data) || ((data.cashCollectedAmount is int || data.cashCollectedAmount is float) && data.cashCollectedAmount >= 0))
+        && (!('riderEarningAmount' in data) || ((data.riderEarningAmount is int || data.riderEarningAmount is float) && data.riderEarningAmount >= 0))
+        && (!('companyDueAdded' in data) || ((data.companyDueAdded is int || data.companyDueAdded is float) && data.companyDueAdded >= 0))
+        && (!('cardAdjustedAmount' in data) || ((data.cardAdjustedAmount is int || data.cardAdjustedAmount is float) && data.cardAdjustedAmount >= 0))
+        && (!('assignedAtIso' in data) || (data.assignedAtIso is string && data.assignedAtIso.size() <= 48))
+        && (!('pickedUpAtIso' in data) || (data.pickedUpAtIso is string && data.pickedUpAtIso.size() <= 48))
+        && (!('deliveredAtIso' in data) || (data.deliveredAtIso is string && data.deliveredAtIso.size() <= 48))
+        && (!('batchId' in data) || (data.batchId is string && data.batchId.size() <= 128))
+        && (!('batchSequence' in data) || (data.batchSequence is int && data.batchSequence >= 1 && data.batchSequence <= 20))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 48))
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliverySosAlert(data) {
+      return data.keys().hasAll(['id', 'riderId', 'riderUid', 'riderName', 'lat', 'lng', 'reason', 'status', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'riderId', 'riderUid', 'riderName', 'riderIdNumber', 'riderMobile',
+          'countryCode', 'lat', 'lng', 'address', 'reason', 'note', 'status',
+          'resolvedBy', 'resolvedAtIso', 'createdAt', 'createdAtIso', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && data.riderId is string && isValidId(data.riderId)
+        && data.riderUid is string && isValidId(data.riderUid)
+        && data.riderName is string && data.riderName.size() <= 80
+        && (data.lat is int || data.lat is float)
+        && (data.lng is int || data.lng is float)
+        && data.reason is string && data.reason in ['Accident', 'Robbery', 'Bike Breakdown', 'Medical', 'Other']
+        && data.status is string && data.status in ['Pending', 'Resolved']
+        && (!('riderIdNumber' in data) || (data.riderIdNumber is string && data.riderIdNumber.size() <= 64))
+        && (!('riderMobile' in data) || (data.riderMobile is string && data.riderMobile.size() <= 32))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('address' in data) || (data.address is string && data.address.size() <= 200))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && (!('resolvedBy' in data) || (data.resolvedBy is string && data.resolvedBy.size() <= 80))
+        && (!('resolvedAtIso' in data) || (data.resolvedAtIso is string && data.resolvedAtIso.size() <= 48))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 48))
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryAccidentReport(data) {
+      return data.keys().hasAll(['id', 'riderId', 'riderUid', 'riderName', 'description', 'photos', 'status', 'insuranceClaimAmount', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'riderId', 'riderUid', 'riderName', 'riderIdNumber', 'riderMobile',
+          'countryCode', 'lat', 'lng', 'locationText', 'description', 'photos',
+          'status', 'insuranceClaimAmount', 'adminNotes',
+          'createdAt', 'createdAtIso', 'updatedAtIso', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && data.riderId is string && isValidId(data.riderId)
+        && data.riderUid is string && isValidId(data.riderUid)
+        && data.riderName is string && data.riderName.size() <= 80
+        && data.description is string && data.description.size() <= 500
+        && data.photos is list && data.photos.size() <= 4
+        && (data.photos.size() < 1 || (data.photos[0] is string && data.photos[0].size() <= 220000))
+        && (data.photos.size() < 2 || (data.photos[1] is string && data.photos[1].size() <= 220000))
+        && (data.photos.size() < 3 || (data.photos[2] is string && data.photos[2].size() <= 220000))
+        && (data.photos.size() < 4 || (data.photos[3] is string && data.photos[3].size() <= 220000))
+        && data.status is string && data.status in ['Pending', 'Helped', 'Insurance Claimed']
+        && (data.insuranceClaimAmount is int || data.insuranceClaimAmount is float) && data.insuranceClaimAmount >= 0 && data.insuranceClaimAmount <= 10000000
+        && (!('riderIdNumber' in data) || (data.riderIdNumber is string && data.riderIdNumber.size() <= 64))
+        && (!('riderMobile' in data) || (data.riderMobile is string && data.riderMobile.size() <= 32))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('lat' in data) || (data.lat is int || data.lat is float))
+        && (!('lng' in data) || (data.lng is int || data.lng is float))
+        && (!('locationText' in data) || (data.locationText is string && data.locationText.size() <= 200))
+        && (!('adminNotes' in data) || (data.adminNotes is string && data.adminNotes.size() <= 300))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 48))
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 48))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryShiftLog(data) {
+      return data.keys().hasAll(['id', 'riderId', 'riderUid', 'dateKey', 'totalDutySeconds', 'totalKm', 'totalOrders', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'riderId', 'riderUid', 'riderName', 'countryCode', 'dateKey',
+          'onlineTimeIso', 'offlineTimeIso', 'totalDutySeconds', 'totalKm',
+          'totalOrders', 'updatedAtIso', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && data.riderId is string && isValidId(data.riderId)
+        && data.riderUid is string && isValidId(data.riderUid)
+        && data.dateKey is string && data.dateKey.size() <= 16
+        && data.totalDutySeconds is int && data.totalDutySeconds >= 0 && data.totalDutySeconds <= 86400
+        && (data.totalKm is int || data.totalKm is float) && data.totalKm >= 0 && data.totalKm <= 10000
+        && data.totalOrders is int && data.totalOrders >= 0 && data.totalOrders <= 1000
+        && (!('riderName' in data) || (data.riderName is string && data.riderName.size() <= 80))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('onlineTimeIso' in data) || (data.onlineTimeIso is string && data.onlineTimeIso.size() <= 48))
+        && (!('offlineTimeIso' in data) || (data.offlineTimeIso is string && data.offlineTimeIso.size() <= 48))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryFraudAlert(data) {
+      return data.keys().hasAll(['id', 'riderId', 'riderUid', 'type', 'message', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'riderId', 'riderUid', 'riderName', 'countryCode', 'type',
+          'message', 'orderId', 'lat', 'lng', 'distanceMeters',
+          'createdAt', 'createdAtIso', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && data.riderId is string && isValidId(data.riderId)
+        && data.riderUid is string && isValidId(data.riderUid)
+        && data.type is string && data.type in ['fake_gps', 'pickup_geofence', 'delivery_geofence']
+        && data.message is string && data.message.size() <= 240
+        && (!('riderName' in data) || (data.riderName is string && data.riderName.size() <= 80))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('orderId' in data) || (data.orderId is string && data.orderId.size() <= 128))
+        && (!('lat' in data) || (data.lat is int || data.lat is float))
+        && (!('lng' in data) || (data.lng is int || data.lng is float))
+        && (!('distanceMeters' in data) || (data.distanceMeters is int && data.distanceMeters >= 0 && data.distanceMeters <= 20000000))
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 48))
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryBatch(data) {
+      return data.keys().hasAll([
+          'id', 'riderId', 'riderUid', 'orderIds', 'status',
+          'totalDistanceKm', 'estimatedMinutes', 'totalRiderEarning', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'riderId', 'riderUid', 'createdByUid', 'riderName', 'countryCode',
+          'orderIds', 'status', 'totalDistanceKm', 'estimatedMinutes',
+          'totalRiderEarning', 'createdAt', 'createdAtIso', 'updatedAtIso', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && data.riderId is string && isValidId(data.riderId)
+        && data.riderUid is string && isValidId(data.riderUid)
+        && (!('createdByUid' in data) || (data.createdByUid is string && isValidId(data.createdByUid)))
+        && (!('riderName' in data) || (data.riderName is string && data.riderName.size() <= 80))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && data.orderIds is list && data.orderIds.size() <= 10
+        && (data.orderIds.size() >= 1 || data.status == 'cancelled')
+        && (data.orderIds.size() < 1 || (data.orderIds[0] is string && data.orderIds[0].size() <= 128))
+        && (data.orderIds.size() < 2 || (data.orderIds[1] is string && data.orderIds[1].size() <= 128))
+        && (data.orderIds.size() < 3 || (data.orderIds[2] is string && data.orderIds[2].size() <= 128))
+        && (data.orderIds.size() < 4 || (data.orderIds[3] is string && data.orderIds[3].size() <= 128))
+        && (data.orderIds.size() < 5 || (data.orderIds[4] is string && data.orderIds[4].size() <= 128))
+        && data.status is string && data.status in ['active', 'completed', 'cancelled']
+        && (data.totalDistanceKm is int || data.totalDistanceKm is float) && data.totalDistanceKm >= 0 && data.totalDistanceKm <= 5000
+        && data.estimatedMinutes is int && data.estimatedMinutes >= 0 && data.estimatedMinutes <= 1440
+        && (data.totalRiderEarning is int || data.totalRiderEarning is float) && data.totalRiderEarning >= 0 && data.totalRiderEarning <= 1000000
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 48))
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 48))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 48))
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAuthProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
+        && incoming().updatedAt == request.time
+        && (incoming().role in ['customer', 'driver'] || isAdmin())
+        && (
+          !('status' in incoming()) ||
+          incoming().status == 'pending' ||
+          (incoming().role == 'customer' && incoming().status == 'approved') ||
+          isAdmin()
+        );
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && (isOwner(userId) || isAdmin())
+        && isValidUserAuthProfile(incoming())
+        && incoming().uid == userId
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'name', 'email', 'mobileNumber', 'phoneNumber',
+              'country', 'countryCode', 'currency', 'role', 'status',
+              'profileCompleted', 'photoUrl', 'documents', 'createdAt', 'updatedAt'
+            ])
+            && incoming().role in ['customer', 'driver']
+            && (
+              !('status' in incoming()) ||
+              incoming().status == 'pending' ||
+              (('status' in existing()) && incoming().status == existing().status) ||
+              (
+                incoming().role == 'customer' &&
+                incoming().status == 'approved' &&
+                (!('status' in existing()) || !(existing().status in ['blocked', 'rejected']))
+              )
+            )
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /bookings/{bookingId} {
+      allow get: if isVerifiedUser()
+        && isValidId(bookingId)
+        && (
+          existing().customerId == request.auth.uid ||
+          existing().partnerId == request.auth.uid ||
+          existing().partnerUid == request.auth.uid ||
+          isAdmin()
+        );
+      allow list: if isVerifiedUser()
+        && (
+          resource.data.customerId == request.auth.uid ||
+          resource.data.partnerId == request.auth.uid ||
+          resource.data.partnerUid == request.auth.uid ||
+          isAdmin()
+        );
+      allow create: if isVerifiedUser()
+        && isValidId(bookingId)
+        && isValidBooking(incoming())
+        && incoming().bookingId == bookingId
+        && incoming().customerId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(bookingId)
+        && isValidBooking(incoming())
+        && incoming().bookingId == existing().bookingId
+        && incoming().customerId == existing().customerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().status == 'completed' &&
+            incoming().status == 'completed' &&
+            existing().customerId == request.auth.uid &&
+            ('customerRating' in incoming()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['customerRating', 'customerReview', 'ratedAtIso', 'updatedAt'])
+          ) ||
+          (
+            !(existing().status in ['completed', 'cancelled']) &&
+            (
+              // Action: Customer cancels own pending/active booking
+              (
+                existing().customerId == request.auth.uid &&
+                incoming().status == 'cancelled' &&
+                incoming().cancelledBy == 'customer' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'flowStageIndex', 'flowStageLabel', 'cancelledBy', 'cancelReason', 'updatedAt'])
+              ) ||
+              // Action: Assigned Partner accepts pending booking
+              (
+                (existing().partnerId == request.auth.uid || existing().partnerUid == request.auth.uid) &&
+                existing().status == 'pending' &&
+                incoming().status == 'accepted' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'flowStageIndex', 'flowStageLabel',
+                  'partnerId', 'partnerUid', 'partnerName',
+                  'assignedRiderId', 'assignedRiderName', 'assignedRiderMobile',
+                  'assignedRiderVehicleType', 'assignedRiderPlateNumber', 'deliveryDispatchStatus',
+                  'updatedAt'
+                ])
+              ) ||
+              // Action: Assigned Partner advances or completes/cancels booking
+              (
+                (existing().partnerId == request.auth.uid || existing().partnerUid == request.auth.uid) &&
+                incoming().status in ['in_progress', 'completed', 'cancelled'] &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'flowStageIndex', 'flowStageLabel',
+                  'collectedPaymentType', 'paymentClearStatus',
+                  'collectedByPartnerName', 'paymentCollectedAtIso',
+                  'assignedRiderId', 'assignedRiderName', 'assignedRiderMobile',
+                  'assignedRiderVehicleType', 'assignedRiderPlateNumber', 'deliveryDispatchStatus',
+                  'cancelledBy', 'cancelReason', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if isAdmin() && isValidId(bookingId);
+    }
+
+    match /partners/{partnerId} {
+      allow get: if isVerifiedUser()
+        && isValidId(partnerId)
+        && (
+          existing().approvalStatus == 'approved' ||
+          existing().partnerUid == request.auth.uid ||
+          isAdmin()
+        );
+      allow list: if isVerifiedUser()
+        && (
+          resource.data.approvalStatus == 'approved' ||
+          resource.data.partnerUid == request.auth.uid ||
+          isAdmin()
+        );
+      allow create: if isVerifiedUser()
+        && isValidId(partnerId)
+        && isValidPartnerDirectoryEntry(incoming())
+        && incoming().id == partnerId
+        && incoming().partnerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().approvalStatus == 'approved' || isAdmin());
+      allow update: if isVerifiedUser()
+        && isValidId(partnerId)
+        && isValidPartnerDirectoryEntry(incoming())
+        && incoming().id == existing().id
+        && incoming().partnerUid == existing().partnerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().partnerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'serviceId', 'name', 'businessName', 'countryCode',
+              'city', 'area', 'specialty', 'vehicleType', 'isOnline', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(partnerId);
+
+      match /documents/{docKey} {
+        allow get: if isVerifiedUser()
+          && isValidId(partnerId)
+          && isValidId(docKey)
+          && (existing().partnerUid == request.auth.uid || isAdmin());
+        allow list: if isVerifiedUser()
+          && isValidId(partnerId)
+          && (resource.data.partnerUid == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(partnerId)
+          && isValidId(docKey)
+          && isValidPartnerDocument(incoming())
+          && incoming().docKey == docKey
+          && incoming().partnerId == partnerId
+          && incoming().partnerUid == request.auth.uid
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(partnerId)
+          && isValidId(docKey)
+          && isValidPartnerDocument(incoming())
+          && incoming().docKey == existing().docKey
+          && incoming().partnerId == existing().partnerId
+          && incoming().partnerUid == existing().partnerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (
+              existing().partnerUid == request.auth.uid &&
+              incoming().status == 'pending' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'downloadUrl', 'storagePath', 'documentName',
+                'label', 'status', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isAdmin() && isValidId(partnerId) && isValidId(docKey);
+      }
+    }
+
+    match /service_orders/{orderId} {
+      allow get: if isVerifiedUser()
+        && isValidId(orderId)
+        && (
+          existing().customerUid == request.auth.uid ||
+          existing().partnerUid == request.auth.uid ||
+          (existing().bookingStatus == 'pending' && isRegisteredPartner()) ||
+          isAdmin()
+        );
+      allow list: if isVerifiedUser()
+        && (
+          resource.data.customerUid == request.auth.uid ||
+          resource.data.partnerUid == request.auth.uid ||
+          isAdmin()
+        );
+      allow create: if isVerifiedUser()
+        && isValidId(orderId)
+        && isValidServiceOrder(incoming())
+        && incoming().id == orderId
+        && incoming().customerUid == request.auth.uid
+        && incoming().bookingStatus == 'pending'
+        && incoming().flowStageIndex == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(orderId)
+        && isValidServiceOrder(incoming())
+        && incoming().id == existing().id
+        && incoming().customerUid == existing().customerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().bookingStatus == 'completed' &&
+            incoming().bookingStatus == 'completed' &&
+            existing().customerUid == request.auth.uid &&
+            ('customerRating' in incoming()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['customerRating', 'customerReview', 'ratedAtIso', 'updatedAt'])
+          ) ||
+          (
+            !(existing().bookingStatus in ['completed', 'cancelled']) &&
+            (
+              (
+                existing().customerUid == request.auth.uid &&
+                incoming().bookingStatus == 'cancelled' &&
+                incoming().cancelledBy == 'customer' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['bookingStatus', 'flowStageIndex', 'flowStageLabel', 'cancelledBy', 'cancelReason', 'updatedAt'])
+              ) ||
+              (
+                isRegisteredPartner() &&
+                existing().bookingStatus == 'pending' &&
+                incoming().bookingStatus == 'accepted' &&
+                incoming().partnerUid == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['bookingStatus', 'flowStageIndex', 'flowStageLabel', 'partnerUid', 'partnerId', 'partnerName', 'updatedAt'])
+              ) ||
+              (
+                isRegisteredPartner() &&
+                existing().partnerUid == request.auth.uid &&
+                incoming().bookingStatus in ['in_progress', 'completed', 'cancelled'] &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['bookingStatus', 'flowStageIndex', 'flowStageLabel', 'cancelledBy', 'cancelReason', 'updatedAt'])
+              )
+            )
+          )
+        );
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    match /partner_registrations/{partnerId} {
+      allow get: if isVerifiedUser()
+        && isValidId(partnerId)
+        && (existing().partnerUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.partnerUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(partnerId)
+        && isValidPartnerRegistration(incoming())
+        && incoming().id == partnerId
+        && incoming().partnerUid == request.auth.uid
+        && incoming().approvalStatus == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(partnerId)
+        && isValidPartnerRegistration(incoming())
+        && incoming().id == existing().id
+        && incoming().partnerUid == existing().partnerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow delete: if isAdmin() && isValidId(partnerId);
+    }
+
+    match /delivery_settings/{settingId} {
+      // Hidden commission rates at /commission are strictly admin-only.
+      allow get: if isVerifiedUser()
+        && isValidId(settingId)
+        && ((settingId == 'global') || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(settingId)
+        && isValidDeliverySettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+
+    match /delivery_riders/{riderId} {
+      allow get: if isVerifiedUser()
+        && isValidId(riderId)
+        && (existing().riderUid == request.auth.uid || existing().approvalStatus == 'approved' || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.riderUid == request.auth.uid || resource.data.approvalStatus == 'approved' || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(riderId)
+        && isValidDeliveryRider(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            incoming().riderUid == request.auth.uid &&
+            (
+              !('approvalStatus' in incoming()) ||
+              incoming().approvalStatus == 'pending' ||
+              (
+                incoming().approvalStatus == 'approved' &&
+                exists(/databases/$(database)/documents/partners/$(riderId)) &&
+                get(/databases/$(database)/documents/partners/$(riderId)).data.approvalStatus == 'approved'
+              )
+            )
+          )
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(riderId)
+        && isValidDeliveryRider(incoming())
+        && incoming().riderUid == existing().riderUid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().riderUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'id', 'name', 'countryCode', 'city', 'area', 'lat', 'lng',
+              'vehicleType', 'isOnline', 'isAutoBlocked',
+              'averageRating', 'ratingCount', 'updatedAtIso', 'updatedAt'
+            ])
+          ) ||
+          (
+            ('averageRating' in incoming()) &&
+            ('ratingCount' in incoming()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'averageRating', 'ratingCount', 'updatedAtIso', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(riderId);
+    }
+
+    match /delivery_wallets/{riderId} {
+      allow get: if isVerifiedUser()
+        && isValidId(riderId)
+        && (existing().riderUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.riderUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(riderId)
+        && isValidDeliveryWallet(incoming())
+        && incoming().updatedAt == request.time
+        && (incoming().riderUid == request.auth.uid || isAdmin());
+      allow update: if isVerifiedUser()
+        && isValidId(riderId)
+        && isValidDeliveryWallet(incoming())
+        && incoming().riderId == existing().riderId
+        && incoming().riderUid == existing().riderUid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().riderUid == request.auth.uid &&
+            (
+              !('totalPenalties' in existing()) ||
+              !('totalPenalties' in incoming()) ||
+              incoming().totalPenalties >= existing().totalPenalties
+            ) &&
+            (
+              incoming().companyDue >= existing().companyDue ||
+              (
+                ('totalAdjustedFromCard' in incoming()) &&
+                ('totalAdjustedFromCard' in existing()) &&
+                incoming().totalAdjustedFromCard > existing().totalAdjustedFromCard &&
+                (existing().companyDue - incoming().companyDue) <= (incoming().totalAdjustedFromCard - existing().totalAdjustedFromCard)
+              )
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'riderName', 'cashInHand', 'totalCashCollected', 'myEarning',
+              'totalBonus', 'totalPenalties',
+              'cardEarnings', 'companyDue', 'totalAdjustedFromCard',
+              'lastAutoAdjustAmount', 'lastAutoAdjustAtIso', 'lastAutoAdjustMessage',
+              'isBlocked', 'updatedAtIso', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(riderId);
+    }
+
+    match /delivery_cash_ledger/{entryId} {
+      allow get: if isVerifiedUser()
+        && isValidId(entryId)
+        && (existing().riderUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.riderUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(entryId)
+        && isValidDeliveryCashLedgerEntry(incoming())
+        && incoming().id == entryId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            incoming().riderUid == request.auth.uid &&
+            incoming().type in ['cash_collected', 'card_earning', 'card_auto_adjust', 'bonus_earned', 'penalty_fine']
+          )
+        );
+      allow update, delete: if isAdmin() && isValidId(entryId);
+    }
+
+    match /delivery_deposit_receipts/{receiptId} {
+      allow get: if isVerifiedUser()
+        && isValidId(receiptId)
+        && (existing().riderUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.riderUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(receiptId)
+        && isValidDeliveryDepositReceipt(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            incoming().riderUid == request.auth.uid &&
+            incoming().status == 'Pending'
+          )
+        );
+      allow update: if isAdmin()
+        && isValidId(receiptId)
+        && isValidDeliveryDepositReceipt(incoming())
+        && incoming().riderUid == existing().riderUid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(receiptId);
+    }
+
+    match /delivery_dispatch_orders/{orderId} {
+      allow get: if isVerifiedUser()
+        && isValidId(orderId)
+        && (
+          existing().assignedRiderUid == request.auth.uid ||
+          existing().offeredRiderUid == request.auth.uid ||
+          existing().createdByUid == request.auth.uid ||
+          existing().stage == 'awaiting_store' ||
+          existing().status == 'pending' ||
+          isAdmin()
+        );
+      allow list: if isVerifiedUser()
+        && (
+          resource.data.assignedRiderUid == request.auth.uid ||
+          resource.data.offeredRiderUid == request.auth.uid ||
+          resource.data.createdByUid == request.auth.uid ||
+          resource.data.stage == 'awaiting_store' ||
+          resource.data.status == 'pending' ||
+          isAdmin()
+        );
+      allow create: if isVerifiedUser()
+        && isValidId(orderId)
+        && isValidDeliveryDispatchOrder(incoming())
+        && incoming().id == orderId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().assignedRiderUid == request.auth.uid ||
+          incoming().createdByUid == request.auth.uid
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(orderId)
+        && isValidDeliveryDispatchOrder(incoming())
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().assignedRiderUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'stage', 'status', 'offeredRiderId', 'offeredRiderUid',
+              'offerExpiresAtIso', 'rejectedRiderIds', 'needsAdminManualAssign',
+              'cashCollectedRecorded', 'cashCollectedAmount',
+              'riderEarningAmount', 'companyDueAdded', 'cardAdjustedAmount',
+              'pickedUpAtIso', 'deliveredAtIso', 'batchId', 'batchSequence',
+              'assignedRiderId', 'assignedRiderUid', 'assignedRiderName',
+              'assignedRiderMobile', 'assignedRiderPhoto', 'assignedAtIso',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            (existing().stage == 'awaiting_store' || existing().status == 'pending') &&
+            incoming().assignedRiderUid == request.auth.uid &&
+            incoming().stage == 'assigned' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'stage', 'status', 'offeredRiderId', 'offeredRiderUid',
+              'offerExpiresAtIso', 'needsAdminManualAssign', 'batchId', 'batchSequence',
+              'assignedRiderId', 'assignedRiderUid', 'assignedRiderName',
+              'assignedRiderMobile', 'assignedRiderPhoto', 'assignedAtIso',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            (existing().stage == 'awaiting_store' || existing().status == 'pending') &&
+            incoming().stage == 'awaiting_store' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'offeredRiderId', 'offeredRiderUid',
+              'offerExpiresAtIso', 'rejectedRiderIds', 'needsAdminManualAssign',
+              'assignedRiderName', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().createdByUid == request.auth.uid &&
+            !(existing().stage in ['delivered', 'cancelled']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'stage', 'status', 'offeredRiderId', 'offeredRiderUid',
+              'offerExpiresAtIso', 'rejectedRiderIds', 'needsAdminManualAssign',
+              'batchId', 'batchSequence',
+              'assignedRiderId', 'assignedRiderUid', 'assignedRiderName',
+              'assignedRiderMobile', 'assignedRiderPhoto', 'assignedAtIso',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    match /delivery_sos_alerts/{alertId} {
+      allow get: if isVerifiedUser()
+        && isValidId(alertId)
+        && (existing().riderUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.riderUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(alertId)
+        && isValidDeliverySosAlert(incoming())
+        && incoming().id == alertId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            incoming().riderUid == request.auth.uid &&
+            incoming().status == 'Pending'
+          )
+        );
+      allow update: if isAdmin()
+        && isValidId(alertId)
+        && isValidDeliverySosAlert(incoming())
+        && incoming().id == existing().id
+        && incoming().riderUid == existing().riderUid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(alertId);
+    }
+
+    match /delivery_accident_reports/{reportId} {
+      allow get: if isVerifiedUser()
+        && isValidId(reportId)
+        && (existing().riderUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.riderUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidDeliveryAccidentReport(incoming())
+        && incoming().id == reportId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            incoming().riderUid == request.auth.uid &&
+            incoming().status == 'Pending' &&
+            incoming().insuranceClaimAmount == 0
+          )
+        );
+      allow update: if isAdmin()
+        && isValidId(reportId)
+        && isValidDeliveryAccidentReport(incoming())
+        && incoming().id == existing().id
+        && incoming().riderUid == existing().riderUid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(reportId);
+    }
+
+    match /delivery_shift_logs/{shiftId} {
+      allow get: if isVerifiedUser()
+        && isValidId(shiftId)
+        && (existing().riderUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.riderUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(shiftId)
+        && isValidDeliveryShiftLog(incoming())
+        && incoming().id == shiftId
+        && incoming().updatedAt == request.time
+        && (incoming().riderUid == request.auth.uid || isAdmin());
+      allow update: if isVerifiedUser()
+        && isValidId(shiftId)
+        && isValidDeliveryShiftLog(incoming())
+        && incoming().id == existing().id
+        && incoming().riderUid == existing().riderUid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().riderUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'riderName', 'countryCode', 'onlineTimeIso', 'offlineTimeIso',
+              'totalDutySeconds', 'totalKm', 'totalOrders', 'updatedAtIso', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(shiftId);
+    }
+
+    match /delivery_fraud_alerts/{alertId} {
+      allow get: if isVerifiedUser()
+        && isValidId(alertId)
+        && (existing().riderUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.riderUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(alertId)
+        && isValidDeliveryFraudAlert(incoming())
+        && incoming().id == alertId
+        && incoming().updatedAt == request.time
+        && (incoming().riderUid == request.auth.uid || isAdmin());
+      allow update: if isAdmin()
+        && isValidId(alertId)
+        && isValidDeliveryFraudAlert(incoming())
+        && incoming().id == existing().id
+        && incoming().riderUid == existing().riderUid
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(alertId);
+    }
+
+    match /delivery_batches/{batchId} {
+      allow get: if isVerifiedUser()
+        && isValidId(batchId)
+        && (
+          existing().riderUid == request.auth.uid ||
+          existing().createdByUid == request.auth.uid ||
+          isAdmin()
+        );
+      allow list: if isVerifiedUser()
+        && (
+          resource.data.riderUid == request.auth.uid ||
+          resource.data.createdByUid == request.auth.uid ||
+          isAdmin()
+        );
+      allow create: if isVerifiedUser()
+        && isValidId(batchId)
+        && isValidDeliveryBatch(incoming())
+        && incoming().id == batchId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            (incoming().riderUid == request.auth.uid || incoming().createdByUid == request.auth.uid) &&
+            incoming().status == 'active'
+          )
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(batchId)
+        && isValidDeliveryBatch(incoming())
+        && incoming().id == existing().id
+        && incoming().riderId == existing().riderId
+        && incoming().riderUid == existing().riderUid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().riderUid == request.auth.uid &&
+            !(existing().status in ['completed', 'cancelled']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'orderIds', 'status', 'totalDistanceKm',
+              'estimatedMinutes', 'totalRiderEarning',
+              'updatedAtIso', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(batchId);
+    }
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list, write: if false;
+    }
+  }
+}

@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useGlobalCurrency } from '../../context/CurrencyContext';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 import { ALL_COUNTRIES, findCountryByCode } from '../../data/countriesData';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import {
   clearAuthSession,
   getAuthSession,
@@ -46,6 +51,7 @@ import {
 import { AdminPaginationBar } from './AdminPaginationBar';
 import { PartnerDocumentsSection } from './PartnerDocumentsSection';
 import { useServiceFinance } from '../../utils/serviceFinanceStore';
+import { resolvePartnerIdAccountInfo } from '../../utils/partnerIdAccount';
 
 export type PartnerCategoryTag =
   | 'EATS'
@@ -89,6 +95,8 @@ interface CustomerListRow {
   countryCode: string;
   countryName: string;
   countryFlag: string;
+  dialCode: string;
+  currencyCode: string;
   cityName: string;
   photoUrl: string;
   accountBalance: number;
@@ -125,12 +133,16 @@ interface CustomerListRow {
 
 interface PartnerListRow {
   id: string;
+  idAccountNumber: string;
+  idNumber?: string;
   fullName: string;
   mobile: string;
   email: string;
   countryCode: string;
   countryName: string;
   countryFlag: string;
+  dialCode: string;
+  currencyCode: string;
   cityName: string;
   areaName: string;
   partnerType: PartnerCategoryTag;
@@ -252,7 +264,6 @@ export function AdminSectionUsersPartnersHub({
   partners,
   onNotify,
 }: AdminSectionUsersPartnersHubProps) {
-  const { formatPrice } = useGlobalCurrency();
   const mapsConfig = useGoogleMapsClientConfig();
   const finance = useServiceFinance();
   const auto6hEnabled = useAutoApproveDocs6Hours();
@@ -361,7 +372,11 @@ export function AdminSectionUsersPartnersHub({
         city: ov?.city ?? rawCity,
         mobile: ov?.contactOverride ?? mobile,
       });
-      const countryMeta = findCountryByCode(cc);
+      const countryMeta = resolveCountryMeta({
+        countryCode: cc,
+        city: ov?.city ?? rawCity,
+        phone: ov?.contactOverride ?? mobile,
+      });
       const cityName =
         (rawCustomer?.city && rawCustomer.city.trim()) ||
         (ov?.city && ov.city.trim()) ||
@@ -404,11 +419,13 @@ export function AdminSectionUsersPartnersHub({
       return {
         id,
         fullName: name,
-        mobile: ov?.contactOverride || mobile || '—',
+        mobile: formatPhoneWithCountryCode(ov?.contactOverride || mobile || '', countryMeta.code) || '—',
         email: ov?.email || email || '—',
-        countryCode: cc,
-        countryName: countryMeta?.name || cc,
-        countryFlag: countryMeta?.flag || '🌍',
+        countryCode: countryMeta.code,
+        countryName: countryMeta.name,
+        countryFlag: countryMeta.flag,
+        dialCode: countryMeta.dialCode,
+        currencyCode: countryMeta.currency,
         cityName,
         photoUrl: ov?.photoUrl || photoUrl || '',
         accountBalance: resolvedBalance,
@@ -555,7 +572,12 @@ export function AdminSectionUsersPartnersHub({
         area: prov.area,
         mobile: prov.contactNumber,
       });
-      const countryMeta = findCountryByCode(cc);
+      const countryMeta = resolveCountryMeta({
+        countryCode: cc,
+        city: prov.city,
+        area: prov.area,
+        phone: prov.contactNumber,
+      });
       const regBank = prov.registrationProfile?.bankDetails;
       const mp = extractMobilePaymentMap(
         prov.registrationProfile?.mobilePaymentMethod,
@@ -587,14 +609,33 @@ export function AdminSectionUsersPartnersHub({
       const bankNumDisplay =
         regBank?.accountNumber || regBank?.iban || savedBankFallback?.accountNumber || '';
 
+      const acctMatch = partnerById.get(prov.id);
+      const partnerIdNum = (
+        prov.registrationProfile?.idNumber ||
+        acctMatch?.registrationProfile?.idNumber ||
+        acctMatch?.vehicleDetails?.idNumber ||
+        ''
+      ).trim();
+      const idAcctInfo = resolvePartnerIdAccountInfo({
+        partnerId: prov.id,
+        idAccountNumber: prov.idAccountNumber || acctMatch?.idAccountNumber,
+        idNumber: partnerIdNum,
+        serviceId: prov.originalServiceId || prov.serviceId,
+        countryCode: countryMeta.code,
+      });
+
       return {
         id: prov.id,
+        idAccountNumber: idAcctInfo.idAccountNumber,
+        idNumber: partnerIdNum || undefined,
         fullName: prov.name,
-        mobile: prov.contactNumber || '—',
+        mobile: formatPhoneWithCountryCode(prov.contactNumber || '', countryMeta.code) || '—',
         email: prov.email || '—',
-        countryCode: cc,
-        countryName: countryMeta?.name || cc,
-        countryFlag: countryMeta?.flag || '🌍',
+        countryCode: countryMeta.code,
+        countryName: countryMeta.name,
+        countryFlag: countryMeta.flag,
+        dialCode: countryMeta.dialCode,
+        currencyCode: countryMeta.currency,
         cityName: prov.city || '—',
         areaName: prov.area || '',
         partnerType: resolvedPartnerType,
@@ -746,6 +787,8 @@ export function AdminSectionUsersPartnersHub({
         return (
           row.fullName.toLowerCase().includes(q) ||
           row.id.toLowerCase().includes(q) ||
+          row.idAccountNumber.toLowerCase().includes(q) ||
+          (row.idNumber || '').toLowerCase().includes(q) ||
           row.mobile.toLowerCase().includes(q) ||
           row.email.toLowerCase().includes(q)
         );
@@ -1100,7 +1143,7 @@ export function AdminSectionUsersPartnersHub({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search by Name, ID, or Mobile Number..."
+              placeholder="Search by Name, ID Account, Partner ID, ID Card, or Mobile..."
               className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
             />
           </div>
@@ -1317,8 +1360,16 @@ export function AdminSectionUsersPartnersHub({
                               {cust.source}
                             </span>
                           )}
-                          <span>
-                            {cust.countryFlag} {cust.countryName}
+                          <span className="inline-flex items-center gap-1">
+                            <CountryFlagBadge
+                              code={cust.countryCode}
+                              flag={cust.countryFlag}
+                              name={cust.countryName}
+                              size={14}
+                            />
+                            <span>
+                              {cust.countryName} ({cust.countryCode} {cust.dialCode} · {cust.currencyCode})
+                            </span>
                           </span>
                           <span>🏙️ {cust.cityName}</span>
                           {cust.idNumber && (
@@ -1342,7 +1393,7 @@ export function AdminSectionUsersPartnersHub({
                           Account Balance
                         </div>
                         <div className="text-sm font-black text-emerald-900">
-                          {formatPrice(cust.accountBalance)}
+                          {formatAmountForCountry(cust.accountBalance, cust.currencyCode)}
                         </div>
                       </div>
                       <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
@@ -1358,7 +1409,7 @@ export function AdminSectionUsersPartnersHub({
                           Total Spent
                         </div>
                         <div className="text-sm font-black text-blue-900">
-                          {formatPrice(cust.totalSpent)}
+                          {formatAmountForCountry(cust.totalSpent, cust.currencyCode)}
                         </div>
                       </div>
                     </div>
@@ -1635,13 +1686,29 @@ export function AdminSectionUsersPartnersHub({
                             </span>
                           </div>
                         </div>
-                        <div className="text-[11px] font-mono font-bold text-orange-700 break-all">
-                          Partner ID: {pt.id}
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono font-bold break-all">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-900 text-amber-300 font-black">
+                            ID Account: {pt.idAccountNumber}
+                          </span>
+                          <span className="text-orange-700">
+                            Partner ID: {pt.id}
+                          </span>
+                          {pt.idNumber && (
+                            <span className="text-slate-700">· ID Card: {pt.idNumber}</span>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-700 font-semibold">
                           <span>📱 {pt.mobile}</span>
-                          <span>
-                            {pt.countryFlag} {pt.countryName}
+                          <span className="inline-flex items-center gap-1">
+                            <CountryFlagBadge
+                              code={pt.countryCode}
+                              flag={pt.countryFlag}
+                              name={pt.countryName}
+                              size={14}
+                            />
+                            <span>
+                              {pt.countryName} ({pt.countryCode} {pt.dialCode} · {pt.currencyCode})
+                            </span>
                           </span>
                           <span>🏙️ {pt.cityName}</span>
                         </div>
@@ -1660,7 +1727,7 @@ export function AdminSectionUsersPartnersHub({
                           Account Balance
                         </div>
                         <div className="text-sm font-black text-amber-950">
-                          {formatPrice(pt.accountBalance)}
+                          {formatAmountForCountry(pt.accountBalance, pt.currencyCode)}
                         </div>
                       </div>
                       <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
@@ -1674,7 +1741,7 @@ export function AdminSectionUsersPartnersHub({
                           Total Earning
                         </div>
                         <div className="text-sm font-black text-emerald-900">
-                          {formatPrice(pt.totalEarning)}
+                          {formatAmountForCountry(pt.totalEarning, pt.currencyCode)}
                         </div>
                       </div>
                     </div>
@@ -2122,7 +2189,16 @@ export function AdminSectionUsersPartnersHub({
                       <div><strong>Full Name:</strong> {c.fullName}</div>
                       <div><strong>Email:</strong> {c.email}</div>
                       <div><strong>Mobile Number:</strong> {c.mobile} {c.otpVerified ? '(OTP Verified ✓)' : ''}</div>
-                      <div><strong>Country Name:</strong> {c.countryFlag} {c.countryName}</div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <strong>Country:</strong>
+                        <CountryFlagBadge
+                          code={c.countryCode}
+                          flag={c.countryFlag}
+                          name={c.countryName}
+                          size={14}
+                        />
+                        <span>{c.countryName} ({c.countryCode} {c.dialCode} · {c.currencyCode})</span>
+                      </div>
                       <div><strong>City Name:</strong> {c.cityName}</div>
                       {c.source && (
                         <div><strong>Source:</strong> {c.source.toUpperCase()}</div>
@@ -2140,14 +2216,14 @@ export function AdminSectionUsersPartnersHub({
                       <div>
                         <strong>Account Balance:</strong>{' '}
                         <span className="text-emerald-700 font-black">
-                          {formatPrice(c.accountBalance)}
+                          {formatAmountForCountry(c.accountBalance, c.currencyCode)}
                         </span>
                       </div>
                       <div><strong>Total Orders:</strong> {c.totalOrders}</div>
                       <div>
                         <strong>Total Spent:</strong>{' '}
                         <span className="text-blue-700 font-black">
-                          {formatPrice(c.totalSpent)}
+                          {formatAmountForCountry(c.totalSpent, c.currencyCode)}
                         </span>
                       </div>
                     </div>
@@ -2372,8 +2448,16 @@ export function AdminSectionUsersPartnersHub({
                             {statusMeta.label}
                           </span>
                         </div>
-                        <div className="text-xs font-mono font-bold text-orange-700 break-all">
-                          Partner ID: {p.id}
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono font-bold break-all">
+                          <span className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 font-black">
+                            ID Account: {p.idAccountNumber}
+                          </span>
+                          <span className="text-orange-700">
+                            Partner ID: {p.id}
+                          </span>
+                          {p.idNumber && (
+                            <span className="text-slate-700">· ID Card: {p.idNumber}</span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-600">
                           Email: {p.email} {p.areaName ? `· Area: ${p.areaName}` : ''}
@@ -2395,7 +2479,16 @@ export function AdminSectionUsersPartnersHub({
                       <div><strong>Full Name:</strong> {p.fullName}</div>
                       <div><strong>Partner Type:</strong> {p.partnerType}</div>
                       <div><strong>Mobile Number:</strong> {p.mobile}</div>
-                      <div><strong>Country Name:</strong> {p.countryFlag} {p.countryName}</div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <strong>Country:</strong>
+                        <CountryFlagBadge
+                          code={p.countryCode}
+                          flag={p.countryFlag}
+                          name={p.countryName}
+                          size={14}
+                        />
+                        <span>{p.countryName} ({p.countryCode} {p.dialCode} · {p.currencyCode})</span>
+                      </div>
                       <div><strong>City Name:</strong> {p.cityName}</div>
                       <div><strong>Account Status:</strong> {statusMeta.label}</div>
                       {p.status === 'rejected' && p.rejectReason && (
@@ -2410,14 +2503,14 @@ export function AdminSectionUsersPartnersHub({
                       <div>
                         <strong>Account Balance:</strong>{' '}
                         <span className="text-amber-800 font-black">
-                          {formatPrice(p.accountBalance)}
+                          {formatAmountForCountry(p.accountBalance, p.currencyCode)}
                         </span>
                       </div>
                       <div><strong>Total Jobs:</strong> {p.totalJobs}</div>
                       <div>
                         <strong>Total Earning:</strong>{' '}
                         <span className="text-emerald-700 font-black">
-                          {formatPrice(p.totalEarning)}
+                          {formatAmountForCountry(p.totalEarning, p.currencyCode)}
                         </span>
                       </div>
                     </div>

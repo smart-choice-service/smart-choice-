@@ -1,14 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useGlobalCurrency } from '../../context/CurrencyContext';
 import { findCountryByCode, getCurrencyMeta } from '../../data/countriesData';
 import {
   type AdminProviderRecord,
   type AdminStaffAccount,
   buildProviderRecordFromPartnerAccount,
   getPartnerCommissionConfig,
+  resolveRecordCountryCode,
   type SuperAdminPanelState,
   updateSuperAdminState,
 } from '../../utils/adminPanelStore';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import {
   type PartnerAccount,
   updatePartnerAccountFromAdmin,
@@ -22,6 +27,7 @@ import { patchPartnerApprovalOnServer } from '../../utils/realtimeOrderSync';
 import { useServiceFinance } from '../../utils/serviceFinanceStore';
 import { useTaxiRidesStore } from '../../utils/taxiAdminStore';
 import { CountryFlagBadge } from '../CountryFlagBadge';
+import { resolvePartnerIdAccountInfo } from '../../utils/partnerIdAccount';
 import { AdminPaginationBar } from './AdminPaginationBar';
 import {
   AdminPartnerDetailsPage,
@@ -59,7 +65,6 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
   partners,
   onNotify,
 }) => {
-  const { formatPrice } = useGlobalCurrency();
   const finance = useServiceFinance();
   const taxiRides = useTaxiRidesStore();
 
@@ -154,7 +159,13 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
   const availableCountries = useMemo(() => {
     const codes = new Set<string>();
     for (const p of allMergedPartners) {
-      const cc = (p.countryCode || p.registrationProfile?.countryCode || 'AE').toUpperCase();
+      const acct = partnerAccountById.get(p.id);
+      const cc = resolveRecordCountryCode({
+        countryCode: p.countryCode || acct?.countryCode || p.registrationProfile?.countryCode,
+        city: p.city || acct?.partnerCity || p.registrationProfile?.city,
+        area: p.area,
+        contactNumber: p.contactNumber || acct?.mobile,
+      });
       codes.add(cc);
     }
     return Array.from(codes)
@@ -163,18 +174,24 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
         return { code, name: meta?.name || code, flag: meta?.flag || '' };
       })
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [allMergedPartners]);
+  }, [allMergedPartners, partnerAccountById]);
 
   const availableCities = useMemo(() => {
     const cities = new Set<string>();
     for (const p of allMergedPartners) {
-      const cc = (p.countryCode || p.registrationProfile?.countryCode || 'AE').toUpperCase();
+      const acct = partnerAccountById.get(p.id);
+      const cc = resolveRecordCountryCode({
+        countryCode: p.countryCode || acct?.countryCode || p.registrationProfile?.countryCode,
+        city: p.city || acct?.partnerCity || p.registrationProfile?.city,
+        area: p.area,
+        contactNumber: p.contactNumber || acct?.mobile,
+      });
       if (countryFilter !== 'ALL' && cc !== countryFilter) continue;
       const c = (p.city || p.registrationProfile?.city || '').trim();
       if (c) cities.add(c);
     }
     return Array.from(cities).sort((a, b) => a.localeCompare(b));
-  }, [allMergedPartners, countryFilter]);
+  }, [allMergedPartners, partnerAccountById, countryFilter]);
 
   const filteredPartners = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -182,7 +199,13 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
       .filter((p) => {
         const svcKey = classifyPartnerServiceKey(p);
         if (serviceFilter !== 'ALL' && svcKey !== serviceFilter) return false;
-        const cc = (p.countryCode || p.registrationProfile?.countryCode || 'AE').toUpperCase();
+        const acct = partnerAccountById.get(p.id);
+        const cc = resolveRecordCountryCode({
+          countryCode: p.countryCode || acct?.countryCode || p.registrationProfile?.countryCode,
+          city: p.city || acct?.partnerCity || p.registrationProfile?.city,
+          area: p.area,
+          contactNumber: p.contactNumber || acct?.mobile,
+        });
         if (countryFilter !== 'ALL' && cc !== countryFilter) return false;
         const cityVal = (p.city || p.registrationProfile?.city || '').trim();
         if (cityFilter !== 'ALL' && cityVal.toLowerCase() !== cityFilter.toLowerCase()) {
@@ -197,9 +220,17 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
         }
         if (!q) return true;
         const rp = p.registrationProfile;
+        const idAcct = resolvePartnerIdAccountInfo({
+          partnerId: p.id,
+          idAccountNumber: p.idAccountNumber || acct?.idAccountNumber,
+          idNumber: rp?.idNumber || acct?.vehicleDetails?.idNumber,
+          serviceId: p.originalServiceId || p.serviceId,
+          countryCode: cc,
+        });
         const blob = [
           p.name,
           p.id,
+          idAcct.idAccountNumber,
           p.contactNumber,
           p.email,
           p.city,
@@ -237,6 +268,7 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
       });
   }, [
     allMergedPartners,
+    partnerAccountById,
     serviceFilter,
     countryFilter,
     cityFilter,
@@ -418,7 +450,7 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search Name, Mobile, ID/CNIC, Plate, Shop..."
+              placeholder="Search Name, ID Account, Partner ID, Mobile, ID/CNIC..."
               className="w-full bg-white border border-slate-300 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500"
             />
           </div>
@@ -497,9 +529,16 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
             const svcKey = classifyPartnerServiceKey(prov);
             const svcLabel = getPartnerServiceDisplayLabel(svcKey);
             const rp = prov.registrationProfile;
-            const cc = (prov.countryCode || rp?.countryCode || 'AE').toUpperCase();
-            const countryMeta = findCountryByCode(cc);
-            const currencyMeta = getCurrencyMeta(countryMeta?.currency || 'AED');
+            const acctMatch = partnerAccountById.get(prov.id);
+            const cMeta = resolveCountryMeta({
+              countryCode: prov.countryCode || acctMatch?.countryCode || rp?.countryCode,
+              currency: acctMatch?.currency,
+              city: prov.city || acctMatch?.partnerCity || rp?.city,
+              area: prov.area || rp?.area,
+              contactNumber: prov.contactNumber || acctMatch?.mobile,
+            });
+            const cc = cMeta.code;
+            const currencyMeta = getCurrencyMeta(cMeta.currency);
             const avatar =
               rp?.selfiePhoto?.firebaseUrl ||
               rp?.selfiePhoto?.url ||
@@ -597,21 +636,44 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
                       )}
                     </div>
 
+                    {(() => {
+                      const idAcct = resolvePartnerIdAccountInfo({
+                        partnerId: prov.id,
+                        idAccountNumber: prov.idAccountNumber || acctMatch?.idAccountNumber,
+                        idNumber: rp?.idNumber || acctMatch?.vehicleDetails?.idNumber,
+                        serviceId: prov.originalServiceId || prov.serviceId,
+                        countryCode: cc,
+                      });
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                          <span className="px-2 py-0.5 rounded-md bg-slate-900 text-amber-300 font-black">
+                            ID Account: {idAcct.idAccountNumber}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700 font-bold">
+                            Partner ID: {prov.id}
+                          </span>
+                        </div>
+                      );
+                    })()}
+
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
-                      <span className="inline-flex items-center gap-1 font-semibold text-slate-800">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
                         <CountryFlagBadge
                           code={cc}
-                          flag={countryMeta?.flag || ''}
-                          name={countryMeta?.name || cc}
+                          flag={cMeta.flag}
+                          name={cMeta.name}
                           size={14}
                         />
-                        <span>{countryMeta?.name || cc}</span>
+                        <span>{cMeta.name}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-black text-slate-800">
+                          {cMeta.code} ({cMeta.dialCode}) · {cMeta.currency}
+                        </span>
                       </span>
                       <span>·</span>
                       <span>{prov.city || rp?.city || '—'}</span>
                       <span>·</span>
                       <span className="font-mono tabular-nums text-slate-800">
-                        {prov.contactNumber || '—'}
+                        {formatPhoneWithCountryCode(prov.contactNumber || acctMatch?.mobile, cc)}
                       </span>
                       {rp?.idNumber && (
                         <>
@@ -633,13 +695,15 @@ export const AdminSectionPartnerManagement: React.FC<AdminSectionPartnerManageme
                         {deliv.completed} Done · {deliv.cancelled} Cancel)
                       </span>
                       <span>
-                        Earnings: <strong>{formatPrice(pay.totalEarnings)}</strong> (Pending:{' '}
+                        Earnings:{' '}
+                        <strong>{formatAmountForCountry(pay.totalEarnings, cMeta.currency)}</strong>{' '}
+                        (Pending:{' '}
                         <strong className="text-amber-800">
-                          {formatPrice(pay.pendingPayment)}
+                          {formatAmountForCountry(pay.pendingPayment, cMeta.currency)}
                         </strong>{' '}
                         · Paid:{' '}
                         <strong className="text-emerald-800">
-                          {formatPrice(pay.paidAmount)}
+                          {formatAmountForCountry(pay.paidAmount, cMeta.currency)}
                         </strong>
                         )
                       </span>

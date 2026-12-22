@@ -1,4 +1,5 @@
-import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { SubAppMenuButton } from '../SubAppMenuButton';
 import {
   type CollectedPaymentType,
   getOrderPaymentBadgeType,
@@ -51,7 +52,8 @@ import {
 } from './initialData';
 import type { NewPartnerApplicationPayload } from './JoinAsProfessionalScreen';
 import { LiveMapWidget } from './LiveMapWidget';
-import { MessagesTabView } from './MessagesTabView';
+import { useOrderChatUnreadCounts } from '../../utils/orderGroupChatStore';
+import { OrderGroupChatView } from '../OrderGroupChatView';
 import { PlasterWallIcon } from './PlasterWallIcon';
 import { ProfileTabView } from './ProfileTabView';
 import type {
@@ -218,6 +220,20 @@ export function SmartChoiceHomeScreen({
     return () => window.clearInterval(id);
   }, [hasPartnerPendingDeadlines]);
 
+  const hsChatViewerId = (userProfile.phone || userProfile.email || userProfile.fullName || 'customer')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  const { totalUnread: hsUnreadChatCount } = useOrderChatUnreadCounts(
+    isPartnerView ? 'partner' : 'customer',
+    hsChatViewerId,
+    'homeservices',
+    {
+      partnerNameFilter: isPartnerView ? userProfile.fullName : undefined,
+      customerNameFilter: !isPartnerView ? userProfile.fullName : undefined,
+      fallbackOrderIds: bookings.map((b) => b.id),
+    }
+  );
+
   useEffect(() => {
     if (isPartnerView && (activeTab === 'home' || activeTab === 'saved')) {
       onChangeTab('grab-order');
@@ -268,31 +284,55 @@ export function SmartChoiceHomeScreen({
   };
 
   const countryServices = useMemo<HomeServiceCard[]>(() => {
-    const baseCards: HomeServiceCard[] = getServicesForCountry(activeCountry).map((card) => {
-      const cfg = homeConfig.services.find((s) => s.id === card.id || s.bookingKey === card.bookingKey);
-      return cfg
-        ? {
-            ...card,
+    const configById = new Map(homeConfig.services.map((s) => [s.id, s]));
+    const configByBookingKey = new Map(homeConfig.services.map((s) => [s.bookingKey, s]));
+    const countryBaseCards = getServicesForCountry(activeCountry);
+    const countryCardById = new Map(countryBaseCards.map((c) => [c.id, c]));
+
+    // Build managed cards respecting Admin order, edits, hide, and delete flags
+    const managedOrderedCards: HomeServiceCard[] = [...homeConfig.services]
+      .sort((a, b) => a.orderIndex - b.orderIndex)
+      .filter((cfg) => !cfg.isHidden && !cfg.isDeleted)
+      .filter((cfg) => cfg.isCustom || countryCardById.has(cfg.id))
+      .map((cfg) => {
+        const base = countryCardById.get(cfg.id);
+        if (base) {
+          return {
+            ...base,
+            title: cfg.name || base.title,
+            subtitle:
+              cfg.details && cfg.details !== `${base.title} — Verified Smart Choice Home Service`
+                ? cfg.details
+                : base.subtitle,
+            serviceCategory: cfg.serviceCategory || base.serviceCategory,
             priceAed: cfg.priceAed,
-            imageUrl: cfg.imageUrl || card.imageUrl,
-            priceUnitLabel: cfg.priceUnitLabel || card.priceUnitLabel,
-          }
-        : card;
+            imageUrl: cfg.imageUrl || base.imageUrl,
+            priceUnitLabel: cfg.priceUnitLabel || base.priceUnitLabel,
+          };
+        }
+        return {
+          id: cfg.id,
+          title: cfg.name,
+          subtitle: cfg.details || undefined,
+          imageUrl: cfg.imageUrl,
+          bookingKey: cfg.bookingKey,
+          serviceCategory: cfg.serviceCategory,
+          priceAed: cfg.priceAed,
+          priceUnitLabel: cfg.priceUnitLabel,
+          isCustomAdded: true,
+        };
+      });
+
+    // Ensure any country-only card missing from config still appears unless hidden/deleted
+    const includedIds = new Set(managedOrderedCards.map((c) => c.id));
+    const missingBaseCards = countryBaseCards.filter((card) => {
+      if (includedIds.has(card.id)) return false;
+      const cfg = configById.get(card.id) || configByBookingKey.get(card.bookingKey);
+      return !cfg;
     });
-    const customCards: HomeServiceCard[] = homeConfig.services
-      .filter((s) => s.isCustom)
-      .map((s) => ({
-        id: s.id,
-        title: s.name,
-        imageUrl: s.imageUrl,
-        bookingKey: s.bookingKey,
-        serviceCategory: s.serviceCategory,
-        priceAed: s.priceAed,
-        isCustomAdded: true,
-      }));
-    const existingNames = new Set(
-      [...baseCards, ...customCards].map((c) => c.title.trim().toLowerCase()),
-    );
+
+    const coreCards = [...managedOrderedCards, ...missingBaseCards];
+    const existingNames = new Set(coreCards.map((c) => c.title.trim().toLowerCase()));
     const activeIsoUpper = activeCountry.isoCode.trim().toUpperCase();
     const partnerPortalCards: HomeServiceCard[] = (portal.catalogByService.homeservices || [])
       .filter(
@@ -309,7 +349,7 @@ export function SmartChoiceHomeScreen({
           id: item.id,
           title: item.name,
           subtitle: item.serviceLocation || item.category || undefined,
-          imageUrl: item.photos?.[0] || baseCards[0]?.imageUrl || HOME_IMAGES.acService,
+          imageUrl: item.photos?.[0] || coreCards[0]?.imageUrl || HOME_IMAGES.acService,
           bookingKey: item.id,
           serviceCategory: item.category || item.name,
           priceAed: finalPrice,
@@ -320,7 +360,7 @@ export function SmartChoiceHomeScreen({
           isCustomAdded: true,
         };
       });
-    const list: HomeServiceCard[] = [...partnerPortalCards, ...baseCards, ...customCards];
+    const list: HomeServiceCard[] = [...partnerPortalCards, ...coreCards];
     if (homeConfig.others.enabled) {
       list.push({
         id: 'srv-others',
@@ -505,9 +545,25 @@ export function SmartChoiceHomeScreen({
     return matchedNonOthers;
   }, [searchQuery, countryServices]);
 
-  const savedServices = useMemo(
-    () => HOME_SERVICE_CARDS.filter((s) => savedServiceIds.includes(s.id)),
-    [savedServiceIds],
+  const savedServices = useMemo<HomeServiceCard[]>(
+    () =>
+      [...homeConfig.services]
+        .filter((s) => savedServiceIds.includes(s.id) && !s.isHidden && !s.isDeleted)
+        .sort((a, b) => a.orderIndex - b.orderIndex)
+        .map((s) => {
+          const base = HOME_SERVICE_CARDS.find((c) => c.id === s.id);
+          return {
+            id: s.id,
+            title: s.name || base?.title || 'Service',
+            subtitle: s.details || base?.subtitle,
+            imageUrl: s.imageUrl || base?.imageUrl || '',
+            bookingKey: s.bookingKey || base?.bookingKey || s.id,
+            serviceCategory: s.serviceCategory || base?.serviceCategory || s.name,
+            priceAed: s.priceAed,
+            priceUnitLabel: s.priceUnitLabel || base?.priceUnitLabel,
+          };
+        }),
+    [savedServiceIds, homeConfig.services],
   );
 
   const locationDisplay = getCountryDisplayHub(activeCountry);
@@ -603,24 +659,80 @@ export function SmartChoiceHomeScreen({
     userProfile.phone,
   ]);
 
-  const requestFilterCounts = useMemo(
-    () => ({
-      total: visibleRequests.length,
-      accepted: visibleRequests.filter((b) => b.status !== 'Pending' && b.status !== 'Cancelled').length,
-      pending: visibleRequests.filter((b) => b.status === 'Pending').length,
-      cancelled: visibleRequests.filter((b) => b.status === 'Cancelled').length,
-      inProgress: visibleRequests.filter((b) => b.status === 'In Progress').length,
-    }),
-    [visibleRequests],
+  const getEffectiveRequestStatus = useCallback(
+    (b: BookingItem) => {
+      const finRec = finance.orders.find((f) => f.id === b.id);
+      const fallbackStageIdx =
+        b.status === 'Completed'
+          ? 5
+          : b.status === 'In Progress'
+            ? 4
+            : b.status === 'Scheduled'
+              ? 1
+              : 0;
+      const liveStageIdx =
+        finRec && typeof finRec.flowStageIndex === 'number'
+          ? Math.max(finRec.flowStageIndex, b.status === 'Completed' ? 5 : 0)
+          : fallbackStageIdx;
+      const liveBookingStatus: BookingStatus =
+        finRec?.bookingStatus === 'cancelled' || b.status === 'Cancelled'
+          ? 'Cancelled'
+          : finRec?.bookingStatus === 'completed' || liveStageIdx >= 5 || b.status === 'Completed'
+            ? 'Completed'
+            : finRec?.bookingStatus === 'in_progress' || liveStageIdx >= 2 || b.status === 'In Progress'
+              ? 'In Progress'
+              : finRec?.bookingStatus === 'accepted' || liveStageIdx >= 1 || b.status === 'Scheduled'
+                ? 'Scheduled'
+                : 'Pending';
+      return { finRec, liveStageIdx, liveBookingStatus };
+    },
+    [finance.orders],
   );
+
+  const isStrictNewOrder = useCallback(
+    (b: BookingItem) => {
+      const { liveStageIdx, liveBookingStatus } = getEffectiveRequestStatus(b);
+      if (liveBookingStatus === 'Completed' || liveBookingStatus === 'Cancelled') return false;
+      if (liveBookingStatus === 'In Progress' || liveStageIdx >= 2) return false;
+      return liveStageIdx === 0 || liveStageIdx === 1;
+    },
+    [getEffectiveRequestStatus],
+  );
+
+  const requestFilterCounts = useMemo(() => {
+    let accepted = 0;
+    let pending = 0;
+    let cancelled = 0;
+    let inProgress = 0;
+    for (const b of visibleRequests) {
+      const { liveBookingStatus } = getEffectiveRequestStatus(b);
+      if (isStrictNewOrder(b)) accepted += 1;
+      if (liveBookingStatus === 'Pending') pending += 1;
+      if (liveBookingStatus === 'Cancelled') cancelled += 1;
+      if (liveBookingStatus === 'In Progress') inProgress += 1;
+    }
+    return {
+      total: visibleRequests.length,
+      accepted,
+      pending,
+      cancelled,
+      inProgress,
+    };
+  }, [visibleRequests, getEffectiveRequestStatus, isStrictNewOrder]);
 
   const filteredRequests = useMemo(() => {
     if (requestStatusFilter === 'all') return visibleRequests;
-    if (requestStatusFilter === 'pending') return visibleRequests.filter((b) => b.status === 'Pending');
-    if (requestStatusFilter === 'cancelled') return visibleRequests.filter((b) => b.status === 'Cancelled');
-    if (requestStatusFilter === 'in_progress') return visibleRequests.filter((b) => b.status === 'In Progress');
-    return visibleRequests.filter((b) => b.status !== 'Pending' && b.status !== 'Cancelled');
-  }, [visibleRequests, requestStatusFilter]);
+    if (requestStatusFilter === 'pending') {
+      return visibleRequests.filter((b) => getEffectiveRequestStatus(b).liveBookingStatus === 'Pending');
+    }
+    if (requestStatusFilter === 'cancelled') {
+      return visibleRequests.filter((b) => getEffectiveRequestStatus(b).liveBookingStatus === 'Cancelled');
+    }
+    if (requestStatusFilter === 'in_progress') {
+      return visibleRequests.filter((b) => getEffectiveRequestStatus(b).liveBookingStatus === 'In Progress');
+    }
+    return visibleRequests.filter((b) => isStrictNewOrder(b));
+  }, [visibleRequests, requestStatusFilter, getEffectiveRequestStatus, isStrictNewOrder]);
 
   const getBookingServiceKey = (serviceName: string) => {
     return (
@@ -648,17 +760,12 @@ export function SmartChoiceHomeScreen({
       {/* Inline Sticky Top Header with Back Button */}
       <header className="sticky top-0 z-30 bg-surface border-b border-outline-variant/70 px-3 py-2 flex items-center gap-2 shrink-0">
         {onBackToSuperApp && (
-          <button
-            type="button"
-            onClick={onBackToSuperApp}
-            aria-label="Back to Smart Choice Cards"
-            className="h-8 px-2.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1 shadow-xs transition-colors cursor-pointer shrink-0"
-          >
-            <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
-              arrow_back
-            </span>
-            <span>Back</span>
-          </button>
+          <SubAppMenuButton
+            currentServiceId="homeservices"
+            onGoHome={onBackToSuperApp}
+            variant="dark"
+            className="h-8 rounded-lg"
+          />
         )}
 
         {!isPartnerView && effectiveTab === 'home' ? (
@@ -1371,6 +1478,7 @@ export function SmartChoiceHomeScreen({
               onChange={setRequestStatusFilter}
               counts={requestFilterCounts}
               theme="light"
+              variant="colored"
             />
 
             {filteredRequests.length === 0 ? (
@@ -1380,7 +1488,7 @@ export function SmartChoiceHomeScreen({
                     ? isPartnerView
                       ? `No incoming bookings in ${activeCountry.name} yet`
                       : `No active bookings in ${activeCountry.name} yet`
-                    : `No ${requestStatusFilter.replace('_', ' ')} Home Service bookings yet`}
+                    : `No ${requestStatusFilter === 'accepted' ? 'New Order' : requestStatusFilter.replace('_', ' ')} Home Service bookings yet`}
                 </p>
                 {!isPartnerView && visibleRequests.length === 0 && (
                   <>
@@ -1400,7 +1508,26 @@ export function SmartChoiceHomeScreen({
               </div>
             ) : (
               filteredRequests.slice(0, 15).map((b) => {
-                const matchedPartner = partners.find((p) => p.name === b.partnerName) ?? null;
+                const { finRec, liveStageIdx, liveBookingStatus } = getEffectiveRequestStatus(b);
+                const livePartnerName =
+                  (finRec?.partnerName && !/searching nearby/i.test(finRec.partnerName)
+                    ? finRec.partnerName
+                    : '') ||
+                  (b.partnerName && !/searching nearby/i.test(b.partnerName) ? b.partnerName : '') ||
+                  '';
+                const liveStageLabels = [
+                  'Order Placed',
+                  'Partner Assigned',
+                  'Partner On The Way',
+                  'Arrived',
+                  'Service Started',
+                  'Completed',
+                ];
+                const liveStageLabel =
+                  liveBookingStatus === 'Cancelled'
+                    ? 'Cancelled'
+                    : liveStageLabels[Math.max(0, Math.min(5, liveStageIdx))];
+                const matchedPartner = partners.find((p) => p.name === livePartnerName) ?? null;
                 const matchedCustomer =
                   customers.find(
                     (c) =>
@@ -1431,7 +1558,11 @@ export function SmartChoiceHomeScreen({
                             <p className="font-title text-[13px] font-bold text-on-surface truncate">
                               {isPartnerView
                                 ? `${b.customerName} - ${b.service}${b.subService ? ` (${b.subService})` : ''}`
-                                : `${b.service} - ${b.partnerName || 'Assigning'}`}
+                                : liveBookingStatus === 'Pending' || (!livePartnerName && liveStageIdx === 0)
+                                  ? `${b.service} - Waiting for Partner`
+                                  : livePartnerName
+                                    ? `${b.service} - ${livePartnerName}`
+                                    : `${b.service} - ${liveStageLabel}`}
                             </p>
                           </div>
                           <p className="font-body text-[11px] text-on-surface-variant truncate mt-0.5">
@@ -1440,23 +1571,23 @@ export function SmartChoiceHomeScreen({
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <span
-                            className={`rounded-full px-2 py-0.5 font-label text-[10px] font-semibold ${
-                              b.status === 'Completed' || b.status === 'Scheduled'
+                            className={`rounded-full px-2 py-0.5 font-label text-[10px] font-semibold whitespace-nowrap ${
+                              liveBookingStatus === 'Completed'
                                 ? 'bg-success-container text-on-success-container'
-                                : b.status === 'In Progress'
-                                  ? 'bg-primary-container text-on-primary-container'
-                                  : b.status === 'Cancelled'
-                                    ? 'bg-error-container text-on-error-container'
-                                    : 'bg-warning-container text-on-warning-container'
+                                : liveBookingStatus === 'Cancelled'
+                                  ? 'bg-error-container text-on-error-container'
+                                  : liveStageIdx === 4
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : liveStageIdx === 3
+                                      ? 'bg-purple-100 text-purple-800'
+                                      : liveStageIdx === 2
+                                        ? 'bg-blue-100 text-blue-800'
+                                        : liveStageIdx === 1
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-warning-container text-on-warning-container'
                             }`}
                           >
-                            {b.status === 'Scheduled'
-                              ? isPartnerView
-                                ? 'Accepted'
-                                : 'Confirmed'
-                              : b.status === 'Pending'
-                                ? 'Pending'
-                                : b.status}
+                            {liveStageLabel}
                           </span>
                           <span className="rounded-md bg-primary text-on-primary px-2 py-0.5 font-label text-[10px] font-bold">
                             Details
@@ -1556,16 +1687,34 @@ export function SmartChoiceHomeScreen({
                         {b.service}
                         {b.subService ? ` · ${b.subService}` : ''}
                       </span>
-                      <span className="font-mono text-[13px] font-bold text-on-surface tabular-nums">
+                      <span className="font-mono text-[13px] font-bold text-on-surface tabular-nums text-right">
                         {(() => {
                           if (!isPartnerView) return formatPrice(b.amountAed);
+                          if (b.status !== 'Completed') {
+                            return `Collect from Customer: ${formatPrice(b.amountAed)}`;
+                          }
                           const matchedFinOrd = finance.orders.find((o) => o.id === b.id);
                           const serviceCommPct = getHomeServiceCommissionPct(b.service);
-                          const workerSharePct = (100 - serviceCommPct) / 100;
-                          const workerEarning = matchedFinOrd
-                            ? (matchedFinOrd.netPartnerCreditedAmount ?? matchedFinOrd.partnerEarningAmount)
-                            : Math.round(b.amountAed * workerSharePct * 100) / 100;
-                          return `Your Earning: ${formatPrice(workerEarning)}`;
+                          const commAmt = matchedFinOrd
+                            ? (matchedFinOrd.eatsCommissionAmount || 0)
+                            : Math.round(b.amountAed * (serviceCommPct / 100) * 100) / 100;
+                          const workerEarning = Math.max(
+                            0,
+                            Math.round((b.amountAed - commAmt) * 100) / 100
+                          );
+                          return (
+                            <span className="block text-[11px] leading-tight">
+                              <span className="block text-emerald-700">
+                                Total Received: + {formatPrice(b.amountAed)}
+                              </span>
+                              <span className="block text-rose-600">
+                                Company Commission: - {formatPrice(commAmt)}
+                              </span>
+                              <span className="block font-extrabold text-on-surface">
+                                Your Net Earning: {formatPrice(workerEarning)}
+                              </span>
+                            </span>
+                          );
                         })()}
                       </span>
                     </div>
@@ -1598,19 +1747,6 @@ export function SmartChoiceHomeScreen({
                     )}
 
                     {(() => {
-                      const finRec = finance.orders.find((f) => f.id === b.id);
-                      const fallbackStageIdx =
-                        b.status === 'Completed'
-                          ? 5
-                          : b.status === 'In Progress'
-                            ? 3
-                            : b.status === 'Scheduled'
-                              ? 1
-                              : 0;
-                      const stageIdx =
-                        typeof finRec?.flowStageIndex === 'number'
-                          ? finRec.flowStageIndex
-                          : fallbackStageIdx;
                       const payBadge = finRec
                         ? getOrderPaymentBadgeType(finRec)
                         : (b.paymentMethod || '').toLowerCase().includes('cash')
@@ -1623,14 +1759,15 @@ export function SmartChoiceHomeScreen({
                         <div className="space-y-1.5 pt-1">
                           <LiveOrderTrackingBar
                             compact
-                            stageIndex={stageIdx}
-                            bookingStatus={b.status === 'Cancelled' ? 'cancelled' : finRec?.bookingStatus}
+                            serviceId="homeservices"
+                            stageIndex={liveStageIdx}
+                            bookingStatus={liveBookingStatus === 'Cancelled' ? 'cancelled' : finRec?.bookingStatus}
                             collectedPaymentType={payBadge}
                             paymentClearStatus={clearLabel}
                           />
-                          {b.status === 'Completed' && payBadge === 'CASH' && (
+                          {liveBookingStatus === 'Completed' && payBadge === 'CASH' && (
                             <div className="rounded-lg bg-amber-50 border border-amber-300 px-2.5 py-1 text-[10px] font-bold text-amber-900">
-                              Cash Collected by {finRec?.collectedByPartnerName || b.partnerName || 'Partner'} · Clear Due Admin Ledger
+                              Cash Collected by {finRec?.collectedByPartnerName || livePartnerName || 'Partner'} · Clear Due Admin Ledger
                             </div>
                           )}
                         </div>
@@ -1705,33 +1842,46 @@ export function SmartChoiceHomeScreen({
                           </button>
                         </div>
                       </div>
+                    ) : liveBookingStatus === 'Pending' || (!livePartnerName && liveStageIdx === 0) ? (
+                      <div className="rounded-lg bg-surface border border-outline-variant p-2.5 flex items-center gap-2.5">
+                        <div className="w-9 h-9 rounded-full bg-amber-100 text-amber-700 border border-amber-300 flex items-center justify-center shrink-0">
+                          <span className="material-symbols-outlined text-[18px] animate-pulse">
+                            hourglass_top
+                          </span>
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="font-title text-[12px] font-bold text-on-surface truncate">
+                            Finding nearby available partner...
+                          </p>
+                          <p className="font-label text-[10px] font-semibold text-on-surface-variant">
+                            Request sent to all nearby online partners. Partner details appear once accepted.
+                          </p>
+                        </div>
+                      </div>
                     ) : (
                       <div className="rounded-lg bg-surface border border-outline-variant p-2.5 flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <HsResilientImage
                             src={partnerAvatar}
-                            alt={b.partnerName || 'Specialist'}
+                            alt={livePartnerName || 'Assigned Partner'}
                             className="w-9 h-9 rounded-full object-cover border border-outline-variant shrink-0"
                             fallbackIcon="engineering"
                           />
                           <div className="min-w-0">
                             <p className="font-title text-[12px] font-bold text-on-surface truncate">
-                              {b.partnerName || 'Assigning nearest specialist...'}
+                              {livePartnerName || 'Assigned Partner'}
                             </p>
                             {b.companyName && (
                               <p className="font-label text-[10px] font-semibold text-accent truncate">
                                 Company: {b.companyName}
                               </p>
                             )}
-                            {b.partnerName && (
-                              <p className="font-label text-[10px] font-semibold text-primary truncate">
-                                Verified Specialist · In-App Chat &amp; Call Only
-                              </p>
-                            )}
+                            <p className="font-label text-[10px] font-semibold text-primary truncate">
+                              {liveStageLabel} · In-App Chat &amp; Call Only
+                            </p>
                           </div>
                         </div>
-                        {b.partnerName && (
-                          <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
                               onClick={() =>
@@ -1749,7 +1899,7 @@ export function SmartChoiceHomeScreen({
                               type="button"
                               onClick={() =>
                                 onChatWithPeer(
-                                  b.partnerName!,
+                                  livePartnerName || 'Assigned Partner',
                                   `${b.service} · ${b.id}`,
                                   getBookingServiceKey(b.service),
                                   partnerAvatar,
@@ -1760,7 +1910,6 @@ export function SmartChoiceHomeScreen({
                               Chat
                             </button>
                           </div>
-                        )}
                       </div>
                     )}
 
@@ -1777,21 +1926,10 @@ export function SmartChoiceHomeScreen({
                       </div>
                     )}
 
-                    {!isPartnerView && b.status !== 'Completed' && b.status !== 'Cancelled' && (
-                      <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
-                        <span className="font-semibold text-emerald-900">
-                          Customer Completion OTP (Share after work):
-                        </span>
-                        <span className="font-mono font-extrabold text-emerald-950 bg-white border border-emerald-300 rounded px-2 py-0.5 tracking-widest">
-                          {b.deliveryOtp || finance.orders.find((o) => o.id === b.id)?.deliveryOtp || '4820'}
-                        </span>
-                      </div>
-                    )}
-
                     <div className="flex flex-wrap items-center gap-1.5 pt-1">
                       {isPartnerView && (
                         <>
-                          {b.status === 'Pending' && (
+                          {liveBookingStatus === 'Pending' && (
                             homePartnerWallet.isBlockedByUdhaar ? (
                               <span className="rounded-md bg-red-600 text-white px-2.5 py-1 font-label text-[11px] font-bold">
                                 Clear Your Dues To Get New Work
@@ -1821,7 +1959,7 @@ export function SmartChoiceHomeScreen({
                               </>
                             )
                           )}
-                          {b.status === 'Scheduled' && (
+                          {liveBookingStatus === 'Scheduled' && (
                             <button
                               type="button"
                               onClick={() => onUpdateBookingStatus(b.id, 'In Progress')}
@@ -1830,69 +1968,27 @@ export function SmartChoiceHomeScreen({
                               Start Work
                             </button>
                           )}
-                          {b.status === 'In Progress' && (
-                            <div className="w-full flex flex-col gap-1.5 bg-emerald-50 border border-emerald-300 rounded-lg p-2">
-                              <div className="flex items-center gap-1.5">
-                                <input
-                                  type="text"
-                                  maxLength={6}
-                                  value={otpByBooking[b.id] ?? ''}
-                                  onChange={(e) => {
-                                    setOtpByBooking((prev) => ({
-                                      ...prev,
-                                      [b.id]: e.target.value,
-                                    }));
-                                    setOtpErrByBooking((prev) => ({ ...prev, [b.id]: '' }));
-                                  }}
-                                  placeholder="Enter 4-digit Customer OTP"
-                                  className="flex-1 rounded-md bg-white border border-emerald-300 px-2.5 py-1 font-mono text-[11px] font-bold text-slate-900"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const code = (otpByBooking[b.id] || '').trim();
-                                    const expected =
-                                      b.deliveryOtp ||
-                                      finance.orders.find((o) => o.id === b.id)?.deliveryOtp ||
-                                      '4820';
-                                    if (!code) {
-                                      setOtpErrByBooking((prev) => ({
-                                        ...prev,
-                                        [b.id]: `OTP mandatory! Enter Customer 4-digit OTP (${expected}).`,
-                                      }));
-                                      return;
-                                    }
-                                    if (code !== expected) {
-                                      setOtpErrByBooking((prev) => ({
-                                        ...prev,
-                                        [b.id]: `Invalid OTP. Ask Customer for OTP (${expected}).`,
-                                      }));
-                                      return;
-                                    }
-                                    setPaymentModalBooking({
-                                      bookingId: b.id,
-                                      otpCode: code,
-                                      order: {
-                                        id: b.id,
-                                        customerName: b.customerName,
-                                        summary: `${b.service}${b.subService ? ` — ${b.subService}` : ''}`,
-                                        amount: b.amountAed,
-                                        currentPaymentMethod: b.paymentMethod || preferredPayMethod,
-                                        serviceLabel: 'HOME SERVICE',
-                                      },
-                                    });
-                                  }}
-                                  className="rounded-md bg-emerald-600 hover:bg-emerald-700 active:scale-95 transition-transform text-white px-3 py-1 font-label text-[11px] font-bold cursor-pointer whitespace-nowrap"
-                                >
-                                  Verify OTP &amp; Complete Job
-                                </button>
-                              </div>
-                              {otpErrByBooking[b.id] && (
-                                <p className="text-[10px] font-bold text-red-600">
-                                  {otpErrByBooking[b.id]}
-                                </p>
-                              )}
-                            </div>
+                          {liveBookingStatus === 'In Progress' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPaymentModalBooking({
+                                  bookingId: b.id,
+                                  otpCode: undefined,
+                                  order: {
+                                    id: b.id,
+                                    customerName: b.customerName,
+                                    summary: `${b.service}${b.subService ? ` — ${b.subService}` : ''}`,
+                                    amount: b.amountAed,
+                                    currentPaymentMethod: b.paymentMethod || preferredPayMethod,
+                                    serviceLabel: 'HOME SERVICE',
+                                  },
+                                });
+                              }}
+                              className="rounded-md bg-emerald-600 hover:bg-emerald-700 active:scale-95 transition-transform text-white px-3 py-1.5 font-label text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                            >
+                              Complete Job
+                            </button>
                           )}
                           {(b.status === 'Pending' || b.status === 'Scheduled') && (
                             <button
@@ -1976,7 +2072,7 @@ export function SmartChoiceHomeScreen({
                             status: b.status,
                             countryCode: b.countryIso || activeCountry.isoCode,
                             paymentMethod: b.paymentMethod || 'Card',
-                            deliveryOtp: b.deliveryOtp,
+                            ...(isPartnerView ? {} : { deliveryOtp: b.deliveryOtp }),
                             summary: `${b.service}${b.subService ? ` — ${b.subService}` : ''}`,
                             totalAmount: b.amountAed ?? 120,
                             viewerRole: isPartnerView ? 'partner' : 'customer',
@@ -2015,6 +2111,7 @@ export function SmartChoiceHomeScreen({
                         partnerPins={partnerMapPins}
                         activePartnerName={b.partnerName}
                         showNavigateButton
+                        showSatelliteBar={b.status !== 'Completed' && b.status !== 'Cancelled'}
                         compact
                       />
                     </div>
@@ -2038,21 +2135,65 @@ export function SmartChoiceHomeScreen({
           </section>
         )}
 
-        {effectiveTab === 'messages' && (
-          <MessagesTabView
-            threads={chatThreads}
-            activeThreadId={activeChatThreadId}
-            onSelectThread={onSelectChatThread}
-            activeAddress={customerLocation.label || userProfile.address}
-            activeLat={customerLocation.lat}
-            activeLng={customerLocation.lng}
-            isPartnerView={isPartnerView}
-            countryCode={activeCountry.isoCode}
-            onSendMessage={onSendChatMessage}
-            onOpenBooking={onOpenBooking}
-            onChatOpenChange={setIsChatOpen}
-          />
-        )}
+        {effectiveTab === 'messages' && (() => {
+          const viewerId = (userProfile.phone || userProfile.email || userProfile.fullName || 'customer')
+            .trim()
+            .replace(/[^a-zA-Z0-9_-]/g, '');
+          const customerKey = viewerId || 'guest';
+          const hsRooms =
+            bookings.length > 0
+              ? bookings.map((b) => {
+                  const matchedPartner = partners.find(
+                    (p) => p.id === b.partnerId || (b.partnerName && p.name === b.partnerName),
+                  );
+                  return {
+                    orderId: b.id,
+                    serviceId: 'homeservices',
+                    customerName: b.customerName || userProfile.fullName || 'Customer',
+                    customerPhone: b.customerPhone || userProfile.phone || '',
+                    customerPhoto: b.customerPhoto || undefined,
+                    partnerId: b.partnerId || undefined,
+                    partnerName: b.partnerName || undefined,
+                    partnerPhoto: b.partnerPhoto || matchedPartner?.avatarUrl || undefined,
+                    orderSummary: `${b.service}${b.subService ? ` · ${b.subService}` : ''}`,
+                    orderStatus: b.status,
+                    countryCode: b.countryIso || activeCountry.isoCode,
+                  };
+                })
+              : [
+                  {
+                    orderId: `HS-CHAT-${customerKey}`,
+                    serviceId: 'homeservices',
+                    customerName: userProfile.fullName || 'Customer',
+                    customerPhone: userProfile.phone || '',
+                    orderSummary: 'Home Services Customer & Partner Chat',
+                    orderStatus: 'Active',
+                    countryCode: activeCountry.isoCode,
+                  },
+                ];
+          const matchedInitial =
+            activeChatThreadId && hsRooms.some((r) => r.orderId === activeChatThreadId)
+              ? activeChatThreadId
+              : undefined;
+          return (
+            <section className="space-y-3" aria-label="Home Services Messages">
+              <OrderGroupChatView
+                viewerRole={isPartnerView ? 'partner' : 'customer'}
+                viewerId={viewerId}
+                viewerName={userProfile.fullName || (isPartnerView ? 'Partner' : 'Customer')}
+                theme="light"
+                serviceFilter="homeservices"
+                customerNameFilter={!isPartnerView ? userProfile.fullName : undefined}
+                partnerNameFilter={isPartnerView ? userProfile.fullName : undefined}
+                initialOrderId={matchedInitial}
+                fallbackRooms={hsRooms}
+                hasBottomNav={true}
+                emptyTitle="No Home Service Chats Yet"
+                emptySubtitle="Book a home service or send a message below to chat directly with your assigned partner."
+              />
+            </section>
+          );
+        })()}
 
         {!isPartnerView && effectiveTab === 'saved' && (
           <section className="flex flex-col gap-3">
@@ -2169,9 +2310,16 @@ export function SmartChoiceHomeScreen({
                 active ? 'text-primary' : 'text-outline hover:text-on-surface'
               }`}
             >
-              <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
-                {item.icon}
-              </span>
+              <div className="relative flex items-center justify-center">
+                <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                  {item.icon}
+                </span>
+                {item.id === 'messages' && hsUnreadChatCount > 0 && (
+                  <span className="absolute -top-1 -right-2.5 min-w-[15px] h-4 px-1 rounded-full bg-red-600 text-white text-[9px] font-black flex items-center justify-center leading-none tabular-nums shadow">
+                    {hsUnreadChatCount > 99 ? '99+' : hsUnreadChatCount}
+                  </span>
+                )}
+              </div>
               <span className="font-label text-[10px] font-semibold mt-0.5">{item.label}</span>
             </button>
           );

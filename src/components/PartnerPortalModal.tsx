@@ -43,6 +43,7 @@ import {
   triggerPartnerPushNotification,
 } from '../utils/notificationSound';
 import {
+  buildPartnerIdAliasSet,
   doesPendingOrderMatchPartner,
   findLatestUnalertedPendingOrder,
   getPartnerCoordinatesForKmCheck,
@@ -53,6 +54,7 @@ import {
   syncPartnerAccountToServer,
   upsertPartnerDirectoryToFirestore,
 } from '../utils/realtimeOrderSync';
+import { auth } from '../firebase';
 import {
   SLOW_NETWORK_UPLOAD_ERROR,
   syncAllPartnerDocumentsToFirebaseAndServer,
@@ -93,6 +95,8 @@ import {
   findActiveIncompleteRideOrder,
   getCountryPaymentLabels,
   getCustomerBookingStatusInfo,
+  getLiveTrackingStepLabel,
+  getLiveTrackingStepsForService,
   getOrderPaymentBadgeType,
   getOrderPaymentClearLabel,
   getOrderServiceDisplayLabel,
@@ -102,10 +106,13 @@ import {
   getServiceFinanceState,
   getServiceRule,
   isCashPaymentMethod,
+  isOrderPaymentReceived,
   isSingleOrderRideServiceKey,
+  isSpaServiceId,
   recordServiceOrderToFinanceLedger,
   type ServiceFinanceOrderRecord,
   setOrderLiveTrackingStage,
+  startSpaTimedService,
   submitPartnerWithdrawal,
   UNIFIED_LIVE_TRACKING_STEPS,
   useServiceFinance,
@@ -128,6 +135,8 @@ import {
 import { dispatchOrderToNearestDeliveryBoy } from '../utils/deliveryBoyStore';
 import type { ServiceBillData } from '../utils/pdfGenerator';
 import { ServiceInvoiceModal } from './ServiceInvoiceModal';
+import { PartnerIdAccountCard } from './PartnerIdAccountCard';
+import { resolvePartnerIdAccountInfo } from '../utils/partnerIdAccount';
 
 export type PortalServiceId = AppServiceId | 'taxi';
 
@@ -208,6 +217,7 @@ export function PartnerPortalModal({
   const showBankYesNoToggle = isBankYesNoEnabledForService(panel, activeService);
   const [activeTab, setActiveTab] = useState<PortalTab>('dashboard');
   const [orderStatusFilter, setOrderStatusFilter] = useState<BookingStatusFilter>('all');
+  const [portalHomeSearch, setPortalHomeSearch] = useState('');
   const [otpInputs, setOtpInputs] = useState<Record<string, string>>({});
   const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
   const [cancelReasonText, setCancelReasonText] = useState('');
@@ -248,9 +258,19 @@ export function PartnerPortalModal({
   const matchedAccount = useMemo(
     () =>
       partnerId
-        ? partnerAccounts.find((a) => a.id === partnerId) ?? null
+        ? partnerAccounts.find(
+            (a) =>
+              a.id === partnerId ||
+              a.partnerUid === partnerId ||
+              a.aliases?.includes(partnerId)
+          ) ?? null
         : loggedInPartnerEntry?.id
-          ? partnerAccounts.find((a) => a.id === loggedInPartnerEntry.id) ?? null
+          ? partnerAccounts.find(
+              (a) =>
+                a.id === loggedInPartnerEntry.id ||
+                a.partnerUid === loggedInPartnerEntry.id ||
+                a.aliases?.includes(loggedInPartnerEntry.id)
+            ) ?? null
           : authSession.activeRole !== 'partner'
             ? partnerAccounts.find((a) => a.serviceId === activeService) ?? null
             : null,
@@ -329,6 +349,20 @@ export function PartnerPortalModal({
   >([]);
 
   const effectivePartnerId = matchedAccount?.id || partnerId || `partner-${activeService}`;
+  const effectivePartnerAliases = useMemo(
+    () =>
+      Array.from(
+        buildPartnerIdAliasSet(effectivePartnerId, [
+          partnerId,
+          loggedInPartnerEntry?.id,
+          auth.currentUser?.uid,
+          matchedAccount?.id,
+          matchedAccount?.partnerUid,
+          ...(matchedAccount?.aliases || []),
+        ])
+      ),
+    [effectivePartnerId, partnerId, loggedInPartnerEntry?.id, matchedAccount]
+  );
   const effectivePartnerName =
     matchedAccount?.registrationProfile?.businessName || matchedAccount?.name || partnerName;
 
@@ -761,6 +795,7 @@ export function PartnerPortalModal({
           serviceIds: [activeService],
           partnerCountryCode,
           partnerId: effectivePartnerId,
+          partnerAliases: effectivePartnerAliases,
           partnerVehicleType: partnerVehicle,
           partnerSpecialty,
           partnerSkills,
@@ -785,6 +820,7 @@ export function PartnerPortalModal({
     activeService,
     financeServiceId,
     effectivePartnerId,
+    effectivePartnerAliases,
     matchedAccount,
     selectedCountry.code,
     portal.notificationsByKey,
@@ -817,7 +853,7 @@ export function PartnerPortalModal({
         findActiveIncompleteRideOrder(
           finance.orders,
           activeService,
-          [effectivePartnerId].filter(Boolean),
+          effectivePartnerAliases,
           effectivePartnerName
         )
       );
@@ -839,6 +875,7 @@ export function PartnerPortalModal({
           serviceIds: [activeService],
           partnerCountryCode: partnerCountryIso,
           partnerId: effectivePartnerId,
+          partnerAliases: effectivePartnerAliases,
           partnerVehicleType: portalPartnerVehicle,
           partnerSpecialty: portalPartnerSpecialty,
           partnerSkills: portalPartnerSkills,
@@ -853,6 +890,7 @@ export function PartnerPortalModal({
     activeService,
     financeServiceId,
     effectivePartnerId,
+    effectivePartnerAliases,
     effectivePartnerName,
     matchedAccount,
     selectedCountry.code,
@@ -920,11 +958,6 @@ export function PartnerPortalModal({
   const unreadNotifCount = partnerNotifications.filter((n) => !n.read).length;
 
   const rule = finance.rules[financeServiceId] ?? getServiceRule(financeServiceId);
-  const summary = getPartnerWalletSummary(finance, financeServiceId, {
-    partnerId: effectivePartnerId,
-    partnerName: effectivePartnerName,
-  });
-  const periodEarnings = getPartnerPeriodEarnings(finance.orders, financeServiceId);
   const partnerCoordsForList = getPartnerCoordinatesForKmCheck(matchedAccount, partnerCountryCode);
   const partnerVehForList = extractPartnerVehicleType(matchedAccount);
   const partnerSkillsForList = matchedAccount?.registrationProfile?.homeServiceDetails?.skills || [];
@@ -937,6 +970,7 @@ export function PartnerPortalModal({
       serviceIds: [activeService],
       partnerCountryCode,
       partnerId: effectivePartnerId,
+      partnerAliases: effectivePartnerAliases,
       partnerVehicleType: partnerVehForList,
       partnerSpecialty: partnerSpecForList,
       partnerSkills: partnerSkillsForList,
@@ -945,7 +979,45 @@ export function PartnerPortalModal({
       allowNonPending: true,
     })
   );
-  const withdrawals = finance.withdrawals.filter((w) => w.serviceId === financeServiceId);
+  const summary = getPartnerWalletSummary(
+    finance,
+    financeServiceId,
+    {
+      partnerId: effectivePartnerId,
+      partnerName: effectivePartnerName,
+    },
+    serviceOrders
+  );
+  const periodEarnings = getPartnerPeriodEarnings(serviceOrders, financeServiceId);
+  const withdrawals = finance.withdrawals.filter((w) => {
+    if (w.serviceId !== financeServiceId) return false;
+    if (w.partnerId) return w.partnerId === effectivePartnerId;
+    return (
+      (w.partnerName || '').trim().toLowerCase() ===
+      effectivePartnerName.trim().toLowerCase()
+    );
+  });
+  const portalIdAccountInfo = resolvePartnerIdAccountInfo({
+    partnerId: effectivePartnerId,
+    idAccountNumber: matchedAccount?.idAccountNumber,
+    idNumber:
+      matchedAccount?.registrationProfile?.idNumber ||
+      matchedAccount?.vehicleDetails?.idNumber ||
+      '',
+    serviceId: activeService,
+    countryCode: partnerCountryCode,
+    partnerName: effectivePartnerName,
+    mobile: matchedAccount?.mobile || matchedAccount?.whatsappNumber || '',
+    email: matchedAccount?.email || matchedAccount?.registrationProfile?.email || '',
+    bankSummary:
+      matchedAccount?.registrationProfile?.bankDetails?.iban ||
+      matchedAccount?.registrationProfile?.bankDetails?.accountNumber
+        ? `${matchedAccount?.registrationProfile?.bankDetails?.bankName || 'Bank'} · ${
+            matchedAccount?.registrationProfile?.bankDetails?.iban ||
+            matchedAccount?.registrationProfile?.bankDetails?.accountNumber
+          }`
+        : undefined,
+  });
   const catalogItems = portal.catalogByService[financeServiceId] || [];
   const serviceReviews = portal.reviews.filter((r) => r.serviceId === financeServiceId);
   const ratingSummary = getPartnerAverageRating(finance.orders, {
@@ -1180,6 +1252,15 @@ export function PartnerPortalModal({
         return;
       }
     }
+    if (isSpaServiceId(activeService) && nextIdx === 4) {
+      const spaRes = startSpaTimedService(orderId);
+      if (!spaRes.ok) {
+        notify(spaRes.error || 'Could not start service.');
+        return;
+      }
+      notify(`Order #${orderId} updated to Service Started — Service Timer running.`);
+      return;
+    }
     const res = setOrderLiveTrackingStage(orderId, nextIdx, {
       partnerName: effectivePartnerName,
     });
@@ -1193,7 +1274,7 @@ export function PartnerPortalModal({
         return;
       }
     }
-    notify(`Order #${orderId} updated to ${UNIFIED_LIVE_TRACKING_STEPS[nextIdx] || 'next stage'}.`);
+    notify(`Order #${orderId} updated to ${getLiveTrackingStepLabel(activeService, nextIdx, 'next stage')}.`);
   };
 
   const handleConfirmPortalPayment = (paymentType: CollectedPaymentType, otpCode?: string) => {
@@ -1210,19 +1291,18 @@ export function PartnerPortalModal({
     }
     const pKeyForSound = getPartnerKey(financeServiceId, effectivePartnerId);
     const soundOn = portal.notificationsByKey[pKeyForSound] ?? true;
+    const finalTotal = res.order?.amount ?? paymentModalOrd.amount;
+    const finalComm = res.order?.eatsCommissionAmount ?? paymentModalOrd.eatsCommissionAmount ?? 0;
+    const finalEarn = Math.max(0, Math.round((finalTotal - finalComm) * 100) / 100);
     notifyPartnerServiceCompleted({
       orderId: paymentModalOrd.id,
       customerName: paymentModalOrd.customerName,
       serviceName: SERVICE_SHORT_LABEL[activeService],
-      earningText: paymentModalOrd.partnerEarningAmount
-        ? formatPrice(paymentModalOrd.partnerEarningAmount)
-        : undefined,
+      earningText: finalTotal ? formatPrice(finalTotal) : undefined,
       soundEnabled: soundOn,
     });
     notify(
-      `Order #${paymentModalOrd.id} Delivered (${paymentType}) — ${
-        paymentType === 'CASH' ? 'Cash logged for Admin.' : 'Payment Clear.'
-      }`
+      `Order #${paymentModalOrd.id} Completed (${paymentType})! Total Received: +${formatPrice(finalTotal)} | Company Commission: -${formatPrice(finalComm)} | Your Net Earning: ${formatPrice(finalEarn)}`
     );
     setPaymentModalOrd(null);
   };
@@ -1440,6 +1520,12 @@ export function PartnerPortalModal({
       rawServiceId: activeService,
       partnerId: effectivePartnerId,
       partnerName: effectivePartnerName,
+      partnerMobile: matchedAccount?.mobile || matchedAccount?.whatsappNumber || '',
+      partnerEmail: matchedAccount?.email || matchedAccount?.registrationProfile?.email || '',
+      partnerIdNumber:
+        matchedAccount?.registrationProfile?.idNumber ||
+        matchedAccount?.vehicleDetails?.idNumber ||
+        '',
       countryCode: selectedCountry.code,
       amount: amt,
       destinationType: withdrawMethodChoice === 'bank' ? 'Bank' : 'Mobile Pay',
@@ -1563,6 +1649,9 @@ export function PartnerPortalModal({
               </div>
               <p className="text-[11px] text-slate-300 mt-0.5 truncate">
                 {rule.serviceTitle} · {rule.payoutScheduleLabel}
+              </p>
+              <p className="text-[10px] font-mono text-amber-300 truncate">
+                ID Account: {portalIdAccountInfo.idAccountNumber} · Partner ID: {effectivePartnerId} · {activeService}
               </p>
             </div>
           </div>
@@ -1824,30 +1913,142 @@ export function PartnerPortalModal({
           {/* TAB 1: DASHBOARD & LIVE ORDERS */}
           {activeTab === 'dashboard' && (
             <div className="space-y-4">
+              {/* Compact Partner Home Search Bar */}
+              <div className="relative">
+                <div className="flex items-center gap-2 rounded-xl bg-white border border-slate-300 focus-within:border-[#FF6B35] px-3 h-10">
+                  <span className="material-symbols-outlined text-[18px] text-slate-400 shrink-0">
+                    search
+                  </span>
+                  <input
+                    type="search"
+                    value={portalHomeSearch}
+                    onChange={(e) => setPortalHomeSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') setPortalHomeSearch('');
+                    }}
+                    placeholder="Search your items, services, or orders..."
+                    className="flex-1 min-w-0 bg-transparent text-xs font-medium text-slate-900 placeholder:text-slate-400 outline-none"
+                  />
+                  {portalHomeSearch.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setPortalHomeSearch('')}
+                      aria-label="Clear search"
+                      className="w-6 h-6 rounded-full hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">close</span>
+                    </button>
+                  )}
+                </div>
+
+                {portalHomeSearch.trim().length > 0 && (() => {
+                  const q = portalHomeSearch.trim().toLowerCase();
+                  const matchedItems = catalogItems
+                    .filter(
+                      (it) =>
+                        it.name.toLowerCase().includes(q) ||
+                        (it.category || '').toLowerCase().includes(q) ||
+                        (it.details || '').toLowerCase().includes(q)
+                    )
+                    .slice(0, 6);
+                  const matchedOrds = serviceOrders
+                    .filter(
+                      (ord) =>
+                        ord.id.toLowerCase().includes(q) ||
+                        ord.summary.toLowerCase().includes(q) ||
+                        ord.customerName.toLowerCase().includes(q)
+                    )
+                    .slice(0, 5);
+                  return (
+                    <div className="mt-1.5 rounded-xl bg-white border border-slate-200 shadow-lg overflow-hidden max-h-64 overflow-y-auto divide-y divide-slate-100">
+                      {matchedItems.length === 0 && matchedOrds.length === 0 ? (
+                        <div className="px-3 py-3 text-center text-xs text-slate-500">
+                          No matching items or orders found.
+                        </div>
+                      ) : (
+                        <>
+                          {matchedItems.map((it) => (
+                            <button
+                              key={`pm-item-${it.id}`}
+                              type="button"
+                              onClick={() => {
+                                setPortalHomeSearch('');
+                                setActiveTab('catalog');
+                              }}
+                              className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-50 cursor-pointer"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-extrabold shrink-0">
+                                  Item
+                                </span>
+                                <span className="text-xs font-extrabold text-slate-900 truncate">
+                                  {it.name}
+                                </span>
+                              </div>
+                              <span className="text-xs font-black text-emerald-700 tabular-nums shrink-0">
+                                {formatPrice(it.price)}
+                              </span>
+                            </button>
+                          ))}
+                          {matchedOrds.map((ord) => (
+                            <button
+                              key={`pm-ord-${ord.id}`}
+                              type="button"
+                              onClick={() => setPortalHomeSearch(ord.id)}
+                              className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-50 cursor-pointer"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-extrabold shrink-0">
+                                  Order
+                                </span>
+                                <span className="text-xs font-bold text-slate-900 truncate">
+                                  #{ord.id} · {ord.customerName} — {ord.summary}
+                                </span>
+                              </div>
+                              <span className="text-xs font-black text-orange-700 tabular-nums shrink-0">
+                                {formatPrice(ord.amount)}
+                              </span>
+                            </button>
+                          ))}
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+
               {/* Earnings & Wallet KPI Cards */}
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                 <div className="rounded-xl bg-slate-50 border border-slate-300 p-3">
                   <div className="text-[11px] font-bold text-slate-600">Today Earning</div>
                   <div className="text-lg font-black text-slate-950 mt-0.5 tabular-nums">
-                    {formatPrice(periodEarnings.today)}
+                    {balanceVisibility.showPartnerBalance ? formatPrice(periodEarnings.today) : 'Hidden'}
                   </div>
                 </div>
                 <div className="rounded-xl bg-blue-50 border border-blue-300 p-3">
                   <div className="text-[11px] font-bold text-blue-900">Week Earning</div>
                   <div className="text-lg font-black text-blue-800 mt-0.5 tabular-nums">
-                    {formatPrice(periodEarnings.week)}
+                    {balanceVisibility.showPartnerBalance ? formatPrice(periodEarnings.week) : 'Hidden'}
                   </div>
                 </div>
                 <div className="rounded-xl bg-indigo-50 border border-indigo-300 p-3">
                   <div className="text-[11px] font-bold text-indigo-900">Month Earning</div>
                   <div className="text-lg font-black text-indigo-800 mt-0.5 tabular-nums">
-                    {formatPrice(periodEarnings.month)}
+                    {balanceVisibility.showPartnerBalance ? formatPrice(periodEarnings.month) : 'Hidden'}
                   </div>
                 </div>
                 {balanceVisibility.showPartnerBalance && (
                   <div className="rounded-xl bg-emerald-50 border border-emerald-400 p-3 flex flex-col justify-between">
-                    <div className="text-base font-black text-emerald-800 tabular-nums">
-                      Your Balance: {formatPrice(summary.combinedAllMethodsBalance)}
+                    <div className="space-y-0.5 tabular-nums">
+                      <div className="text-[11px] font-bold text-slate-700">
+                        Total Balance: {formatPrice(summary.totalBalance)}
+                      </div>
+                      <div className="text-[11px] font-bold text-rose-700">
+                        Company Share Pending: {formatPrice(summary.companySharePending)}
+                      </div>
+                      <div className="text-sm font-black text-emerald-800">
+                        Your Earning: {formatPrice(summary.yourEarning)}
+                      </div>
                     </div>
                     <button
                       type="button"
@@ -1856,6 +2057,29 @@ export function PartnerPortalModal({
                     >
                       Withdraw Request
                     </button>
+                  </div>
+                )}
+                {balanceVisibility.showCompanyBalance && (
+                  <div
+                    className={`rounded-xl border p-3 flex flex-col justify-between ${
+                      summary.companySharePending > 0
+                        ? 'bg-rose-50 border-rose-300'
+                        : 'bg-slate-50 border-slate-300'
+                    }`}
+                  >
+                    <div className="text-[11px] font-bold text-slate-800">Company Share Pending</div>
+                    <div
+                      className={`text-lg font-black mt-0.5 tabular-nums ${
+                        summary.companySharePending > 0 ? 'text-rose-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {formatPrice(summary.companySharePending)}
+                    </div>
+                    <div className="text-[10px] font-bold text-slate-600">
+                      {summary.totalAutoDeducted > 0
+                        ? `Auto-Cut: ${formatPrice(summary.totalAutoDeducted)}`
+                        : 'Deducted after receipt'}
+                    </div>
                   </div>
                 )}
                 <div className="rounded-xl bg-amber-50 border border-amber-400 p-3 col-span-2 sm:col-span-1">
@@ -1912,7 +2136,12 @@ export function PartnerPortalModal({
                     (p) => p.statusInfo.status === 'in_progress'
                   ).length,
                 };
-                const filteredPairs = statusPairs.filter(({ statusInfo }) => {
+                const cleanPortalQuery = portalHomeSearch.trim().toLowerCase();
+                const filteredPairs = statusPairs.filter(({ ord, statusInfo }) => {
+                  if (cleanPortalQuery) {
+                    const hay = `${ord.id} ${ord.customerName} ${ord.summary} ${ord.customerAddress || ''}`.toLowerCase();
+                    if (!hay.includes(cleanPortalQuery)) return false;
+                  }
                   if (orderStatusFilter === 'all') return true;
                   if (orderStatusFilter === 'pending') return statusInfo.isPending;
                   if (orderStatusFilter === 'cancelled') return statusInfo.isCancelled;
@@ -2044,24 +2273,42 @@ export function PartnerPortalModal({
                           </div>
                         )}
 
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 p-2.5">
-                          <div>
-                            <span className="text-[10px] text-emerald-800 font-bold block">
-                              Amount Received
-                            </span>
-                            <strong className="text-emerald-700 text-sm">
-                              {formatPrice(ord.netPartnerCreditedAmount ?? ord.partnerEarningAmount)}
-                            </strong>
+                        {isComplete ? (
+                          <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-2.5 text-xs space-y-1 tabular-nums">
+                            <div className="flex items-center justify-between font-bold text-emerald-700">
+                              <span>Total Received:</span>
+                              <span>+ {formatPrice(ord.amount)}</span>
+                            </div>
+                            <div className="flex items-center justify-between font-bold text-rose-600">
+                              <span>Company Commission:</span>
+                              <span>- {formatPrice(ord.eatsCommissionAmount || 0)}</span>
+                            </div>
+                            <div className="flex items-center justify-between font-extrabold text-emerald-950 border-t border-emerald-200 pt-1">
+                              <span>Your Net Earning:</span>
+                              <span>
+                                {formatPrice(Math.max(0, Math.round((ord.amount - (ord.eatsCommissionAmount || 0)) * 100) / 100))}
+                              </span>
+                            </div>
                           </div>
-                          <span className="text-[11px] font-extrabold text-emerald-800">
-                            You Received{' '}
-                            {formatPrice(ord.netPartnerCreditedAmount ?? ord.partnerEarningAmount)}{' '}
-                            for this Order
-                          </span>
-                        </div>
+                        ) : (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 p-2.5">
+                            <div>
+                              <span className="text-[10px] text-emerald-800 font-bold block">
+                                Collect from Customer
+                              </span>
+                              <strong className="text-emerald-700 text-sm tabular-nums">
+                                {formatPrice(ord.amount)}
+                              </strong>
+                            </div>
+                            <span className="text-[11px] font-extrabold text-emerald-800 tabular-nums">
+                              Collect FULL {formatPrice(ord.amount)} · Commission deducted after receipt
+                            </span>
+                          </div>
+                        )}
 
                         <LiveOrderTrackingBar
                           compact
+                          serviceId={ord.rawServiceId || ord.serviceId || activeService}
                           stageIndex={ord.flowStageIndex}
                           bookingStatus={ord.bookingStatus}
                           collectedPaymentType={getOrderPaymentBadgeType(ord)}
@@ -2165,7 +2412,9 @@ export function PartnerPortalModal({
                                       }
                                       className="bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-[11px] font-bold text-slate-900"
                                     >
-                                      {UNIFIED_LIVE_TRACKING_STEPS.map((label, sIdx) => (
+                                      {getLiveTrackingStepsForService(
+                                        ord.rawServiceId || ord.serviceId || activeService
+                                      ).map((label, sIdx) => (
                                         <option
                                           key={label}
                                           value={sIdx}
@@ -2196,7 +2445,9 @@ export function PartnerPortalModal({
                                     {ord.flowStageIndex === 0
                                       ? `Accept Order → ${nextStepLabel}`
                                       : ord.flowStageIndex + 1 >= rule.flowSteps.length - 1
-                                        ? 'Mark Delivered / Complete'
+                                        ? isSpaServiceId(ord.rawServiceId || ord.serviceId || activeService)
+                                          ? 'Complete Service'
+                                          : 'Mark Delivered / Complete'
                                         : `Advance → ${nextStepLabel}`}
                                   </button>
                                   {ord.flowStageIndex === 0 &&
@@ -2245,11 +2496,6 @@ export function PartnerPortalModal({
                                     >
                                       Pass
                                     </button>
-                                  )}
-                                  {ord.deliveryOtp && (
-                                    <span className="text-[10px] font-bold text-slate-500">
-                                      Customer OTP: <strong className="text-black">{ord.deliveryOtp}</strong>
-                                    </span>
                                   )}
                                 </div>
                               ) : null}
@@ -2319,7 +2565,6 @@ export function PartnerPortalModal({
                                 countryCode: ord.countryCode || partnerCountryCode,
                                 paymentMethod: ord.paymentMethod,
                                 payoutStatus: ord.payoutStatus,
-                                deliveryOtp: ord.deliveryOtp,
                                 distanceKm: ord.distanceKm,
                                 summary: ord.summary,
                                 totalAmount: ord.amount,
@@ -3699,14 +3944,121 @@ export function PartnerPortalModal({
           {/* TAB 5: WALLET & ALL 4 MANDATORY PAYMENT METHODS */}
           {activeTab === 'wallet' && (
             <div className="space-y-4">
-              {/* Unified In-App Partner Balance (All Payment Methods Combined) */}
-              {balanceVisibility.showPartnerBalance && (
-                <div className="rounded-xl border p-4 bg-emerald-50 border-emerald-400">
-                  <div className="text-lg sm:text-xl font-black text-emerald-800 tabular-nums">
-                    Your Balance: {formatPrice(summary.combinedAllMethodsBalance)}
-                  </div>
+              <PartnerIdAccountCard
+                account={portalIdAccountInfo}
+                walletBalanceLabel={
+                  balanceVisibility.showPartnerBalance
+                    ? formatPrice(summary.yourEarning)
+                    : undefined
+                }
+                pendingDueLabel={
+                  balanceVisibility.showCompanyBalance
+                    ? formatPrice(summary.companySharePending)
+                    : undefined
+                }
+                approvalStatusLabel={matchedAccount?.approvalStatus || 'active'}
+                onNotify={notify}
+              />
+              {/* Wallet Top: Total Balance / Company Share Pending / Your Earning */}
+              {(balanceVisibility.showPartnerBalance || balanceVisibility.showCompanyBalance) && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {balanceVisibility.showPartnerBalance && (
+                    <div className="rounded-xl border p-4 bg-slate-900 border-slate-700 text-white">
+                      <div className="text-[11px] font-bold text-slate-300">Total Balance:</div>
+                      <div className="text-lg sm:text-xl font-black text-white tabular-nums mt-0.5">
+                        {formatPrice(summary.totalBalance)}
+                      </div>
+                    </div>
+                  )}
+                  {balanceVisibility.showCompanyBalance && (
+                    <div
+                      className={`rounded-xl border p-4 ${
+                        summary.companySharePending > 0
+                          ? 'bg-rose-50 border-rose-300'
+                          : 'bg-slate-50 border-slate-300'
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold text-slate-800">Company Share Pending:</div>
+                      <div
+                        className={`text-lg sm:text-xl font-black tabular-nums mt-0.5 ${
+                          summary.companySharePending > 0 ? 'text-rose-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {formatPrice(summary.companySharePending)}
+                      </div>
+                      <div className="text-[11px] font-semibold text-slate-600 mt-0.5">
+                        {summary.companySharePending > 0
+                          ? 'Auto-cut from future Card, Online & Wallet payouts'
+                          : summary.totalAutoDeducted > 0
+                            ? `Auto-Cut Adjusted: ${formatPrice(summary.totalAutoDeducted)}`
+                            : 'Clear · Commission deducted after receipt'}
+                      </div>
+                    </div>
+                  )}
+                  {balanceVisibility.showPartnerBalance && (
+                    <div className="rounded-xl border p-4 bg-emerald-50 border-emerald-400">
+                      <div className="text-[11px] font-bold text-emerald-900">Your Earning:</div>
+                      <div className="text-lg sm:text-xl font-black text-emerald-800 tabular-nums mt-0.5">
+                        {formatPrice(summary.yourEarning)}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
+
+              {/* 3-Line Wallet Order Ledger */}
+              {(() => {
+                const settledOrders = serviceOrders.filter((o) => isOrderPaymentReceived(o));
+                return (
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-extrabold text-sm text-black">
+                        Wallet Order Ledger ({settledOrders.length})
+                      </span>
+                      <span className="text-[11px] font-bold text-emerald-700">
+                        Received first → Commission deducted after receipt
+                      </span>
+                    </div>
+                    {settledOrders.length === 0 ? (
+                      <div className="text-slate-500 py-2">
+                        No completed payments yet. Complete an order to view Total Received, Company Commission, and Your Net Earning.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {settledOrders.map((ord) => {
+                          const commAmt = Math.round((ord.eatsCommissionAmount || 0) * 100) / 100;
+                          const netAmt = Math.max(0, Math.round((ord.amount - commAmt) * 100) / 100);
+                          return (
+                            <div
+                              key={`p-ledger-${ord.id}`}
+                              className="rounded-lg bg-white border border-slate-200 p-2.5 space-y-1 tabular-nums"
+                            >
+                              <div className="flex items-center justify-between font-bold text-slate-900">
+                                <span>
+                                  #{ord.id} · {ord.customerName} ({ord.paymentMethod})
+                                </span>
+                                <span className="text-[10px] text-slate-500">{ord.createdAt}</span>
+                              </div>
+                              <div className="flex items-center justify-between font-bold text-emerald-700">
+                                <span>Total Received:</span>
+                                <span>+ {formatPrice(ord.amount)}</span>
+                              </div>
+                              <div className="flex items-center justify-between font-bold text-rose-600">
+                                <span>Company Commission:</span>
+                                <span>- {formatPrice(commAmt)}</span>
+                              </div>
+                              <div className="flex items-center justify-between font-extrabold text-slate-950 border-t border-slate-200 pt-1">
+                                <span>Your Net Earning:</span>
+                                <span>{formatPrice(netAmt)}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Wallet Transfer to Bank or Mobile / Apple Pay */}
               <form
@@ -4187,18 +4539,14 @@ export function PartnerPortalModal({
       <PartnerPaymentCollectionModal
         isOpen={Boolean(paymentModalOrd)}
         onClose={() => setPaymentModalOrd(null)}
-        requireOtp={Boolean(
-          paymentModalOrd &&
-            (activeService === 'eats' || activeService === 'homeservices') &&
-            paymentModalOrd.deliveryOtp
-        )}
+        requireOtp={false}
         order={
           paymentModalOrd
             ? ({
                 id: paymentModalOrd.id,
                 customerName: paymentModalOrd.customerName,
                 summary: paymentModalOrd.summary,
-                amount: paymentModalOrd.netPartnerCreditedAmount ?? paymentModalOrd.partnerEarningAmount,
+                amount: paymentModalOrd.amount,
                 countryCode: paymentModalOrd.countryCode,
                 deliveryOtp: paymentModalOrd.deliveryOtp,
                 currentPaymentMethod: paymentModalOrd.paymentMethod,

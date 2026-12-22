@@ -46,7 +46,7 @@ import {
   playIncomingAlertForService,
   playIphoneBellSound,
   playSpaFiveMinWarningChime,
-  requestPartnerNotificationPermission,
+  setupNotificationAudioUnlock,
   silencePartnerOrderRing,
   startSpaAlarmRingLoop,
   stopPartnerOrderRingLoop,
@@ -54,12 +54,14 @@ import {
   syncPartnerOrderRingLoop,
   triggerPartnerPushNotification,
 } from '../utils/notificationSound';
+import { safeVibrate } from '../utils/safeVibrate';
 import {
   addOrToggleSpaSlot,
   addPartnerCatalogItem,
   deletePartnerCatalogItem,
   deletePartnerSpaStaff,
   getPartnerKey,
+  getSpaStaffForPartner,
   isPartnerOnline,
   type PartnerCatalogItem,
   type PartnerSpaStaffMember,
@@ -74,20 +76,32 @@ import {
 import {
   buildPartnerIdAliasSet,
   doesPendingOrderMatchPartner,
+  ensurePartnerLiveQueueListeners,
   findLatestUnalertedPendingOrder,
   getPartnerCoordinatesForKmCheck,
   hydrateServiceOrdersFromServer,
+  isOrderAcceptedLocally,
+  isOrderAlertFresh,
+  isOrderAlertSnoozed,
+  isOrderPassedLocally,
+  isPendingOrderExpired,
   isPlaceholderOrOpenPartnerId,
   markPartnerOrderAlerted,
+  snoozeOrderAlertFor60s,
   subscribeIncomingServiceOrders,
   syncPartnerAccountToServer,
   upsertPartnerDirectoryToFirestore,
+  useFirestoreLiveStatus,
 } from '../utils/realtimeOrderSync';
 import { SPA_CUSTOMER_DEFAULT_PHOTO, SPA_SPECIALISTS } from '../data/spaData';
 import { auth } from '../firebase';
+import { AppUpdateNotificationCard } from './PWAStatusBar';
+import { syncPartnerScreenWakeLock } from '../utils/webPushClient';
 import {
   acceptFinanceOrder,
+  acceptFinanceOrderTransaction,
   advanceFinanceOrderFlow,
+  ALL_SERVICE_IDS,
   AppServiceId,
   assignSpaOrderTherapist,
   BOOKINGS_SYNCED_EVENT,
@@ -99,6 +113,8 @@ import {
   findActiveIncompleteRideOrder,
   getCountryPaymentLabels,
   getCustomerBookingStatusInfo,
+  getLiveTrackingStepLabel,
+  getLiveTrackingStepsForService,
   getOrderPaymentBadgeType,
   getOrderPaymentClearLabel,
   getOrderServiceDisplayLabel,
@@ -107,12 +123,16 @@ import {
   getPartnerWalletSummary,
   getServiceRule,
   isCashPaymentMethod,
+  isHomeServiceId,
+  isOrderPaymentReceived,
   isSingleOrderRideServiceKey,
   markSpaServiceTimeCompleted,
+  payPartnerUdhaar,
   recordServiceOrderToFinanceLedger,
   ServiceFinanceOrderRecord,
   setOrderLiveTrackingStage,
   SINGLE_ACTIVE_ORDER_LOCK_ERROR,
+  SPA_LIVE_TRACKING_STEPS,
   startSpaTimedService,
   submitPartnerWithdrawal,
   UNIFIED_LIVE_TRACKING_STEPS,
@@ -150,6 +170,7 @@ import {
   BookingStatusFilterBar,
 } from './CustomerBookingsStatusSection';
 import { LiveOrderTrackingBar } from './LiveOrderTrackingBar';
+import { useOrderChatUnreadCounts } from '../utils/orderGroupChatStore';
 import { OrderGroupChatView } from './OrderGroupChatView';
 import { PartnerBankYesNoSection } from './PartnerBankYesNoSection';
 import {
@@ -157,7 +178,16 @@ import {
   type PaymentCollectionModalOrder,
 } from './PartnerPaymentCollectionModal';
 import { PartnerPortalModal, type PortalServiceId } from './PartnerPortalModal';
+import { PartnerSettlement48hWarning } from './PartnerSettlement48hWarning';
+import { PartnerWhatsAppAlertCard } from './PartnerWhatsAppAlertCard';
 import { ReferralQrScannerPanel } from './ReferralQrScannerPanel';
+import { PartnerIdAccountCard } from './PartnerIdAccountCard';
+import { resolvePartnerIdAccountInfo } from '../utils/partnerIdAccount';
+import {
+  computeSinglePartner48hDueSummary,
+  useSettlement48hState,
+} from '../utils/partnerSettlement48h';
+import { usePaymentProofs } from '../utils/paymentProofStore';
 import {
   LocationPinCard,
   resolveEntityCoords,
@@ -424,7 +454,7 @@ function saveBonusClaim(scopeKey: string, entry: PartnerBonusClaimRecord): Partn
 }
 
 export interface PartnerAccountShellProps {
-  serviceId: Exclude<PortalServiceId, 'drive'>;
+  serviceId: Exclude<PortalServiceId, 'drive'> | string;
   serviceTitle?: string;
   session: AuthSession;
   onBack: () => void;
@@ -486,6 +516,7 @@ export function PartnerAccountShell({
   homeUserProfile,
   onToggleHomeOnline,
 }: PartnerAccountShellProps) {
+  const userMutedNotifRef = useRef(false);
   const {
     selectedCountry,
     setGlobalCountry,
@@ -501,14 +532,29 @@ export function PartnerAccountShell({
   const portal = usePartnerPortal();
   const taxiRides = useTaxiRidesStore();
   const { panel: adminPanel } = useSuperAdminPanel();
+  const settlement48hState = useSettlement48hState();
+  const paymentProofs = usePaymentProofs();
   const autoVerifyDocsEnabled = useAutoVerifyDocuments();
   const { t: at } = useAppTranslations();
   const mapsConfig = useGoogleMapsClientConfig();
   const showBankYesNoToggle = isBankYesNoEnabledForService(adminPanel, serviceId);
 
-  const financeServiceId: AppServiceId = serviceId === 'taxi' ? 'drive' : serviceId;
+  const financeServiceId: AppServiceId =
+    serviceId === 'taxi'
+      ? 'drive'
+      : ALL_SERVICE_IDS.includes(serviceId as AppServiceId)
+        ? (serviceId as AppServiceId)
+        : 'eats';
   const serviceRule = getServiceRule(financeServiceId);
-  const meta = SERVICE_META[serviceId];
+  const meta =
+    SERVICE_META[serviceId as Exclude<PortalServiceId, 'drive'>] ?? {
+      shortName: serviceTitle || 'Service Partner',
+      subtitle: 'Partner Order Dispatch',
+      partnerRole: `${serviceTitle || 'Service'} Partner`,
+      accentBg: 'bg-sky-600',
+      accentText: 'text-sky-600',
+      icon: 'work',
+    };
   const isDark = theme === 'dark';
 
   const [internalTab, setInternalTab] = useState<PartnerTabId>('grab-order');
@@ -538,7 +584,12 @@ export function PartnerAccountShell({
   const matchedAccount = useMemo(
     () =>
       partnerSession?.id
-        ? partnerAccounts.find((a) => a.id === partnerSession.id) ?? null
+        ? partnerAccounts.find(
+            (a) =>
+              a.id === partnerSession.id ||
+              a.partnerUid === partnerSession.id ||
+              a.aliases?.includes(partnerSession.id)
+          ) ?? null
         : session.activeRole !== 'partner'
           ? partnerAccounts.find((a) => a.serviceId === serviceId) ?? null
           : null,
@@ -547,6 +598,22 @@ export function PartnerAccountShell({
 
   const effectivePartnerId =
     partnerSession?.id || matchedAccount?.id || `partner-${serviceId}`;
+  const effectivePartnerAliases = useMemo(
+    () =>
+      Array.from(
+        buildPartnerIdAliasSet(effectivePartnerId, [
+          auth.currentUser?.uid,
+          matchedAccount?.id,
+          matchedAccount?.partnerUid,
+          ...(matchedAccount?.aliases || []),
+        ])
+      ),
+    [effectivePartnerId, matchedAccount]
+  );
+  const mySpaStaff = useMemo(
+    () => getSpaStaffForPartner(portal.spaStaff, effectivePartnerId, effectivePartnerAliases),
+    [portal.spaStaff, effectivePartnerId, effectivePartnerAliases]
+  );
   const effectivePartnerName =
     matchedAccount?.registrationProfile?.businessName ||
     partnerSession?.name ||
@@ -584,10 +651,46 @@ export function PartnerAccountShell({
 
   const earlyApprovalSnap = matchedAccount ? getPartnerApprovalSnapshot(matchedAccount.id) : null;
   const isPartnerApprovalBlocked = Boolean(earlyApprovalSnap && earlyApprovalSnap.status !== 'approved');
+  const early48hRestricted = useMemo(
+    () =>
+      computeSinglePartner48hDueSummary({
+        partnerId: effectivePartnerId,
+        serviceId,
+        partnerName: effectivePartnerName,
+        mobile: effectivePartnerMobile,
+        countryCode: partnerCountryCode,
+        currencyCode: resolvedPartnerCountry.currency,
+        approvalStatus: earlyApprovalSnap?.status || matchedAccount?.approvalStatus || 'approved',
+        rejectReason: earlyApprovalSnap?.rejectReason || matchedAccount?.rejectReason,
+        finance,
+        taxiRides,
+        deliveryStore,
+        settlementState: settlement48hState,
+        paymentProofs,
+      }).isRestricted,
+    [
+      effectivePartnerId,
+      serviceId,
+      effectivePartnerName,
+      effectivePartnerMobile,
+      partnerCountryCode,
+      resolvedPartnerCountry.currency,
+      earlyApprovalSnap?.status,
+      earlyApprovalSnap?.rejectReason,
+      matchedAccount?.approvalStatus,
+      matchedAccount?.rejectReason,
+      finance,
+      taxiRides,
+      deliveryStore,
+      settlement48hState,
+      paymentProofs,
+    ]
+  );
 
   const portalOnline = isPartnerOnline(portal, financeServiceId, effectivePartnerId);
   const isOnline =
     !isPartnerApprovalBlocked &&
+    !early48hRestricted &&
     (serviceId === 'homeservices' && homeUserProfile
       ? homeUserProfile.availability === 'Online'
       : portalOnline);
@@ -597,6 +700,25 @@ export function PartnerAccountShell({
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [incomingToast, setIncomingToast] = useState<ServiceFinanceOrderRecord | null>(null);
+  const [newOrderPopupDismissedId, setNewOrderPopupDismissedId] = useState<string | null>(null);
+  const [grabbingOrderId, setGrabbingOrderId] = useState<string | null>(null);
+  const [grabErrorMessage, setGrabErrorMessage] = useState<string | null>(null);
+  const [countdownTickMs, setCountdownTickMs] = useState<number>(() => Date.now());
+  const grabbingOrderRef = useRef<string | null>(null);
+  const showConfirmFeedback = (msg: string, isError = false) => {
+    onOrderConfirmed(msg);
+    if (isError) {
+      setGrabErrorMessage(msg);
+    }
+  };
+  useEffect(() => {
+    if (!grabErrorMessage) return;
+    const t = window.setTimeout(() => setGrabErrorMessage(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [grabErrorMessage]);
+  const liveFirestoreStatus = useFirestoreLiveStatus(
+    isOnline && !isPartnerApprovalBlocked && !early48hRestricted
+  );
   const [isPortalModalOpen, setIsPortalModalOpen] = useState(false);
   const [paymentModalState, setPaymentModalState] = useState<{
     ord: ServiceFinanceOrderRecord;
@@ -779,6 +901,7 @@ export function PartnerAccountShell({
     matchedAccount?.registrationProfile?.eatsDetails?.address ||
     matchedAccount?.registrationProfile?.martDetails?.address ||
     matchedAccount?.registrationProfile?.spaDetails?.address ||
+    matchedAccount?.registrationProfile?.marketplaceDetails?.shopAddress ||
     '';
 
   const partnerCountryCities = useMemo(
@@ -786,12 +909,17 @@ export function PartnerAccountShell({
     [resolvedPartnerCountry.code, resolvedPartnerCountry.name]
   );
   const resolvedSavedShopCity = useMemo(() => {
-    const candidate = (matchedAccount?.registrationProfile?.city || '').trim();
+    const candidate = (
+      matchedAccount?.registrationProfile?.city ||
+      matchedAccount?.partnerCity ||
+      ''
+    ).trim();
+    if (!candidate) return '';
     const matched = partnerCountryCities.find(
       (c) => c.name.toLowerCase() === candidate.toLowerCase()
     );
-    return matched ? matched.name : partnerCountryCities[0]?.name || '';
-  }, [matchedAccount?.registrationProfile?.city, partnerCountryCities]);
+    return matched ? matched.name : candidate;
+  }, [matchedAccount?.registrationProfile?.city, matchedAccount?.partnerCity, partnerCountryCities]);
 
   const [shopNameInput, setShopNameInput] = useState(resolvedSavedShopName);
   const [shopAddressInput, setShopAddressInput] = useState(resolvedSavedShopAddr);
@@ -803,13 +931,18 @@ export function PartnerAccountShell({
     matchedAccount?.registrationProfile?.workingHours?.closeTime || '10:00 PM'
   );
   const withdrawFormSectionRef = useRef<HTMLFormElement | null>(null);
+  const shopFormDirtyRef = useRef(false);
+  const lastShopSyncPartnerIdRef = useRef<string>(effectivePartnerId);
 
   useEffect(() => {
-    setShopCityInput(resolvedSavedShopCity);
+    if (!shopFormDirtyRef.current) {
+      setShopCityInput(resolvedSavedShopCity);
+    }
   }, [resolvedSavedShopCity]);
 
   const [editingCatalogId, setEditingCatalogId] = useState<string | null>(null);
   const [catalogSearch, setCatalogSearch] = useState('');
+  const [partnerHomeSearch, setPartnerHomeSearch] = useState('');
   const [newItemName, setNewItemName] = useState('');
   const [newItemPrice, setNewItemPrice] = useState('45');
   const [newItemDiscountPct, setNewItemDiscountPct] = useState('0');
@@ -909,17 +1042,22 @@ export function PartnerAccountShell({
     matchedAccount?.registrationProfile?.defaultPayoutMethod || 'bank'
   );
 
-  // Sync bank & shop defaults when matchedAccount changes
+  // Sync bank & shop defaults when matchedAccount changes (never overwrite unsaved edits)
   useEffect(() => {
     const rp = matchedAccount?.registrationProfile;
-    if (resolvedSavedShopName) {
-      setShopNameInput(resolvedSavedShopName);
+    const partnerChanged = lastShopSyncPartnerIdRef.current !== effectivePartnerId;
+    if (partnerChanged) {
+      lastShopSyncPartnerIdRef.current = effectivePartnerId;
+      shopFormDirtyRef.current = false;
     }
-    if (resolvedSavedShopAddr) {
+    if (!shopFormDirtyRef.current) {
+      if (resolvedSavedShopName) {
+        setShopNameInput(resolvedSavedShopName);
+      }
       setShopAddressInput(resolvedSavedShopAddr);
+      if (rp?.workingHours?.openTime) setShopOpenTime(rp.workingHours.openTime);
+      if (rp?.workingHours?.closeTime) setShopCloseTime(rp.workingHours.closeTime);
     }
-    if (rp?.workingHours?.openTime) setShopOpenTime(rp.workingHours.openTime);
-    if (rp?.workingHours?.closeTime) setShopCloseTime(rp.workingHours.closeTime);
     if (!rp) return;
     const resolvedHasBank =
       rp.hasBankAccount !== undefined
@@ -982,13 +1120,13 @@ export function PartnerAccountShell({
   useEffect(() => {
     const syncSnapshot = (lat?: number, lng?: number) => {
       void syncPartnerAccountToServer({
-        id: effectivePartnerId,
+        id: matchedAccount?.id || effectivePartnerId,
         serviceId,
         name: effectivePartnerName,
         mobile: effectivePartnerMobile,
         countryCode: partnerCountryCode,
-        city: shopCityInput || resolvedSavedShopCity,
-        address: shopAddressInput || resolvedSavedShopAddr,
+        city: resolvedSavedShopCity,
+        address: resolvedSavedShopAddr,
         vehicleType: explicitPartnerVehicleType || undefined,
         vehicleLabel: partnerVehicleLabel || undefined,
         plateNumber: partnerPlateNumber || undefined,
@@ -1016,14 +1154,13 @@ export function PartnerAccountShell({
     const timer = window.setInterval(pushWithGps, 15000);
     return () => window.clearInterval(timer);
   }, [
+    matchedAccount?.id,
     effectivePartnerId,
     serviceId,
     effectivePartnerName,
     effectivePartnerMobile,
     partnerCountryCode,
-    shopCityInput,
     resolvedSavedShopCity,
-    shopAddressInput,
     resolvedSavedShopAddr,
     partnerVehicleType,
     partnerVehicleLabel,
@@ -1035,13 +1172,67 @@ export function PartnerAccountShell({
   const ordersRef = useRef(finance.orders);
   ordersRef.current = finance.orders;
 
-  // Hydrate orders once per partner session/online transition (decoupled from finance.orders to avoid re-render loops)
+  // Always keep Firestore realtime listeners synced for this Partner ID so status counts update across phones without refresh
   useEffect(() => {
-    void hydrateServiceOrdersFromServer({ notifyNew: true });
-    if (isOnline) {
-      requestPartnerNotificationPermission();
+    ensurePartnerLiveQueueListeners();
+  }, [serviceId, effectivePartnerId]);
+
+  // Start live Firestore onSnapshot listeners + Wake Lock whenever partner is Online
+  useEffect(() => {
+    const active = Boolean(isOnline && !isPartnerApprovalBlocked);
+    syncPartnerScreenWakeLock(active);
+    if (!active) {
+      return () => {
+        syncPartnerScreenWakeLock(false);
+      };
     }
-  }, [serviceId, effectivePartnerId, isOnline]);
+    void upsertPartnerDirectoryToFirestore({
+      partnerId: effectivePartnerId,
+      serviceId,
+      name: effectivePartnerName,
+      businessName: matchedAccount?.registrationProfile?.businessName || effectivePartnerName,
+      countryCode: partnerCountryCode,
+      city: shopCityInput || matchedAccount?.partnerCity || matchedAccount?.registrationProfile?.city || undefined,
+      area: matchedAccount?.registrationProfile?.area || undefined,
+      specialty:
+        (Array.isArray(partnerSkills) && partnerSkills.length > 0 ? partnerSkills.join(', ') : '') ||
+        partnerSpecialty ||
+        partnerVehicleType ||
+        undefined,
+      vehicleType: partnerVehicleType || undefined,
+      whatsappNumber: effectivePartnerMobile || undefined,
+      allowWhatsappWrite: Boolean(effectivePartnerMobile),
+      approvalStatus: 'approved',
+      isOnline: true,
+    }).finally(() => {
+      ensurePartnerLiveQueueListeners(true);
+    });
+    ensurePartnerLiveQueueListeners();
+    setupNotificationAudioUnlock();
+    void hydrateServiceOrdersFromServer({ notifyNew: true });
+    const pollTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      ensurePartnerLiveQueueListeners(false);
+      void hydrateServiceOrdersFromServer({ notifyNew: true });
+    }, 12_000);
+    return () => {
+      window.clearInterval(pollTimer);
+      syncPartnerScreenWakeLock(false);
+    };
+  }, [serviceId, effectivePartnerId, isOnline, isPartnerApprovalBlocked, partnerCountryCode]);
+
+  useEffect(() => {
+    const onOpenFromPush = (e: Event) => {
+      const detail = (e as CustomEvent<{ orderId?: string; serviceId?: string }>).detail;
+      if (detail?.serviceId && detail.serviceId !== serviceId && serviceId !== 'taxi') {
+        return;
+      }
+      setActiveTab('grab-order');
+      void hydrateServiceOrdersFromServer({ notifyNew: true });
+    };
+    window.addEventListener('sc-open-partner-order-from-push', onOpenFromPush);
+    return () => window.removeEventListener('sc-open-partner-order-from-push', onOpenFromPush);
+  }, [serviceId]);
 
   // Real-time incoming order listener for Partner (country + service + vehicle + KM + alias-safe partnerId matching)
   useEffect(() => {
@@ -1051,9 +1242,22 @@ export function PartnerAccountShell({
 
     const unsub = subscribeIncomingServiceOrders((ev) => {
       const ord = ev.order;
+      const partnerAliases = effectivePartnerAliases;
       const info = getCustomerBookingStatusInfo(ord, serviceRule);
-      if (!info.isPending) {
+      if (
+        !info.isPending ||
+        ord.bookingStatus !== 'pending' ||
+        ord.flowStageIndex !== 0 ||
+        isPendingOrderExpired(ord) ||
+        isOrderAcceptedLocally(ord.id)
+      ) {
         setIncomingToast((prev) => (prev?.id === ord.id ? null : prev));
+        return;
+      }
+      if (!isOrderAlertFresh(ord)) {
+        return;
+      }
+      if (isOrderPassedLocally(ord.id, partnerAliases) || isOrderAlertSnoozed(ord.id)) {
         return;
       }
       if (
@@ -1061,6 +1265,7 @@ export function PartnerAccountShell({
           serviceIds: [serviceId],
           partnerCountryCode,
           partnerId: effectivePartnerId,
+          partnerAliases,
           partnerVehicleType,
           partnerSpecialty,
           partnerSkills,
@@ -1071,7 +1276,6 @@ export function PartnerAccountShell({
         return;
       }
       if (isSingleOrderRideServiceKey(serviceId)) {
-        const partnerAliases = [effectivePartnerId, auth.currentUser?.uid || ''].filter(Boolean);
         const activeLock = findActiveIncompleteRideOrder(
           ordersRef.current,
           serviceId,
@@ -1084,19 +1288,19 @@ export function PartnerAccountShell({
           return;
         }
       }
-      if (isOnline) {
+      if (isOnline && !isPartnerApprovalBlocked) {
         if (!userMutedNotifRef.current) {
           setPartnerNotificationsEnabled(financeServiceId, effectivePartnerId, true);
-          requestPartnerNotificationPermission();
         }
         markPartnerOrderAlerted(scopeKey, ord.id);
+        safeVibrate([320, 120, 320, 120, 420]);
         playIncomingAlertForService({
           orderId: ord.id,
           serviceId,
           soundEnabled: !userMutedNotifRef.current,
         });
         triggerPartnerPushNotification({
-          title: at.newOrderTitle,
+          title: 'New Order Alert',
           body: `#${ord.id} · ${ord.customerName || 'Customer'} · ${ord.summary}`,
           orderId: ord.id,
         });
@@ -1113,7 +1317,10 @@ export function PartnerAccountShell({
     effectivePartnerName,
     partnerCountryCode,
     partnerVehicleType,
+    partnerSpecialty,
+    partnerSkills,
     isOnline,
+    isPartnerApprovalBlocked,
     serviceRule,
     matchedAccount,
     shopCityInput,
@@ -1123,7 +1330,7 @@ export function PartnerAccountShell({
   // Check existing pending orders for incoming toast when orders list updates
   useEffect(() => {
     const scopeKey = `${serviceId}:${effectivePartnerId}`;
-    const partnerAliases = [effectivePartnerId, auth.currentUser?.uid || ''].filter(Boolean);
+    const partnerAliases = effectivePartnerAliases;
     const hasActiveRideLock =
       isSingleOrderRideServiceKey(serviceId) &&
       Boolean(
@@ -1148,19 +1355,28 @@ export function PartnerAccountShell({
       partnerVehicleType,
       partnerSpecialty
     );
-    if (latestPending && isOnline) {
+    if (
+      latestPending &&
+      isOnline &&
+      !isPartnerApprovalBlocked &&
+      latestPending.bookingStatus === 'pending' &&
+      latestPending.flowStageIndex === 0 &&
+      !isOrderAcceptedLocally(latestPending.id) &&
+      !isOrderPassedLocally(latestPending.id, partnerAliases) &&
+      !isOrderAlertSnoozed(latestPending.id)
+    ) {
       if (!userMutedNotifRef.current) {
         setPartnerNotificationsEnabled(financeServiceId, effectivePartnerId, true);
-        requestPartnerNotificationPermission();
       }
       markPartnerOrderAlerted(scopeKey, latestPending.id);
+      safeVibrate([320, 120, 320, 120, 420]);
       playIncomingAlertForService({
         orderId: latestPending.id,
         serviceId,
         soundEnabled: !userMutedNotifRef.current,
       });
       triggerPartnerPushNotification({
-        title: at.newOrderTitle,
+        title: 'New Order Alert',
         body: `#${latestPending.id} · ${latestPending.customerName || 'Customer'} · ${latestPending.summary}`,
         orderId: latestPending.id,
       });
@@ -1174,6 +1390,7 @@ export function PartnerAccountShell({
     partnerVehicleType,
     partnerSpecialty,
     isOnline,
+    isPartnerApprovalBlocked,
     finance.orders,
   ]);
 
@@ -1185,6 +1402,7 @@ export function PartnerAccountShell({
         serviceIds: serviceId === 'taxi' ? ['taxi'] : [serviceId],
         partnerCountryCode,
         partnerId: effectivePartnerId,
+        partnerAliases: effectivePartnerAliases,
         partnerVehicleType,
         partnerSpecialty,
         partnerSkills,
@@ -1194,7 +1412,16 @@ export function PartnerAccountShell({
       }) ||
       (serviceId === 'taxi' &&
         o.id.startsWith('TAXI-') &&
-        isSameCountry(o.countryCode || o.orderCountry, partnerCountryCode))
+        isSameCountry(o.countryCode || o.orderCountry, partnerCountryCode) &&
+        (!o.acceptedBy || effectivePartnerAliases.includes(o.acceptedBy)) &&
+        (() => {
+          const assignedPid = String(o.providerId || o.partnerId || '').trim();
+          return (
+            !assignedPid ||
+            isPlaceholderOrOpenPartnerId(assignedPid) ||
+            effectivePartnerAliases.includes(assignedPid)
+          );
+        })())
     );
 
     const seen = new Set(base.map((o) => o.id));
@@ -1310,12 +1537,8 @@ export function PartnerAccountShell({
             : [];
         if (rejectedList.some((rid) => hsAliases.has(String(rid).trim()))) continue;
         const assignedPid = String(matchedFin?.partnerId ?? hb.partnerId ?? '').trim();
-        if (
-          hb.status === 'Pending' &&
-          assignedPid &&
-          !isPlaceholderOrOpenPartnerId(assignedPid) &&
-          !hsAliases.has(assignedPid)
-        ) {
+        const acceptedBy = String(matchedFin?.acceptedBy || '').trim();
+        if (acceptedBy && !hsAliases.has(acceptedBy)) {
           continue;
         }
         if (
@@ -1338,6 +1561,10 @@ export function PartnerAccountShell({
             partnerLng: partnerCoords?.lng,
             partnerCity: shopCityInput || partnerCoords?.city || matchedAccount?.partnerCity,
             partnerArea: partnerCoords?.area || matchedAccount?.registrationProfile?.area,
+            hasExplicitLocation:
+              typeof matchedFin?.hasExplicitLocation === 'boolean'
+                ? matchedFin.hasExplicitLocation
+                : undefined,
           });
           if (!withinKm.allowed) continue;
         }
@@ -1417,10 +1644,25 @@ export function PartnerAccountShell({
     [serviceOrders, serviceRule]
   );
 
-  const pendingOrders = useMemo(
-    () => orderPairs.filter((p) => p.statusInfo.isPending),
-    [orderPairs]
-  );
+  const pendingOrders = useMemo(() => {
+    const partnerAliases = effectivePartnerAliases;
+    const nowMs = Date.now();
+    return orderPairs.filter(({ ord, statusInfo }) => {
+      if (!statusInfo.isPending || ord.bookingStatus !== 'pending' || ord.flowStageIndex !== 0) {
+        return false;
+      }
+      if (isPendingOrderExpired(ord, nowMs)) return false;
+      if (isOrderAcceptedLocally(ord.id)) return false;
+      if (isOrderPassedLocally(ord.id, partnerAliases)) return false;
+      if (
+        Array.isArray(ord.rejectedPartnerIds) &&
+        ord.rejectedPartnerIds.some((rid) => partnerAliases.includes(String(rid).trim()))
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [orderPairs, effectivePartnerAliases, countdownTickMs]);
 
   const activeIncompleteRideOrder = useMemo<ServiceFinanceOrderRecord | null>(() => {
     if (!isSingleOrderRideServiceKey(serviceId)) return null;
@@ -1428,21 +1670,64 @@ export function PartnerAccountShell({
       (p) => !p.statusInfo.isPending && !p.statusInfo.isCompleted && !p.statusInfo.isCancelled
     );
     if (localActive) return localActive.ord;
-    const partnerAliases = [effectivePartnerId, auth.currentUser?.uid || ''].filter(Boolean);
     return findActiveIncompleteRideOrder(
       finance.orders,
       serviceId,
-      partnerAliases,
+      effectivePartnerAliases,
       effectivePartnerName
     );
-  }, [serviceId, orderPairs, finance.orders, effectivePartnerId, effectivePartnerName]);
+  }, [serviceId, orderPairs, finance.orders, effectivePartnerAliases, effectivePartnerName]);
 
-  const userMutedNotifRef = useRef(false);
+  const partner48hSummary = useMemo(
+    () =>
+      computeSinglePartner48hDueSummary({
+        partnerId: effectivePartnerId,
+        serviceId,
+        partnerName: effectivePartnerName,
+        shopName: resolvedSavedShopName || effectivePartnerName,
+        mobile: effectivePartnerMobile,
+        whatsappNumber:
+          matchedAccount?.whatsappNumber ||
+          matchedAccount?.registrationProfile?.whatsappNumber ||
+          effectivePartnerMobile,
+        countryCode: partnerCountryCode,
+        currencyCode: resolvedPartnerCountry.currency,
+        city: shopCityInput || resolvedSavedShopCity || matchedAccount?.partnerCity,
+        approvalStatus: earlyApprovalSnap?.status || matchedAccount?.approvalStatus || 'approved',
+        rejectReason: earlyApprovalSnap?.rejectReason || matchedAccount?.rejectReason,
+        finance,
+        partnerServiceOrders: serviceOrders,
+        taxiRides,
+        deliveryStore,
+        settlementState: settlement48hState,
+        paymentProofs,
+      }),
+    [
+      effectivePartnerId,
+      serviceId,
+      effectivePartnerName,
+      resolvedSavedShopName,
+      effectivePartnerMobile,
+      matchedAccount,
+      partnerCountryCode,
+      resolvedPartnerCountry.currency,
+      shopCityInput,
+      resolvedSavedShopCity,
+      earlyApprovalSnap,
+      finance,
+      serviceOrders,
+      taxiRides,
+      deliveryStore,
+      settlement48hState,
+      paymentProofs,
+    ]
+  );
+
   const partnerNotifSoundEnabled =
     portal.notificationsByKey[getPartnerKey(financeServiceId, effectivePartnerId)] ?? true;
 
   const hasAutoForwardTimeout = serviceId === 'homeservices' || serviceId === 'taxi';
-  const has30sAlertTimer =
+  const has60sAlertTimer =
     serviceId === 'homeservices' || serviceId === 'taxi' || serviceId === 'spa';
   const isUntilActionService = serviceId === 'eats' || serviceId === 'mart';
   const isThreeChimesService = serviceId === 'marketplace';
@@ -1455,7 +1740,6 @@ export function PartnerAccountShell({
       if (!partnerNotifSoundEnabled) {
         setPartnerNotificationsEnabled(financeServiceId, effectivePartnerId, true);
       }
-      requestPartnerNotificationPermission();
     }
   }, [
     serviceId,
@@ -1473,7 +1757,6 @@ export function PartnerAccountShell({
     userMutedNotifRef.current = !next;
     setPartnerNotificationsEnabled(financeServiceId, effectivePartnerId, next);
     if (next) {
-      requestPartnerNotificationPermission();
       playIphoneBellSound({ bypassDebounce: true, orderId: `notif-on-${Date.now()}` });
       onOrderConfirmed('Order Notifications & Bell Sound turned ON.');
     } else {
@@ -1483,39 +1766,43 @@ export function PartnerAccountShell({
     }
   };
 
-  // 30-second countdown (auto-forward for Home Service & Taxi; 30s alert timer for Spa)
+  // 60-second countdown (auto-forward for Home Service & Taxi; 60s alert timer for Spa)
   const offerDeadlinesRef = useRef<Map<string, number>>(new Map());
   const timeoutTriggeredKeysRef = useRef<Set<string>>(new Set());
-  const [countdownTickMs, setCountdownTickMs] = useState<number>(() => Date.now());
 
   const getHomeOrderOfferKey = (ord: ServiceFinanceOrderRecord): string =>
     `${ord.id}::${ord.partnerId || effectivePartnerId}::${ord.lastDispatchedAtIso || ord.acceptDeadlineIso || ''}`;
 
   const getHomeOrderRemainingSeconds = (ord: ServiceFinanceOrderRecord): number => {
+    const now = Date.now();
     const offerKey = getHomeOrderOfferKey(ord);
     let deadlineMs = offerDeadlinesRef.current.get(offerKey);
     if (!deadlineMs) {
-      const now = Date.now();
       const parsed = ord.acceptDeadlineIso ? Date.parse(ord.acceptDeadlineIso) : NaN;
-      if (Number.isFinite(parsed) && parsed > now + 1000 && parsed - now <= 35_000) {
+      const dispatchMs = Date.parse(
+        String(ord.lastDispatchedAtIso || ord.createdAtIso || '')
+      );
+      if (Number.isFinite(parsed)) {
         deadlineMs = parsed;
+      } else if (Number.isFinite(dispatchMs)) {
+        deadlineMs = dispatchMs + 60_000;
       } else {
-        deadlineMs = now + 30_000;
+        deadlineMs = now + 60_000;
       }
       offerDeadlinesRef.current.set(offerKey, deadlineMs);
     }
-    return Math.max(0, Math.min(30, Math.ceil((deadlineMs - countdownTickMs) / 1000)));
+    return Math.max(0, Math.min(60, Math.ceil((deadlineMs - countdownTickMs) / 1000)));
   };
 
   useEffect(() => {
-    if (!has30sAlertTimer || !isOnline || isPartnerApprovalBlocked) return;
+    if (!isOnline || isPartnerApprovalBlocked) return;
     if (pendingOrders.length === 0 && !incomingToast) return;
     setCountdownTickMs(Date.now());
     const id = window.setInterval(() => {
       setCountdownTickMs(Date.now());
     }, 1000);
     return () => window.clearInterval(id);
-  }, [has30sAlertTimer, isOnline, isPartnerApprovalBlocked, pendingOrders.length, incomingToast]);
+  }, [isOnline, isPartnerApprovalBlocked, pendingOrders.length, incomingToast]);
 
   useEffect(() => {
     const canRing =
@@ -1528,12 +1815,16 @@ export function PartnerAccountShell({
       return;
     }
     const partnerAliases = buildPartnerIdAliasSet(effectivePartnerId, [auth.currentUser?.uid || '']);
+    const aliasArr = Array.from(partnerAliases);
     const notifMode = getNotificationModeForService(serviceId);
     const activePendingEntries = pendingOrders
       .filter(
         ({ ord }) =>
-          !Array.isArray(ord.rejectedPartnerIds) ||
-          !ord.rejectedPartnerIds.some((rid) => partnerAliases.has(String(rid).trim()))
+          !isOrderAcceptedLocally(ord.id) &&
+          !isOrderAlertSnoozed(ord.id) &&
+          !isOrderPassedLocally(ord.id, aliasArr) &&
+          (!Array.isArray(ord.rejectedPartnerIds) ||
+            !ord.rejectedPartnerIds.some((rid) => partnerAliases.has(String(rid).trim())))
       )
       .map(({ ord }) => ({ id: ord.id, mode: notifMode }));
     syncPartnerOrderRingLoop('partner-account-shell', activePendingEntries);
@@ -1621,26 +1912,95 @@ export function PartnerAccountShell({
 
   const walletSummary = useMemo(
     () =>
-      getPartnerWalletSummary(finance, financeServiceId, {
-        partnerId: effectivePartnerId,
-        partnerName: effectivePartnerName,
-      }),
-    [finance, financeServiceId, effectivePartnerId, effectivePartnerName]
+      getPartnerWalletSummary(
+        finance,
+        financeServiceId,
+        {
+          partnerId: effectivePartnerId,
+          partnerName: effectivePartnerName,
+        },
+        serviceOrders
+      ),
+    [finance, financeServiceId, effectivePartnerId, effectivePartnerName, serviceOrders]
   );
 
   const periodEarnings = useMemo(
-    () => getPartnerPeriodEarnings(finance.orders, financeServiceId),
-    [finance.orders, financeServiceId]
+    () => getPartnerPeriodEarnings(serviceOrders, financeServiceId),
+    [serviceOrders, financeServiceId]
   );
 
   const serviceWithdrawals = useMemo(
-    () => finance.withdrawals.filter((w) => w.serviceId === financeServiceId),
-    [finance.withdrawals, financeServiceId]
+    () =>
+      finance.withdrawals.filter((w) => {
+        if (w.serviceId !== financeServiceId) return false;
+        if (w.partnerId) return w.partnerId === effectivePartnerId;
+        return (
+          (w.partnerName || '').trim().toLowerCase() ===
+          effectivePartnerName.trim().toLowerCase()
+        );
+      }),
+    [finance.withdrawals, financeServiceId, effectivePartnerId, effectivePartnerName]
+  );
+
+  const partnerIdAccountInfo = useMemo(
+    () =>
+      resolvePartnerIdAccountInfo({
+        partnerId: effectivePartnerId,
+        idAccountNumber: matchedAccount?.idAccountNumber || partnerSession?.idAccountNumber,
+        idNumber:
+          matchedAccount?.registrationProfile?.idNumber ||
+          matchedAccount?.vehicleDetails?.idNumber ||
+          partnerSession?.vehicleDetails?.idNumber ||
+          session.customer?.idNumber ||
+          '',
+        serviceId,
+        countryCode: partnerCountryCode,
+        partnerName: effectivePartnerName,
+        mobile: effectivePartnerMobile,
+        email:
+          partnerSession?.email ||
+          matchedAccount?.email ||
+          matchedAccount?.registrationProfile?.email ||
+          homeUserProfile?.email ||
+          '',
+        bankSummary:
+          matchedAccount?.registrationProfile?.bankDetails?.iban ||
+          matchedAccount?.registrationProfile?.bankDetails?.accountNumber
+            ? `${matchedAccount?.registrationProfile?.bankDetails?.bankName || 'Bank'} · ${
+                matchedAccount?.registrationProfile?.bankDetails?.iban ||
+                matchedAccount?.registrationProfile?.bankDetails?.accountNumber
+              }`
+            : undefined,
+        mobilePaySummary: matchedAccount?.registrationProfile?.mobilePaymentNumber
+          ? `${matchedAccount?.registrationProfile?.mobilePaymentMethod || 'Mobile Pay'} · ${
+              matchedAccount?.registrationProfile?.mobilePaymentNumber
+            }`
+          : undefined,
+      }),
+    [
+      effectivePartnerId,
+      matchedAccount,
+      partnerSession,
+      session.customer?.idNumber,
+      serviceId,
+      partnerCountryCode,
+      effectivePartnerName,
+      effectivePartnerMobile,
+      homeUserProfile?.email,
+    ]
   );
 
   const catalogItems = portal.catalogByService[financeServiceId] || [];
 
   const handleToggleOnline = () => {
+    if (partner48hSummary.isRestricted || early48hRestricted) {
+      onOrderConfirmed(
+        partner48hSummary.restrictReason ||
+          'Account Disabled / Blocked due to unpaid 48-hour company payment. Deposit pending payment & upload receipt to go Online.'
+      );
+      setActiveTab('bonus');
+      return;
+    }
     if (isPartnerApprovalBlocked) {
       onOrderConfirmed(
         'Documents Submitted - Waiting for Admin Approval. You cannot go Online or take orders until Admin approves.'
@@ -1648,12 +2008,19 @@ export function PartnerAccountShell({
       return;
     }
     const next = !isOnline;
+    if (next) {
+      setupNotificationAudioUnlock();
+      safeVibrate(40);
+      ensurePartnerLiveQueueListeners(true);
+    } else {
+      syncPartnerScreenWakeLock(false);
+    }
     if (serviceId === 'homeservices' && onToggleHomeOnline) {
       onToggleHomeOnline();
     }
     setPartnerOnlineStatus(financeServiceId, effectivePartnerId, next);
     if (serviceId !== financeServiceId) {
-      setPartnerOnlineStatus(serviceId as AppServiceId, effectivePartnerId, next);
+      setPartnerOnlineStatus(serviceId, effectivePartnerId, next);
     }
     upsertPartnerDirectoryToFirestore({
       partnerId: effectivePartnerId,
@@ -1717,22 +2084,50 @@ export function PartnerAccountShell({
     }
   };
 
-  const executeAcceptSpaWithStaff = (
+  const executeAcceptSpaWithStaff = async (
     ord: ServiceFinanceOrderRecord,
     staff: PartnerSpaStaffMember | null,
     mode: 'accept' | 'reassign'
   ) => {
+    if (grabbingOrderRef.current === ord.id) return;
     silencePartnerOrderRing(ord.id);
+    stopPartnerOrderRingLoop();
     if (mode === 'accept') {
-      ensureFinanceOrderRegistered(ord);
-      const res = acceptFinanceOrder(ord.id, effectivePartnerName, effectivePartnerId, {
-        vehicleType: partnerVehicleType || undefined,
-        vehicleLabel: partnerVehicleLabel || undefined,
-        plateNumber: partnerPlateNumber || undefined,
-      });
-      if (!res.ok && res.error) {
-        onOrderConfirmed(res.error);
+      grabbingOrderRef.current = ord.id;
+      setGrabbingOrderId(ord.id);
+      try {
+        ensureFinanceOrderRegistered(ord);
+        const partnerAliases = Array.from(
+          new Set([effectivePartnerId, auth.currentUser?.uid || ''].filter(Boolean))
+        );
+        const res = await acceptFinanceOrderTransaction({
+          orderId: ord.id,
+          partnerName: effectivePartnerName,
+          partnerId: partnerAliases,
+          partnerMeta: {
+            vehicleType: partnerVehicleType || undefined,
+            vehicleLabel: partnerVehicleLabel || undefined,
+            plateNumber: partnerPlateNumber || undefined,
+            serviceId,
+          },
+        });
+        if (!res.ok) {
+          setGrabStaffModal(null);
+          setIncomingToast((prev) => (prev?.id === ord.id ? null : prev));
+          showConfirmFeedback(res.error || `Order #${ord.id} could not be confirmed.`, true);
+          return;
+        }
+      } catch (err) {
+        setGrabStaffModal(null);
+        const errMsg =
+          err instanceof Error && err.message
+            ? err.message
+            : `Order #${ord.id} could not be confirmed right now.`;
+        showConfirmFeedback(errMsg, true);
         return;
+      } finally {
+        grabbingOrderRef.current = null;
+        setGrabbingOrderId(null);
       }
     }
     if (staff) {
@@ -1744,12 +2139,13 @@ export function PartnerAccountShell({
       });
     }
     setGrabStaffModal(null);
+    setNewOrderPopupDismissedId(ord.id);
     setIncomingToast((prev) => (prev?.id === ord.id ? null : prev));
     window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
-    onOrderConfirmed(
+    showConfirmFeedback(
       mode === 'reassign'
         ? `Assigned ${staff?.name || 'Staff'} to Order #${ord.id}.`
-        : `Order #${ord.id} accepted & assigned to ${staff?.name || 'Staff'}!`
+        : `Order #${ord.id} confirmed & assigned to ${staff?.name || 'Staff'}!`
     );
     setActiveTab('order-list');
   };
@@ -1758,26 +2154,57 @@ export function PartnerAccountShell({
     ord: ServiceFinanceOrderRecord,
     mode: 'accept' | 'reassign'
   ) => {
+    if (partner48hSummary.isRestricted || early48hRestricted) {
+      showConfirmFeedback(
+        partner48hSummary.restrictReason ||
+          'Account Disabled / Blocked due to unpaid 48-hour company payment. Deposit payment & upload receipt to take orders.',
+        true
+      );
+      setNewOrderPopupDismissedId(ord.id);
+      setActiveTab('bonus');
+      return;
+    }
     if (isPartnerApprovalBlocked) {
-      onOrderConfirmed(
-        'Documents Submitted - Waiting for Admin Approval. You cannot take orders until Admin approves.'
+      showConfirmFeedback(
+        'Documents Submitted - Waiting for Admin Approval. You cannot take orders until Admin approves.',
+        true
       );
       return;
     }
-    const staffList = portal.spaStaff || [];
+    const staffList = mySpaStaff;
     const activeStaff = staffList.filter((s) => s.available);
     const pool = activeStaff.length > 0 ? activeStaff : staffList;
     const preMatched =
       pool.find((s) => s.name === ord.therapistName) ?? pool[0];
     setSelectedStaffIdForGrab(preMatched?.id || '');
+    setNewOrderPopupDismissedId(ord.id);
     setGrabStaffModal({ ord, mode });
   };
 
-  const handleGrabOrder = (ord: ServiceFinanceOrderRecord) => {
+  const handleGrabOrder = async (ord: ServiceFinanceOrderRecord) => {
+    if (grabbingOrderRef.current === ord.id) return;
     silencePartnerOrderRing(ord.id);
+    stopPartnerOrderRingLoop();
+    if (isPendingOrderExpired(ord)) {
+      setNewOrderPopupDismissedId(ord.id);
+      setIncomingToast((prev) => (prev?.id === ord.id ? null : prev));
+      showConfirmFeedback(`Order #${ord.id} has expired and was removed from queue.`, true);
+      return;
+    }
+    if (partner48hSummary.isRestricted || early48hRestricted) {
+      setNewOrderPopupDismissedId(ord.id);
+      showConfirmFeedback(
+        partner48hSummary.restrictReason ||
+          'Account Disabled / Blocked due to unpaid 48-hour company payment. Deposit payment & upload receipt to take orders.',
+        true
+      );
+      setActiveTab('bonus');
+      return;
+    }
     if (isPartnerApprovalBlocked) {
-      onOrderConfirmed(
-        'Documents Submitted - Waiting for Admin Approval. You cannot go Online or take orders until Admin approves.'
+      showConfirmFeedback(
+        'Documents Submitted - Waiting for Admin Approval. You cannot go Online or take orders until Admin approves.',
+        true
       );
       return;
     }
@@ -1786,50 +2213,73 @@ export function PartnerAccountShell({
       activeIncompleteRideOrder &&
       activeIncompleteRideOrder.id !== ord.id
     ) {
-      onOrderConfirmed(
-        `${SINGLE_ACTIVE_ORDER_LOCK_ERROR} (Active #${activeIncompleteRideOrder.id})`
+      setNewOrderPopupDismissedId(ord.id);
+      showConfirmFeedback(
+        `${SINGLE_ACTIVE_ORDER_LOCK_ERROR} (Active #${activeIncompleteRideOrder.id})`,
+        true
       );
       setActiveTab('order-list');
       return;
     }
-    if (serviceId === 'spa' && (portal.spaStaff?.length ?? 0) > 0) {
+    if (serviceId === 'spa' && mySpaStaff.length > 0) {
       openSpaStaffPickerForOrder(ord, 'accept');
       return;
     }
-    ensureFinanceOrderRegistered(ord);
-    const partnerAliases = Array.from(
-      new Set([effectivePartnerId, auth.currentUser?.uid || ''].filter(Boolean))
-    );
-    const res = acceptFinanceOrder(ord.id, effectivePartnerName, partnerAliases, {
-      vehicleType: partnerVehicleType || undefined,
-      vehicleLabel: partnerVehicleLabel || undefined,
-      plateNumber: partnerPlateNumber || undefined,
-      serviceId,
-    });
-    if (!res.ok && res.error) {
-      onOrderConfirmed(res.error);
-      if (isSingleOrderRideServiceKey(serviceId)) {
-        setActiveTab('order-list');
+    grabbingOrderRef.current = ord.id;
+    setGrabbingOrderId(ord.id);
+    try {
+      ensureFinanceOrderRegistered(ord);
+      const partnerAliases = Array.from(
+        new Set([effectivePartnerId, auth.currentUser?.uid || ''].filter(Boolean))
+      );
+      const res = await acceptFinanceOrderTransaction({
+        orderId: ord.id,
+        partnerName: effectivePartnerName,
+        partnerId: partnerAliases,
+        partnerMeta: {
+          vehicleType: partnerVehicleType || undefined,
+          vehicleLabel: partnerVehicleLabel || undefined,
+          plateNumber: partnerPlateNumber || undefined,
+          serviceId,
+        },
+      });
+      if (!res.ok) {
+        setIncomingToast((prev) => (prev?.id === ord.id ? null : prev));
+        setNewOrderPopupDismissedId(ord.id);
+        showConfirmFeedback(res.error || `Order #${ord.id} could not be confirmed.`, true);
+        if (isSingleOrderRideServiceKey(serviceId)) {
+          setActiveTab('order-list');
+        }
+        return;
       }
-      return;
+      if (serviceId === 'taxi') {
+        updateTaxiRideStatusAdmin(ord.id, 'assigned');
+      }
+      if (serviceId === 'homeservices' && onUpdateHomeBookingStatus) {
+        onUpdateHomeBookingStatus(ord.id, 'Scheduled');
+      }
+      setNewOrderPopupDismissedId(ord.id);
+      setIncomingToast((prev) => (prev?.id === ord.id ? null : prev));
+      window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
+      const isDeliverySvc =
+        (serviceId === 'eats' || serviceId === 'mart' || serviceId === 'marketplace') &&
+        ord.fulfillmentType !== 'pickup';
+      showConfirmFeedback(
+        isDeliverySvc
+          ? `Order #${ord.id} confirmed by Partner & sent to online Delivery Boy!`
+          : `Order #${ord.id} confirmed! Moved to your Order List.`
+      );
+      setActiveTab('order-list');
+    } catch (err) {
+      const errMsg =
+        err instanceof Error && err.message
+          ? err.message
+          : `Order #${ord.id} could not be confirmed right now.`;
+      showConfirmFeedback(errMsg, true);
+    } finally {
+      grabbingOrderRef.current = null;
+      setGrabbingOrderId(null);
     }
-    if (serviceId === 'taxi') {
-      updateTaxiRideStatusAdmin(ord.id, 'assigned');
-    }
-    if (serviceId === 'homeservices' && onUpdateHomeBookingStatus) {
-      onUpdateHomeBookingStatus(ord.id, 'Scheduled');
-    }
-    setIncomingToast((prev) => (prev?.id === ord.id ? null : prev));
-    window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
-    const isDeliverySvc =
-      (serviceId === 'eats' || serviceId === 'mart' || serviceId === 'marketplace') &&
-      ord.fulfillmentType !== 'pickup';
-    onOrderConfirmed(
-      isDeliverySvc
-        ? `Order #${ord.id} accepted by Partner & sent to online Delivery Boy!`
-        : `Order #${ord.id} grabbed! Moved to your Order List.`
-    );
-    setActiveTab('order-list');
   };
 
   const executePassOrTimeoutPending = (
@@ -1839,6 +2289,7 @@ export function PartnerAccountShell({
   ) => {
     silencePartnerOrderRing(ord.id);
     stopPartnerOrderRingLoop();
+    setNewOrderPopupDismissedId(ord.id);
     setIncomingToast((prev) => (prev?.id === ord.id ? null : prev));
     const partnerAliases = [effectivePartnerId, auth.currentUser?.uid || ''].filter(Boolean);
     void declineAndReassignServiceOrder(ord.id, effectivePartnerId, {
@@ -1859,8 +2310,8 @@ export function PartnerAccountShell({
       if (reason === 'timeout') {
         onOrderConfirmed(
           r.reassigned && r.order?.partnerName
-            ? `30s timeout — Order #${ord.id} automatically sent to ${r.order.partnerName}.`
-            : `30s timeout — Order #${ord.id} automatically passed to next online partner.`
+            ? `60s timeout — Order #${ord.id} automatically sent to ${r.order.partnerName}.`
+            : `60s timeout — Order #${ord.id} automatically passed to next online partner.`
         );
       } else if (actionLabel === 'reject') {
         onOrderConfirmed(
@@ -1872,7 +2323,7 @@ export function PartnerAccountShell({
         onOrderConfirmed(
           r.reassigned && r.order?.partnerName
             ? `Order #${ord.id} forwarded to ${r.order.partnerName}.`
-            : `Order #${ord.id} passed.`
+            : `Order #${ord.id} passed permanently.`
         );
       }
     });
@@ -1887,15 +2338,19 @@ export function PartnerAccountShell({
     executePassOrTimeoutPending(ord, 'decline', actionKind);
   };
 
-  // Auto-forward Home Service & Taxi orders after 30 seconds if partner does not accept
-  // (Spa stops ringtone after 30s without auto-forwarding; Eats & Mart stay ringing until Accept / Reject / Pass)
+  // Auto-forward Home Service & Taxi orders after 60 seconds if partner does not accept;
+  // Spa silences ringing & closes popup after 60s alert timer (keeping order in Live Grab Queue).
   useEffect(() => {
-    if (!hasAutoForwardTimeout || !isOnline || isPartnerApprovalBlocked) return;
+    if (!has60sAlertTimer || !isOnline || isPartnerApprovalBlocked) return;
     const candidates = new Map<string, ServiceFinanceOrderRecord>();
     for (const { ord } of pendingOrders) {
       candidates.set(ord.id, ord);
     }
-    if (incomingToast && incomingToast.bookingStatus !== 'accepted' && incomingToast.bookingStatus !== 'cancelled' && incomingToast.bookingStatus !== 'completed') {
+    if (
+      incomingToast &&
+      incomingToast.bookingStatus === 'pending' &&
+      incomingToast.flowStageIndex === 0
+    ) {
       candidates.set(incomingToast.id, incomingToast);
     }
     for (const ord of candidates.values()) {
@@ -1904,12 +2359,24 @@ export function PartnerAccountShell({
       const remSec = getHomeOrderRemainingSeconds(ord);
       if (remSec <= 0) {
         timeoutTriggeredKeysRef.current.add(offerKey);
-        executePassOrTimeoutPending(ord, 'timeout');
+        if (hasAutoForwardTimeout) {
+          executePassOrTimeoutPending(ord, 'timeout');
+        } else {
+          // Spa 60s alert expiry: expire & remove from Live Grab Queue + silence alerts
+          silencePartnerOrderRing(ord.id);
+          stopPartnerOrderRingLoop();
+          markPartnerOrderAlerted(`${serviceId}:${effectivePartnerId}`, ord.id);
+          snoozeOrderAlertFor60s(ord.id);
+          setNewOrderPopupDismissedId(ord.id);
+          setIncomingToast((prev) => (prev?.id === ord.id ? null : prev));
+        }
       }
     }
   }, [
+    has60sAlertTimer,
     hasAutoForwardTimeout,
     serviceId,
+    effectivePartnerId,
     isOnline,
     isPartnerApprovalBlocked,
     pendingOrders,
@@ -1919,7 +2386,8 @@ export function PartnerAccountShell({
 
   const handleAdvanceOrder = (ord: ServiceFinanceOrderRecord, explicitNextIndex?: number) => {
     ensureFinanceOrderRegistered(ord);
-    const maxIdx = Math.max(0, serviceRule.flowSteps.length - 1);
+    const activeSteps = getLiveTrackingStepsForService(ord.rawServiceId || ord.serviceId || serviceId);
+    const maxIdx = Math.max(0, activeSteps.length - 1);
     const nextIdx =
       typeof explicitNextIndex === 'number'
         ? Math.max(0, Math.min(maxIdx, explicitNextIndex))
@@ -1927,7 +2395,31 @@ export function PartnerAccountShell({
     const isFinal = nextIdx >= maxIdx;
 
     if (isFinal) {
-      setPaymentModalState({ ord });
+      setPaymentModalState({
+        ord,
+        ...(serviceId === 'spa'
+          ? {
+              isSpaTimed: true,
+              elapsedSec: ord.serviceStartedAtIso
+                ? Math.max(0, Math.floor((Date.now() - Date.parse(ord.serviceStartedAtIso)) / 1000))
+                : 0,
+            }
+          : {}),
+      });
+      return;
+    }
+
+    if (serviceId === 'spa' && nextIdx === 4) {
+      const spaRes = startSpaTimedService(ord.id);
+      if (!spaRes.ok) {
+        onOrderConfirmed(spaRes.error || 'Could not start service.');
+        return;
+      }
+      window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
+      const baseMins = Math.max(15, ord.baseDurationMinutes || 60);
+      onOrderConfirmed(
+        `Service Started for #${ord.id} (${ord.customerName}) — Service Timer started (${baseMins} mins target).`
+      );
       return;
     }
 
@@ -1949,7 +2441,11 @@ export function PartnerAccountShell({
     }
     window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
     onOrderConfirmed(
-      `Order #${ord.id} updated to ${UNIFIED_LIVE_TRACKING_STEPS[nextIdx] || serviceRule.flowSteps[nextIdx] || 'Next Stage'}.`
+      `Order #${ord.id} updated to ${getLiveTrackingStepLabel(
+        ord.rawServiceId || ord.serviceId || serviceId,
+        nextIdx,
+        serviceRule.flowSteps[nextIdx] || 'Next Stage'
+      )}.`
     );
   };
 
@@ -1968,18 +2464,21 @@ export function PartnerAccountShell({
         onOrderConfirmed(res.error || 'Could not complete Spa service.');
         return;
       }
-      const spaEarn = res.calculatedEarning ?? ord.partnerEarningAmount;
+      const settledSpaOrd = res.orders?.find((o) => o.id === ord.id);
+      const spaReceived = settledSpaOrd?.amount ?? ord.amount;
+      const spaEarn = res.calculatedEarning ?? settledSpaOrd?.partnerEarningAmount ?? ord.partnerEarningAmount;
+      const spaComm = Math.max(0, Math.round((spaReceived - spaEarn) * 100) / 100);
       notifyPartnerServiceCompleted({
         orderId: ord.id,
         customerName: ord.customerName,
         serviceName: meta.shortName,
-        earningText: spaEarn ? formatPrice(spaEarn) : undefined,
+        earningText: spaReceived ? formatPrice(spaReceived) : undefined,
         soundEnabled: partnerNotifSoundEnabled,
       });
       setPaymentModalState(null);
       window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
       onOrderConfirmed(
-        `Service completed! You Received ${formatPrice(spaEarn)} for this Order.`
+        `Service completed! Total Received: +${formatPrice(spaReceived)} | Company Commission: -${formatPrice(spaComm)} | Your Net Earning: ${formatPrice(spaEarn)}`
       );
       return;
     }
@@ -1998,20 +2497,22 @@ export function PartnerAccountShell({
       updateTaxiRideStatusAdmin(ord.id, 'completed');
     }
     if (serviceId === 'homeservices' && onUpdateHomeBookingStatus) {
-      onUpdateHomeBookingStatus(ord.id, 'Completed', otpCode || ord.deliveryOtp);
+      onUpdateHomeBookingStatus(ord.id, 'Completed', otpCode || (otpInputs[ord.id] || '').trim() || undefined);
     }
-    const finalEarn = res.order?.netPartnerCreditedAmount ?? ord.netPartnerCreditedAmount ?? ord.partnerEarningAmount;
+    const finalTotal = res.order?.amount ?? ord.amount;
+    const finalComm = res.order?.eatsCommissionAmount ?? ord.eatsCommissionAmount ?? 0;
+    const finalEarn = Math.max(0, Math.round((finalTotal - finalComm) * 100) / 100);
     notifyPartnerServiceCompleted({
       orderId: ord.id,
       customerName: ord.customerName,
       serviceName: meta.shortName,
-      earningText: finalEarn ? formatPrice(finalEarn) : undefined,
+      earningText: finalTotal ? formatPrice(finalTotal) : undefined,
       soundEnabled: partnerNotifSoundEnabled,
     });
     setPaymentModalState(null);
     window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
     onOrderConfirmed(
-      `Order #${ord.id} Delivered! You Received ${formatPrice(finalEarn)} for this Order.`
+      `Order #${ord.id} Completed! Total Received: +${formatPrice(finalTotal)} | Company Commission: -${formatPrice(finalComm)} | Your Net Earning: ${formatPrice(finalEarn)}`
     );
   };
 
@@ -2384,8 +2885,17 @@ export function PartnerAccountShell({
       onOrderConfirmed('Enter a valid withdrawal amount.');
       return;
     }
-    if (amt > walletSummary.availableWallet) {
-      onOrderConfirmed('Amount exceeds available net balance.');
+    const maxWithdrawableBalance = Math.max(
+      walletSummary.availableWallet,
+      Math.round(
+        (walletSummary.combinedAllMethodsBalance +
+          claimedTotalBonus +
+          (serviceId === 'taxi' ? taxiRefProfile.totalEarnedAed : 0)) *
+          100
+      ) / 100
+    );
+    if (amt > maxWithdrawableBalance) {
+      onOrderConfirmed('Amount exceeds available net balance after Company Balance auto-cut.');
       return;
     }
 
@@ -2414,6 +2924,18 @@ export function PartnerAccountShell({
       rawServiceId: serviceId,
       partnerId: effectivePartnerId,
       partnerName: effectivePartnerName,
+      partnerMobile: effectivePartnerMobile || matchedAccount?.whatsappNumber || '',
+      partnerEmail:
+        partnerSession?.email ||
+        matchedAccount?.email ||
+        matchedAccount?.registrationProfile?.email ||
+        homeUserProfile?.email ||
+        '',
+      partnerIdNumber:
+        matchedAccount?.registrationProfile?.idNumber ||
+        matchedAccount?.vehicleDetails?.idNumber ||
+        session.customer?.idNumber ||
+        '',
       countryCode: partnerCountryCode,
       amount: amt,
       destinationType,
@@ -2428,6 +2950,7 @@ export function PartnerAccountShell({
     serviceId === 'spa' &&
     serviceOrders.some(
       (o) =>
+        o.flowStageIndex === 4 &&
         Boolean(o.serviceStartedAtIso) &&
         !o.serviceTimeCompletedAtIso &&
         !o.serviceCompletedAtIso &&
@@ -2445,6 +2968,7 @@ export function PartnerAccountShell({
     if (serviceId !== 'spa') return;
     for (const ord of serviceOrders) {
       if (
+        ord.flowStageIndex !== 4 ||
         !ord.serviceStartedAtIso ||
         ord.serviceCompletedAtIso ||
         ord.bookingStatus === 'cancelled' ||
@@ -2515,8 +3039,10 @@ export function PartnerAccountShell({
           serviceId: o.rawServiceId || o.serviceId || serviceId,
           customerName: o.customerName || 'Customer',
           customerPhone: o.customerPhone,
+          customerPhoto: o.customerPhoto || undefined,
           partnerId: o.partnerId || effectivePartnerId,
           partnerName: o.partnerName || effectivePartnerName,
+          partnerPhoto: partnerSession?.photoUrl || undefined,
           riderId: hasAcceptedRider ? (disp?.assignedRiderId || o.assignedRiderId) : undefined,
           riderName: hasAcceptedRider ? (disp?.assignedRiderName || o.assignedRiderName) : undefined,
           riderMobile: hasAcceptedRider ? (disp?.assignedRiderMobile || o.assignedRiderMobile) : undefined,
@@ -2531,8 +3057,25 @@ export function PartnerAccountShell({
       serviceId,
       effectivePartnerId,
       effectivePartnerName,
+      partnerSession?.photoUrl,
       selectedCountry.code,
     ]
+  );
+
+  const partnerGroupChatFallbackOrderIds = useMemo(
+    () => partnerGroupChatFallbackRooms.map((r) => r.orderId).filter(Boolean),
+    [partnerGroupChatFallbackRooms]
+  );
+  const { totalUnread: partnerUnreadChatCount } = useOrderChatUnreadCounts(
+    'partner',
+    effectivePartnerId,
+    serviceId,
+    {
+      partnerIdFilter: effectivePartnerId,
+      partnerNameFilter: effectivePartnerName,
+      fallbackOrderIds: partnerGroupChatFallbackOrderIds,
+      initialOrderId: partnerChatOrderId,
+    }
   );
 
   const compressUploadImage = (file: File): Promise<string> =>
@@ -2669,6 +3212,7 @@ export function PartnerAccountShell({
   const handleSaveShopProfile = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanShopName = shopNameInput.trim();
+    const cleanShopAddr = shopAddressInput.trim();
     if (!cleanShopName) {
       onOrderConfirmed('Please enter your Shop / Business Name.');
       return;
@@ -2677,38 +3221,50 @@ export function PartnerAccountShell({
       partnerCountryCities.find((c) => c.name === shopCityInput)?.name ||
       partnerCountryCities[0]?.name ||
       '';
-    const updatedAcc = updatePartnerShopProfile(effectivePartnerId, serviceId, {
+    const targetPartnerId = matchedAccount?.id || effectivePartnerId;
+    const updatedAcc = updatePartnerShopProfile(targetPartnerId, serviceId, {
       businessName: cleanShopName,
-      fullAddress: shopAddressInput.trim(),
+      fullAddress: cleanShopAddr,
       city: validCity,
       openTime: shopOpenTime.trim() || '09:00 AM',
       closeTime: shopCloseTime.trim() || '10:00 PM',
     });
-    if (updatedAcc) {
-      syncPartnerAccountToServer({
-        id: updatedAcc.id,
-        serviceId: updatedAcc.serviceId,
-        name: updatedAcc.name,
-        phone: updatedAcc.mobile,
-        email: updatedAcc.email,
-        photoUrl: updatedAcc.photoUrl,
-        countryCode: updatedAcc.countryCode,
-        vehicleDetails: updatedAcc.vehicleDetails,
-        registrationProfile: updatedAcc.registrationProfile,
-        approvalStatus: updatedAcc.approvalStatus || 'approved',
-        isOnline,
-      });
+    if (!updatedAcc) {
+      onOrderConfirmed('Could not save shop profile. Please try again.');
+      return;
     }
+    shopFormDirtyRef.current = false;
+    setShopNameInput(cleanShopName);
+    setShopAddressInput(cleanShopAddr);
+    setShopCityInput(validCity);
+    syncPartnerAccountToServer({
+      id: updatedAcc.id,
+      serviceId: updatedAcc.serviceId,
+      name: cleanShopName,
+      phone: updatedAcc.mobile,
+      email: updatedAcc.email,
+      photoUrl: updatedAcc.photoUrl,
+      countryCode: updatedAcc.countryCode,
+      city: validCity,
+      address: cleanShopAddr,
+      vehicleDetails: updatedAcc.vehicleDetails,
+      registrationProfile: updatedAcc.registrationProfile,
+      approvalStatus: updatedAcc.approvalStatus || 'approved',
+      isOnline,
+    });
     void upsertPartnerDirectoryToFirestore({
-      partnerId: effectivePartnerId,
+      partnerId: updatedAcc.id,
       serviceId,
       name: cleanShopName,
+      businessName: cleanShopName,
+      city: validCity,
+      area: cleanShopAddr,
       countryCode: partnerCountryCode,
       approvalStatus: 'approved',
       isOnline,
     });
     setAccountTick((t) => t + 1);
-    onOrderConfirmed(`Shop name "${cleanShopName}" updated across your ${meta.shortName} profile!`);
+    onOrderConfirmed(`Shop name "${cleanShopName}" and address updated successfully!`);
   };
 
   useEffect(() => {
@@ -3303,6 +3859,9 @@ export function PartnerAccountShell({
                 {effectivePartnerName} · {resolvedPartnerCountry.flag}{' '}
                 {resolvedPartnerCountry.currency}
               </p>
+              <p className={`text-[10px] font-mono truncate ${mutedText}`}>
+                ID Account: {partnerIdAccountInfo.idAccountNumber} · Partner ID: {effectivePartnerId} · {serviceId}
+              </p>
             </div>
           </div>
 
@@ -3331,7 +3890,7 @@ export function PartnerAccountShell({
               aria-label={partnerNotifSoundEnabled ? 'Notifications ON' : 'Notifications OFF'}
               title={
                 partnerNotifSoundEnabled
-                  ? 'Order Notifications ON (30s Alert)'
+                  ? 'Order Notifications ON (60s Alert)'
                   : 'Order Notifications OFF — tap to enable'
               }
               className={`min-h-[38px] px-2.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1 border cursor-pointer transition-colors ${
@@ -3356,7 +3915,7 @@ export function PartnerAccountShell({
               type="button"
               onClick={handleToggleOnline}
               className={`min-h-[38px] px-3 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 border cursor-pointer transition-colors ${
-                isOnline
+                isOnline && !partner48hSummary.isRestricted
                   ? 'bg-emerald-600 border-emerald-600 text-white'
                   : isDark
                     ? 'bg-slate-800 border-slate-700 text-slate-300'
@@ -3364,9 +3923,17 @@ export function PartnerAccountShell({
               }`}
             >
               <span className="material-symbols-outlined text-[15px]">
-                {isOnline ? 'wifi_tethering' : 'wifi_tethering_off'}
+                {isOnline && !partner48hSummary.isRestricted
+                  ? 'wifi_tethering'
+                  : 'wifi_tethering_off'}
               </span>
-              <span>{isOnline ? 'Online' : 'Offline'}</span>
+              <span>
+                {partner48hSummary.isRestricted
+                  ? 'Disabled'
+                  : isOnline
+                    ? 'Online'
+                    : 'Offline'}
+              </span>
             </button>
 
             <button
@@ -3405,7 +3972,27 @@ export function PartnerAccountShell({
         </div>
       </div>
 
-      {isPartnerApprovalBlocked && (
+      {/* In-Card App Update Notification for Partner */}
+      <div className="max-w-4xl w-full mx-auto px-3 sm:px-4 pt-2.5 empty:hidden">
+        <AppUpdateNotificationCard
+          audienceRole="partner"
+          tone={isDark ? 'dark' : 'light'}
+        />
+      </div>
+
+      <PartnerSettlement48hWarning
+        summary={partner48hSummary}
+        theme={theme}
+        formatMoney={formatPrice}
+        onOpenDeposit={() => setActiveTab('bonus')}
+        onSignOut={() => {
+          clearAuthSession();
+          onBack();
+        }}
+        onToast={(msg) => onOrderConfirmed(msg)}
+      />
+
+      {isPartnerApprovalBlocked && !partner48hSummary.isRestricted && (
         <div className="max-w-4xl w-full mx-auto px-3 sm:px-4 pt-2.5">
           <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-amber-950 font-bold">
             <span className="flex items-center gap-1.5">
@@ -3419,9 +4006,17 @@ export function PartnerAccountShell({
       )}
 
       {/* Live Incoming Toast Banner */}
-      {incomingToast && activeTab !== 'grab-order' && (() => {
+      {incomingToast &&
+        activeTab !== 'grab-order' &&
+        incomingToast.bookingStatus === 'pending' &&
+        incomingToast.flowStageIndex === 0 &&
+        !isPendingOrderExpired(incomingToast) &&
+        !isOrderAcceptedLocally(incomingToast.id) &&
+        !isOrderPassedLocally(incomingToast.id, [effectivePartnerId, auth.currentUser?.uid || '']) &&
+        !isOrderAlertSnoozed(incomingToast.id) &&
+        (() => {
         const toastRemSec =
-          has30sAlertTimer ? getHomeOrderRemainingSeconds(incomingToast) : null;
+          has60sAlertTimer ? getHomeOrderRemainingSeconds(incomingToast) : null;
         return (
         <div className="max-w-4xl w-full mx-auto px-3 sm:px-4 pt-3">
           <div className="rounded-2xl bg-emerald-700 text-white p-3.5 shadow-lg space-y-2.5 border-2 border-amber-300/80">
@@ -3443,8 +4038,8 @@ export function PartnerAccountShell({
                       {hasAutoForwardTimeout
                         ? `${toastRemSec}s left · Auto-Forward`
                         : toastRemSec > 0
-                          ? `30s Notification · ${toastRemSec}s`
-                          : '30s Notification Ended'}
+                          ? `60s Notification · ${toastRemSec}s`
+                          : '60s Notification Ended'}
                     </span>
                   )}
                   {isUntilActionService && (
@@ -3461,21 +4056,24 @@ export function PartnerAccountShell({
                 <div className="text-xs sm:text-sm font-extrabold truncate mt-0.5">
                   {incomingToast.customerName} · {incomingToast.summary} ·{' '}
                   <span className="tabular-nums text-emerald-200">
-                    Amount Received: {formatPrice(incomingToast.partnerEarningAmount)}
+                    Collect from Customer: {formatPrice(incomingToast.amount)}
                   </span>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => handleGrabOrder(incomingToast)}
-                  className="min-h-[38px] px-3.5 rounded-xl bg-white text-emerald-900 text-xs font-extrabold cursor-pointer"
+                  disabled={grabbingOrderId === incomingToast.id}
+                  onClick={() => {
+                    void handleGrabOrder(incomingToast);
+                  }}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-white text-emerald-900 text-xs font-extrabold cursor-pointer disabled:opacity-60"
                 >
-                  {hasAutoForwardTimeout && toastRemSec !== null
-                    ? `Accept (${toastRemSec}s)`
-                    : isUntilActionService
-                      ? 'Accept Order'
-                      : 'Grab Order'}
+                  {grabbingOrderId === incomingToast.id
+                    ? 'Confirming...'
+                    : hasAutoForwardTimeout && toastRemSec !== null
+                      ? `Confirm Order (${toastRemSec}s)`
+                      : 'Confirm Order'}
                 </button>
                 {(isUntilActionService || isThreeChimesService) && (
                   <button
@@ -3491,7 +4089,7 @@ export function PartnerAccountShell({
                   onClick={() => handleDeclinePending(incomingToast, 'pass')}
                   className="min-h-[38px] px-3 rounded-xl bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-bold cursor-pointer"
                 >
-                  Pass
+                  Pass Forever
                 </button>
                 <button
                   type="button"
@@ -3522,6 +4120,121 @@ export function PartnerAccountShell({
         {/* ==================== 1. GRAB ORDER ==================== */}
         {activeTab === 'grab-order' && (
           <section className="space-y-4" aria-label="Grab Order">
+            {/* Compact Partner Home Search Bar (Items & Orders) */}
+            <div className="relative">
+              <div className={`flex items-center gap-2 rounded-xl border px-3 h-10 ${cardBg}`}>
+                <span className={`material-symbols-outlined text-[18px] shrink-0 ${mutedText}`}>
+                  search
+                </span>
+                <input
+                  type="search"
+                  value={partnerHomeSearch}
+                  onChange={(e) => setPartnerHomeSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setPartnerHomeSearch('');
+                  }}
+                  placeholder="Search your menu items, products, or orders..."
+                  className="flex-1 min-w-0 bg-transparent text-xs font-medium outline-none"
+                />
+                {partnerHomeSearch.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setPartnerHomeSearch('')}
+                    aria-label="Clear search"
+                    className={`w-6 h-6 rounded-full flex items-center justify-center cursor-pointer shrink-0 ${mutedText}`}
+                  >
+                    <span className="material-symbols-outlined text-[16px]">close</span>
+                  </button>
+                )}
+              </div>
+
+              {partnerHomeSearch.trim().length > 0 && (() => {
+                const q = partnerHomeSearch.trim().toLowerCase();
+                const matchedItems = catalogItems
+                  .filter(
+                    (it) =>
+                      it.name.toLowerCase().includes(q) ||
+                      (it.category || '').toLowerCase().includes(q) ||
+                      (it.details || '').toLowerCase().includes(q)
+                  )
+                  .slice(0, 6);
+                const matchedOrders = serviceOrders
+                  .filter(
+                    (ord) =>
+                      ord.id.toLowerCase().includes(q) ||
+                      ord.summary.toLowerCase().includes(q) ||
+                      ord.customerName.toLowerCase().includes(q) ||
+                      (ord.customerAddress || '').toLowerCase().includes(q)
+                  )
+                  .slice(0, 5);
+                return (
+                  <div className={`mt-1.5 rounded-xl border shadow-lg overflow-hidden max-h-72 overflow-y-auto divide-y ${isDark ? 'border-slate-700 divide-slate-800 bg-slate-900' : 'border-slate-200 divide-slate-100 bg-white'}`}>
+                    {matchedItems.length === 0 && matchedOrders.length === 0 ? (
+                      <div className={`px-3 py-3 text-center text-xs ${mutedText}`}>
+                        No item or order found for &ldquo;{partnerHomeSearch.trim()}&rdquo;
+                      </div>
+                    ) : (
+                      <>
+                        {matchedItems.map((it) => (
+                          <button
+                            key={`ph-item-${it.id}`}
+                            type="button"
+                            onClick={() => {
+                              setCatalogSearch(it.name);
+                              setPartnerHomeSearch('');
+                              setActiveTab('profile');
+                            }}
+                            className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-left cursor-pointer ${isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 text-[10px] font-extrabold shrink-0">
+                                Item
+                              </span>
+                              <div className="min-w-0">
+                                <div className="text-xs font-extrabold truncate">{it.name}</div>
+                                <div className={`text-[10px] truncate ${mutedText}`}>
+                                  {it.category || meta.shortName} · {it.available ? 'Live' : 'Paused'}
+                                </div>
+                              </div>
+                            </div>
+                            <span className="text-xs font-black text-emerald-500 tabular-nums shrink-0">
+                              {formatPrice(it.price)}
+                            </span>
+                          </button>
+                        ))}
+                        {matchedOrders.map((ord) => (
+                          <button
+                            key={`ph-ord-${ord.id}`}
+                            type="button"
+                            onClick={() => {
+                              setPartnerHomeSearch('');
+                              setActiveTab('order-list');
+                            }}
+                            className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-left cursor-pointer ${isDark ? 'hover:bg-slate-800' : 'hover:bg-slate-50'}`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 text-[10px] font-extrabold shrink-0">
+                                Order
+                              </span>
+                              <div className="min-w-0">
+                                <div className="text-xs font-extrabold truncate">
+                                  #{ord.id} · {ord.customerName}
+                                </div>
+                                <div className={`text-[10px] truncate ${mutedText}`}>{ord.summary}</div>
+                              </div>
+                            </div>
+                            <span className="text-xs font-black text-orange-500 tabular-nums shrink-0">
+                              {formatPrice(ord.amount)}
+                            </span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+
             {activeIncompleteRideOrder && (
               <div className="rounded-2xl bg-amber-500/15 border-2 border-amber-400 p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5 min-w-0">
@@ -3543,7 +4256,7 @@ export function PartnerAccountShell({
             )}
 
             {/* Quick Stats Strip */}
-            <div className={`rounded-2xl border p-4 grid grid-cols-2 sm:grid-cols-4 gap-3 ${cardBg}`}>
+            <div className={`rounded-2xl border p-4 grid grid-cols-2 sm:grid-cols-5 gap-3 ${cardBg}`}>
               <div>
                 <div className={`text-[11px] font-semibold ${mutedText}`}>Available Queue</div>
                 <div className="text-lg sm:text-xl font-extrabold tabular-nums mt-0.5">
@@ -3553,8 +4266,35 @@ export function PartnerAccountShell({
               <div>
                 <div className={`text-[11px] font-semibold ${mutedText}`}>Today Net</div>
                 <div className="text-lg sm:text-xl font-extrabold text-emerald-500 tabular-nums mt-0.5">
-                  {formatPrice(periodEarnings.today)}
+                  {balanceVisibility.showPartnerBalance ? formatPrice(periodEarnings.today) : 'Hidden'}
                 </div>
+              </div>
+              <div>
+                <div className={`text-[11px] font-semibold ${mutedText}`}>Company Balance</div>
+                <div
+                  className={`text-lg sm:text-xl font-extrabold tabular-nums mt-0.5 ${
+                    !balanceVisibility.showCompanyBalance
+                      ? mutedText
+                      : walletSummary.udhaarBalance > 0
+                        ? 'text-rose-500'
+                        : 'text-emerald-500'
+                  }`}
+                >
+                  {!balanceVisibility.showCompanyBalance
+                    ? 'Hidden'
+                    : walletSummary.udhaarBalance > 0
+                      ? `-${formatPrice(walletSummary.udhaarBalance)}`
+                      : 'Clear'}
+                </div>
+                {balanceVisibility.showCompanyBalance && (
+                  <div className={`text-[10px] font-semibold ${mutedText}`}>
+                    {walletSummary.udhaarBalance > 0
+                      ? 'Auto-Cut from payouts'
+                      : walletSummary.totalAutoDeducted > 0
+                        ? `Auto-Cut: ${formatPrice(walletSummary.totalAutoDeducted)}`
+                        : 'Auto-Cut Active'}
+                  </div>
+                )}
               </div>
               <div>
                 <div className={`text-[11px] font-semibold ${mutedText}`}>Completed</div>
@@ -3575,26 +4315,74 @@ export function PartnerAccountShell({
 
             {/* Dispatch Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-extrabold tracking-tight">Live Grab Queue</h2>
+              <div className="space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-extrabold tracking-tight">Live Grab Queue</h2>
+                  {isOnline && !isPartnerApprovalBlocked ? (
+                    liveFirestoreStatus === 'connected' ? (
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border ${
+                          isDark
+                            ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
+                            : 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                        }`}
+                      >
+                        <span className="relative flex h-2 w-2">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                          <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                        </span>
+                        <span>Listening Live...</span>
+                      </span>
+                    ) : (
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border ${
+                          isDark
+                            ? 'bg-amber-500/15 border-amber-400/50 text-amber-300'
+                            : 'bg-amber-50 border-amber-300 text-amber-800'
+                        }`}
+                      >
+                        <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+                        <span>
+                          {liveFirestoreStatus === 'offline'
+                            ? 'Network Offline · Auto-Reconnect Ready'
+                            : 'Reconnecting Live Listener...'}
+                        </span>
+                      </span>
+                    )
+                  ) : (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                        isDark
+                          ? 'bg-slate-800 border-slate-700 text-slate-400'
+                          : 'bg-slate-100 border-slate-300 text-slate-600'
+                      }`}
+                    >
+                      <span className="h-2 w-2 rounded-full bg-slate-400" />
+                      <span>Offline</span>
+                    </span>
+                  )}
+                </div>
                 <p className={`text-xs ${mutedText}`}>
                   {isOnline
-                    ? `Receiving live ${meta.shortName} orders · Tap Grab Order to claim`
-                    : 'You are Offline · Switch Online to receive incoming alerts'}
+                    ? `Firestore real-time stream active for ${meta.shortName} · Orders appear automatically without refresh`
+                    : 'You are Offline · Switch Online to receive instant automatic order alerts'}
                 </p>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  title="Backup manual sync only — new orders stream automatically"
                   onClick={() => {
+                    ensurePartnerLiveQueueListeners(true);
                     void hydrateServiceOrdersFromServer({ notifyNew: false });
                     playIphoneBellSound({ orderId: `test-${Date.now()}` });
-                    onOrderConfirmed('Live order queue refreshed.');
+                    onOrderConfirmed('Live listener synced (backup check complete).');
                   }}
-                  className={`min-h-[40px] px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer ${cardBg}`}
+                  className={`min-h-[36px] px-2.5 rounded-xl border text-[11px] font-semibold opacity-80 hover:opacity-100 inline-flex items-center gap-1 cursor-pointer ${cardBg}`}
                 >
-                  <span className="material-symbols-outlined text-[16px]">refresh</span>
+                  <span className="material-symbols-outlined text-[14px]">refresh</span>
                   <span>Refresh Queue</span>
+                  <span className={`text-[10px] ${mutedText}`}>(Backup)</span>
                 </button>
               </div>
             </div>
@@ -3602,19 +4390,25 @@ export function PartnerAccountShell({
             {/* Pending Orders Cards */}
             {pendingOrders.length === 0 ? (
               <div className={`rounded-2xl border p-8 text-center space-y-2 ${cardBg}`}>
-                <span className={`material-symbols-outlined text-[36px] ${mutedText}`}>
-                  hourglass_empty
+                <span
+                  className={`material-symbols-outlined text-[36px] ${
+                    isOnline && liveFirestoreStatus === 'connected' ? 'text-emerald-500 animate-pulse' : mutedText
+                  }`}
+                >
+                  {isOnline && liveFirestoreStatus === 'connected' ? 'sensors' : 'hourglass_empty'}
                 </span>
                 <h3 className="text-sm font-extrabold">No Pending Orders Right Now</h3>
                 <p className={`text-xs max-w-md mx-auto ${mutedText}`}>
-                  Stay Online — new {meta.shortName} orders from customers appear here automatically with sound alert.
+                  {isOnline
+                    ? `Listening Live for ${meta.shortName} — new orders arrive automatically within 1–2 seconds with sound, vibration & New Order Alert popup (no refresh tap needed).`
+                    : `Switch Online to listen live — new ${meta.shortName} orders will pop up automatically with sound & vibration.`}
                 </p>
               </div>
             ) : (
               <div className="space-y-3">
                 {pendingOrders.map(({ ord }) => {
                   const cardRemSec =
-                    has30sAlertTimer && isOnline && !isPartnerApprovalBlocked
+                    has60sAlertTimer && isOnline && !isPartnerApprovalBlocked
                       ? getHomeOrderRemainingSeconds(ord)
                       : null;
                   return (
@@ -3643,10 +4437,10 @@ export function PartnerAccountShell({
                             </span>
                             <span>
                               {hasAutoForwardTimeout
-                                ? '30s Order Alert · Auto-sends to another partner if not accepted'
+                                ? '60s Order Alert · Auto-sends to another partner if not accepted'
                                 : cardRemSec > 0
-                                  ? '30s Spa Order Alert · Notification rings for 30 seconds'
-                                  : '30s Notification Ended · Ready to Accept'}
+                                  ? '60s Spa Order Alert · Notification rings for 60 seconds'
+                                  : '60s Notification Ended · Ready to Accept'}
                             </span>
                           </span>
                           <span
@@ -3665,7 +4459,7 @@ export function PartnerAccountShell({
                               className={`h-full transition-all duration-700 ${
                                 cardRemSec <= 10 && hasAutoForwardTimeout ? 'bg-rose-500' : 'bg-emerald-500'
                               }`}
-                              style={{ width: `${Math.max(0, Math.min(100, (cardRemSec / 30) * 100))}%` }}
+                              style={{ width: `${Math.max(0, Math.min(100, (cardRemSec / 60) * 100))}%` }}
                             />
                           </div>
                         )}
@@ -3718,9 +4512,9 @@ export function PartnerAccountShell({
                         </div>
                       </div>
                       <div className="text-right shrink-0">
-                        <div className="text-xs font-semibold text-emerald-500">Amount Received</div>
+                        <div className="text-xs font-semibold text-emerald-500">Collect from Customer</div>
                         <div className="text-base sm:text-lg font-extrabold text-emerald-500 tabular-nums">
-                          {formatPrice(ord.partnerEarningAmount)}
+                          {formatPrice(ord.amount)}
                         </div>
                       </div>
                     </div>
@@ -3741,10 +4535,12 @@ export function PartnerAccountShell({
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button
                         type="button"
-                        disabled={Boolean(activeIncompleteRideOrder)}
-                        onClick={() => handleGrabOrder(ord)}
+                        disabled={Boolean(activeIncompleteRideOrder) || grabbingOrderId === ord.id}
+                        onClick={() => {
+                          void handleGrabOrder(ord);
+                        }}
                         className={`flex-1 min-h-[44px] rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center gap-1.5 ${
-                          activeIncompleteRideOrder
+                          activeIncompleteRideOrder || grabbingOrderId === ord.id
                             ? 'bg-slate-600/30 text-slate-400 cursor-not-allowed'
                             : 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
                         }`}
@@ -3755,11 +4551,11 @@ export function PartnerAccountShell({
                         <span>
                           {activeIncompleteRideOrder
                             ? 'Complete Active Order First'
-                            : hasAutoForwardTimeout && cardRemSec !== null
-                              ? `Accept Order (${cardRemSec}s)`
-                              : isUntilActionService
-                                ? 'Accept Order'
-                                : 'Grab Order'}
+                            : grabbingOrderId === ord.id
+                              ? 'Confirming...'
+                              : hasAutoForwardTimeout && cardRemSec !== null
+                                ? `Confirm Order (${cardRemSec}s)`
+                                : 'Confirm Order'}
                         </span>
                       </button>
                       {(isUntilActionService || isThreeChimesService) && (
@@ -3780,7 +4576,7 @@ export function PartnerAccountShell({
                             : 'border-slate-300 text-slate-700 hover:bg-slate-100'
                         }`}
                       >
-                        Pass
+                        Pass Forever
                       </button>
                     </div>
                   </div>
@@ -3829,33 +4625,42 @@ export function PartnerAccountShell({
                     Boolean(ord.deliveryOtp);
 
                   const isSpaOrder = serviceId === 'spa';
-                  const matchedPortalStaff = (portal.spaStaff || []).find(
+                  const matchedPortalStaff = mySpaStaff.find(
                     (s) => s.name === ord.therapistName
                   );
                   const matchedTherapist =
                     SPA_SPECIALISTS.find(
                       (s) => s.id !== 'spec-auto' && s.name === ord.therapistName
                     ) ?? SPA_SPECIALISTS[1];
-                  const therapistName = ord.therapistName || matchedPortalStaff?.name || matchedTherapist.name;
-                  const therapistGender = ord.therapistGender || matchedPortalStaff?.gender || matchedTherapist.gender;
+                  const therapistName =
+                    ord.therapistName ||
+                    matchedPortalStaff?.name ||
+                    mySpaStaff[0]?.name ||
+                    'Unassigned';
+                  const therapistGender =
+                    ord.therapistGender ||
+                    matchedPortalStaff?.gender ||
+                    matchedTherapist.gender;
                   const therapistRole = ord.therapistRole || matchedPortalStaff?.role || matchedTherapist.role;
                   const therapistPhoto = ord.therapistPhoto || matchedPortalStaff?.photoUrl || matchedTherapist.photoUrl;
                   const customerPhotoUrl = ord.customerPhoto || (isSpaOrder ? SPA_CUSTOMER_DEFAULT_PHOTO : undefined);
 
                   const baseMins = Math.max(15, ord.baseDurationMinutes || 60);
                   const plannedSeconds = baseMins * 60;
-                  const rawElapsedSec = ord.serviceStartedAtIso
-                    ? Math.max(0, Math.floor((timerNowMs - Date.parse(ord.serviceStartedAtIso)) / 1000))
-                    : 0;
+                  const isSpaServiceStarted = isSpaOrder && ord.flowStageIndex === 4;
+                  const rawElapsedSec =
+                    isSpaServiceStarted && ord.serviceStartedAtIso
+                      ? Math.max(0, Math.floor((timerNowMs - Date.parse(ord.serviceStartedAtIso)) / 1000))
+                      : 0;
                   const isTimeCompleted =
-                    isSpaOrder &&
+                    isSpaServiceStarted &&
                     Boolean(ord.serviceStartedAtIso) &&
                     !ord.serviceCompletedAtIso &&
                     !statusInfo.isCancelled &&
                     !statusInfo.isCompleted &&
                     (Boolean(ord.serviceTimeCompletedAtIso) || rawElapsedSec >= plannedSeconds);
                   const isTimerRunning =
-                    isSpaOrder &&
+                    isSpaServiceStarted &&
                     Boolean(ord.serviceStartedAtIso) &&
                     !isTimeCompleted &&
                     !ord.serviceCompletedAtIso &&
@@ -3866,11 +4671,16 @@ export function PartnerAccountShell({
                     : isTimerRunning
                       ? rawElapsedSec
                       : ord.serviceElapsedSeconds ?? 0;
-                  const basePartnerShare = ord.originalPartnerShare ?? ord.partnerEarningAmount;
-                  const liveCalculatedEarning =
+                  const baseTotalAmount = ord.originalAmount ?? ord.amount;
+                  const liveCalculatedTotal =
                     isTimerRunning || isTimeCompleted
-                      ? Math.round(Math.max(0.01, basePartnerShare * (Math.max(1, liveElapsedSec) / plannedSeconds)) * 100) / 100
-                      : ord.timerEarningAmount ?? ord.partnerEarningAmount;
+                      ? Math.round(
+                          Math.max(0.01, baseTotalAmount * (Math.max(1, liveElapsedSec) / plannedSeconds)) *
+                            100
+                        ) / 100
+                      : ord.amount;
+                  const ordCommission = Math.round((ord.eatsCommissionAmount || 0) * 100) / 100;
+                  const ordNetEarning = Math.max(0, Math.round((ord.amount - ordCommission) * 100) / 100);
 
                   return (
                     <div key={ord.id} className={`rounded-2xl border p-4 space-y-3 ${cardBg}`}>
@@ -3905,13 +4715,25 @@ export function PartnerAccountShell({
                             </p>
                           </div>
                         </div>
-                        <div className="flex flex-col items-end gap-1 shrink-0">
+                        <div className="flex flex-col items-end gap-1 shrink-0 text-right">
                           <BookingDecisionBadge statusInfo={statusInfo} compact />
-                          <div className="text-sm font-extrabold text-emerald-500 tabular-nums">
-                            {isTimerRunning
-                              ? `Amount Received: ${formatPrice(liveCalculatedEarning)}`
-                              : `You Received ${formatPrice(ord.netPartnerCreditedAmount ?? ord.partnerEarningAmount)} for this Order`}
-                          </div>
+                          {statusInfo.isCompleted ? (
+                            <div className="text-[11px] font-bold tabular-nums space-y-0.5 text-right">
+                              <div className="text-emerald-400">
+                                Total Received: + {formatPrice(ord.amount)}
+                              </div>
+                              <div className="text-rose-400">
+                                Company Commission: - {formatPrice(ordCommission)}
+                              </div>
+                              <div className="text-xs font-extrabold text-white bg-emerald-600/90 px-2 py-0.5 rounded-md inline-block">
+                                Your Net Earning: {formatPrice(ordNetEarning)}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="text-sm font-extrabold text-emerald-500 tabular-nums">
+                              Collect from Customer: {formatPrice(liveCalculatedTotal)}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -3928,8 +4750,13 @@ export function PartnerAccountShell({
                         )}
                         <div className="font-semibold">{ord.summary}</div>
                         <div className={`text-[11px] mt-1 ${mutedText}`}>
-                          Stage: {UNIFIED_LIVE_TRACKING_STEPS[ord.flowStageIndex] || serviceRule.flowSteps[ord.flowStageIndex] || ord.flowStageLabel} ·{' '}
-                          Payout: {ord.payoutStatus}
+                          Stage:{' '}
+                          {getLiveTrackingStepLabel(
+                            ord.rawServiceId || ord.serviceId || serviceId,
+                            ord.flowStageIndex,
+                            serviceRule.flowSteps[ord.flowStageIndex] || ord.flowStageLabel
+                          )}{' '}
+                          · Payout: {ord.payoutStatus}
                         </div>
                         {(serviceId === 'eats' || serviceId === 'mart' || serviceId === 'marketplace') && (
                           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
@@ -4004,6 +4831,10 @@ export function PartnerAccountShell({
                       {/* Unified 6-Stage Live Tracking + Payment Status */}
                       <LiveOrderTrackingBar
                         dark={isDark}
+                        serviceId={ord.rawServiceId || ord.serviceId || serviceId}
+                        steps={getLiveTrackingStepsForService(
+                          ord.rawServiceId || ord.serviceId || serviceId
+                        )}
                         stageIndex={ord.flowStageIndex}
                         bookingStatus={ord.bookingStatus}
                         collectedPaymentType={getOrderPaymentBadgeType(ord)}
@@ -4107,11 +4938,37 @@ export function PartnerAccountShell({
                               {formatElapsedHMS(plannedSeconds)}
                             </div>
                             <div className="text-[11px] font-extrabold text-amber-300 tabular-nums">
-                              Earning: {formatPrice(liveCalculatedEarning)}
+                              Collect from Customer: {formatPrice(liveCalculatedTotal)}
                             </div>
                           </div>
                         </div>
                       )}
+
+                      {isSpaOrder &&
+                        !statusInfo.isPending &&
+                        !statusInfo.isCancelled &&
+                        !statusInfo.isCompleted &&
+                        !isTimerRunning &&
+                        !isTimeCompleted && (
+                          <div className={`rounded-xl border px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 ${subtleBg}`}>
+                            <div className="flex items-center gap-2">
+                              <span className={`material-symbols-outlined text-[18px] ${mutedText}`}>
+                                timer
+                              </span>
+                              <div>
+                                <div className="text-xs font-extrabold">
+                                  Service Timer Not Started
+                                </div>
+                                <div className={`text-[10px] ${mutedText}`}>
+                                  Timer starts automatically only when status reaches &ldquo;Service Started&rdquo;
+                                </div>
+                              </div>
+                            </div>
+                            <span className={`font-mono text-base font-extrabold tabular-nums ${mutedText}`}>
+                              00:00:00
+                            </span>
+                          </div>
+                        )}
 
                       {isSpaOrder && isTimerRunning && (
                         <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -4131,7 +4988,7 @@ export function PartnerAccountShell({
                               {formatElapsedHMS(liveElapsedSec)}
                             </div>
                             <div className="text-[11px] font-extrabold text-emerald-300 tabular-nums">
-                              Live: {formatPrice(liveCalculatedEarning)}
+                              Customer Total: {formatPrice(liveCalculatedTotal)}
                             </div>
                           </div>
                         </div>
@@ -4143,7 +5000,7 @@ export function PartnerAccountShell({
                             Completed Duration: <span className="font-mono">{formatElapsedHMS(ord.serviceElapsedSeconds)}</span>
                           </span>
                           <span className="font-extrabold text-emerald-400 tabular-nums">
-                            Timer Earning Settled: {formatPrice(ord.timerEarningAmount ?? ord.partnerEarningAmount)}
+                            Received: +{formatPrice(ord.amount)} · Commission: -{formatPrice(ordCommission)} · Net: {formatPrice(ordNetEarning)}
                           </span>
                         </div>
                       )}
@@ -4155,22 +5012,26 @@ export function PartnerAccountShell({
                             <div className="flex flex-wrap items-center gap-2 flex-1">
                               <button
                                 type="button"
-                                disabled={Boolean(activeIncompleteRideOrder)}
-                                onClick={() => handleGrabOrder(ord)}
+                                disabled={Boolean(activeIncompleteRideOrder) || grabbingOrderId === ord.id}
+                                onClick={() => {
+                                  void handleGrabOrder(ord);
+                                }}
                                 className={`min-h-[42px] px-4 rounded-xl text-xs font-extrabold ${
-                                  activeIncompleteRideOrder
+                                  activeIncompleteRideOrder || grabbingOrderId === ord.id
                                     ? 'bg-slate-600/30 text-slate-400 cursor-not-allowed'
                                     : 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
                                 }`}
                               >
                                 {activeIncompleteRideOrder
                                   ? 'Complete Active Order First'
-                                  : (serviceId === 'eats' ||
-                                        serviceId === 'mart' ||
-                                        serviceId === 'marketplace') &&
-                                      ord.fulfillmentType !== 'pickup'
-                                    ? 'Accept & Send to Delivery Boy'
-                                    : 'Grab Order'}
+                                  : grabbingOrderId === ord.id
+                                    ? 'Confirming...'
+                                    : (serviceId === 'eats' ||
+                                          serviceId === 'mart' ||
+                                          serviceId === 'marketplace') &&
+                                        ord.fulfillmentType !== 'pickup'
+                                      ? 'Confirm & Send to Delivery Boy'
+                                      : 'Confirm Order'}
                               </button>
                               {(isUntilActionService || isThreeChimesService) && (
                                 <button
@@ -4195,14 +5056,55 @@ export function PartnerAccountShell({
                             </div>
                           ) : isSpaOrder ? (
                             <div className="flex flex-wrap items-center gap-2 flex-1">
-                              {!isTimerRunning && !isTimeCompleted ? (
+                              <select
+                                value={ord.flowStageIndex}
+                                onChange={(e) =>
+                                  handleAdvanceOrder(ord, Number(e.target.value))
+                                }
+                                aria-label="SPA live tracking stage"
+                                className={`min-h-[42px] rounded-xl border px-2.5 text-xs font-bold ${inputCls}`}
+                              >
+                                {SPA_LIVE_TRACKING_STEPS.map((label, sIdx) => (
+                                  <option
+                                    key={label}
+                                    value={sIdx}
+                                    disabled={
+                                      sIdx === 0 ||
+                                      sIdx < ord.flowStageIndex ||
+                                      sIdx > ord.flowStageIndex + 1
+                                    }
+                                  >
+                                    {sIdx + 1}. {label}
+                                  </option>
+                                ))}
+                              </select>
+                              {ord.flowStageIndex === 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdvanceOrder(ord, 2)}
+                                  className="min-h-[42px] px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold cursor-pointer"
+                                >
+                                  Mark On The Way
+                                </button>
+                              )}
+                              {ord.flowStageIndex === 2 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdvanceOrder(ord, 3)}
+                                  className="min-h-[42px] px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold cursor-pointer"
+                                >
+                                  Mark Arrived
+                                </button>
+                              )}
+                              {ord.flowStageIndex === 3 && (
                                 <button
                                   type="button"
                                   onClick={() => {
                                     const res = startSpaTimedService(ord.id);
                                     if (res.ok) {
+                                      window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
                                       onOrderConfirmed(
-                                        `Service timer started for #${ord.id} (${ord.customerName}) — Target ${baseMins} mins.`
+                                        `Service Started for #${ord.id} (${ord.customerName}) — Timer started (${baseMins} mins target).`
                                       );
                                     }
                                   }}
@@ -4211,7 +5113,8 @@ export function PartnerAccountShell({
                                   <span className="material-symbols-outlined text-[16px]">timer</span>
                                   <span>Start Service</span>
                                 </button>
-                              ) : (
+                              )}
+                              {(ord.flowStageIndex >= 4 || isTimerRunning || isTimeCompleted) && (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -4243,7 +5146,9 @@ export function PartnerAccountShell({
                                   aria-label="Live tracking stage"
                                   className={`min-h-[42px] rounded-xl border px-2.5 text-xs font-bold ${inputCls}`}
                                 >
-                                  {UNIFIED_LIVE_TRACKING_STEPS.map((label, sIdx) => (
+                                  {getLiveTrackingStepsForService(
+                                    ord.rawServiceId || ord.serviceId || serviceId
+                                  ).map((label, sIdx) => (
                                     <option
                                       key={label}
                                       value={sIdx}
@@ -4267,7 +5172,9 @@ export function PartnerAccountShell({
                                   }`}
                                 >
                                   {ord.flowStageIndex + 1 >= serviceRule.flowSteps.length - 1
-                                    ? 'Mark Delivered / Complete'
+                                    ? isHomeServiceId(ord.rawServiceId || ord.serviceId || serviceId)
+                                      ? 'Mark Completed'
+                                      : 'Mark Delivered / Complete'
                                     : `Mark ${nextLabel}`}
                                 </button>
                               </div>
@@ -4315,7 +5222,6 @@ export function PartnerAccountShell({
                               countryCode: ord.countryCode || partnerCountryCode,
                               paymentMethod: ord.paymentMethod,
                               payoutStatus: ord.payoutStatus,
-                              deliveryOtp: ord.deliveryOtp,
                               distanceKm: ord.distanceKm,
                               summary: ord.summary,
                               totalAmount: ord.amount,
@@ -4367,61 +5273,236 @@ export function PartnerAccountShell({
         {/* ==================== 3. BONUS & WITHDRAW ==================== */}
         {activeTab === 'bonus' && (
           <section className="space-y-4" aria-label="Bonus and Earnings">
-            {/* 1. Unified Balance Overview (All Payment Methods Combined) */}
+            {/* 1. Unified Balance Overview (Total Balance / Company Share Pending / Your Earning) */}
             {(() => {
-              const combinedPartnerBalance =
+              const extraPartnerBonus =
                 Math.round(
-                  (walletSummary.combinedAllMethodsBalance +
-                    claimedTotalBonus +
+                  (claimedTotalBonus +
                     (serviceId === 'taxi' ? taxiRefProfile.totalEarnedAed : 0)) *
                     100
                 ) / 100;
+              const topYourEarning =
+                Math.round((walletSummary.yourEarning + extraPartnerBonus) * 100) / 100;
+              const topCompanySharePending = walletSummary.companySharePending;
+              const topTotalBalance =
+                Math.round((topYourEarning + topCompanySharePending) * 100) / 100;
+              const receivedWalletOrders = serviceOrders.filter((o) =>
+                isOrderPaymentReceived(o)
+              );
               return (
-                <div className="rounded-2xl bg-slate-900 text-white p-5 space-y-4 shadow-md">
-                  {balanceVisibility.showPartnerBalance && (
-                    <div className="text-2xl sm:text-3xl font-extrabold tabular-nums">
-                      Your Balance: {formatPrice(combinedPartnerBalance)}
-                    </div>
-                  )}
+                <>
+                  <PartnerIdAccountCard
+                    account={partnerIdAccountInfo}
+                    theme={isDark ? 'dark' : 'light'}
+                    walletBalanceLabel={
+                      balanceVisibility.showPartnerBalance ? formatPrice(topYourEarning) : undefined
+                    }
+                    pendingDueLabel={
+                      balanceVisibility.showCompanyBalance
+                        ? formatPrice(topCompanySharePending)
+                        : undefined
+                    }
+                    approvalStatusLabel={matchedAccount?.approvalStatus || 'active'}
+                    onNotify={onOrderConfirmed}
+                  />
+                  <div className="rounded-2xl bg-slate-900 text-white p-5 space-y-4 shadow-md">
+                    {(balanceVisibility.showPartnerBalance ||
+                      balanceVisibility.showCompanyBalance) && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        {balanceVisibility.showPartnerBalance && (
+                          <div className="rounded-xl bg-white/10 border border-white/15 p-3.5">
+                            <div className="text-xs font-bold text-slate-300">
+                              Total Balance:
+                            </div>
+                            <div className="text-xl sm:text-2xl font-extrabold text-white tabular-nums mt-0.5">
+                              {formatPrice(topTotalBalance)}
+                            </div>
+                          </div>
+                        )}
+                        {balanceVisibility.showCompanyBalance && (
+                          <div
+                            className={`rounded-xl border p-3.5 ${
+                              topCompanySharePending > 0
+                                ? 'bg-rose-500/20 border-rose-400/50'
+                                : 'bg-white/5 border-white/15'
+                            }`}
+                          >
+                            <div className="text-xs font-bold text-slate-200">
+                              Company Share Pending:
+                            </div>
+                            <div
+                              className={`text-xl sm:text-2xl font-extrabold tabular-nums mt-0.5 ${
+                                topCompanySharePending > 0
+                                  ? 'text-rose-300'
+                                  : 'text-emerald-300'
+                              }`}
+                            >
+                              {formatPrice(topCompanySharePending)}
+                            </div>
+                          </div>
+                        )}
+                        {balanceVisibility.showPartnerBalance && (
+                          <div className="rounded-xl bg-emerald-500/20 border border-emerald-400/50 p-3.5">
+                            <div className="text-xs font-bold text-emerald-200">
+                              Your Earning:
+                            </div>
+                            <div className="text-xl sm:text-2xl font-extrabold text-emerald-300 tabular-nums mt-0.5">
+                              {formatPrice(topYourEarning)}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
-                  <div className="grid grid-cols-3 gap-2 pt-3 border-t border-white/10 text-xs">
-                    <div>
-                      <div className="text-slate-400">Today</div>
-                      <div className="font-bold tabular-nums mt-0.5">
-                        {formatPrice(periodEarnings.today)}
+                    {/* Company Share Settlement / Auto-Cut Info */}
+                    {balanceVisibility.showCompanyBalance && (
+                      <div
+                        className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                          topCompanySharePending > 0
+                            ? 'bg-rose-500/15 border-rose-400/40'
+                            : 'bg-emerald-500/10 border-emerald-400/30'
+                        }`}
+                      >
+                        <div>
+                          <div className="font-extrabold flex items-center gap-1.5">
+                            <span className="material-symbols-outlined text-[16px]">account_balance</span>
+                            <span>Company Commission Settlement (Deducted After Receipt)</span>
+                          </div>
+                          <div className="text-[11px] text-slate-300 mt-0.5">
+                            {topCompanySharePending > 0
+                              ? 'Full cash collected enters your balance first. Pay pending company share or let future Card/Online orders auto-adjust.'
+                              : 'Clear · Commission is only deducted after payment receipt.'}
+                          </div>
+                          {walletSummary.totalAutoDeducted > 0 && (
+                            <div className="text-[11px] text-emerald-300 font-bold mt-0.5 tabular-nums">
+                              Auto-Cut Adjusted: {formatPrice(walletSummary.totalAutoDeducted)}
+                            </div>
+                          )}
+                        </div>
+                        {topCompanySharePending > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const res = payPartnerUdhaar({
+                                serviceId: financeServiceId,
+                                partnerId: effectivePartnerId,
+                                partnerName: effectivePartnerName,
+                                amount: topCompanySharePending,
+                                paymentMethod: 'Card',
+                              });
+                              onOrderConfirmed(
+                                res.ok
+                                  ? 'Company Share Pending settled via Card.'
+                                  : res.error || 'Could not settle Company Share Pending.'
+                              );
+                            }}
+                            className="min-h-[34px] px-3 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-[11px] font-extrabold cursor-pointer"
+                          >
+                            Pay Now
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-3 gap-2 pt-3 border-t border-white/10 text-xs">
+                      <div>
+                        <div className="text-slate-400">Today</div>
+                        <div className="font-bold tabular-nums mt-0.5">
+                          {balanceVisibility.showPartnerBalance
+                            ? formatPrice(periodEarnings.today)
+                            : 'Hidden'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-400">7 Days</div>
+                        <div className="font-bold tabular-nums mt-0.5">
+                          {balanceVisibility.showPartnerBalance
+                            ? formatPrice(periodEarnings.week)
+                            : 'Hidden'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-400">Completed</div>
+                        <div className="font-bold tabular-nums mt-0.5">{completedCount} Orders</div>
                       </div>
                     </div>
-                    <div>
-                      <div className="text-slate-400">7 Days</div>
-                      <div className="font-bold tabular-nums mt-0.5">
-                        {formatPrice(periodEarnings.week)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-slate-400">Completed</div>
-                      <div className="font-bold tabular-nums mt-0.5">{completedCount} Orders</div>
+
+                    <div className="pt-2 border-t border-white/10 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (topYourEarning > 0 && !withdrawAmount) {
+                            setWithdrawAmount(String(topYourEarning));
+                          }
+                          withdrawFormSectionRef.current?.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'center',
+                          });
+                        }}
+                        className="min-h-[42px] px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <span className="material-symbols-outlined text-[18px]">payments</span>
+                        <span>Withdraw</span>
+                      </button>
                     </div>
                   </div>
 
-                  <div className="pt-2 border-t border-white/10 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (combinedPartnerBalance > 0 && !withdrawAmount) {
-                          setWithdrawAmount(String(Math.round(combinedPartnerBalance * 100) / 100));
-                        }
-                        withdrawFormSectionRef.current?.scrollIntoView({
-                          behavior: 'smooth',
-                          block: 'center',
-                        });
-                      }}
-                      className="min-h-[42px] px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <span className="material-symbols-outlined text-[18px]">payments</span>
-                      <span>Withdraw</span>
-                    </button>
+                  {/* 3-Line Wallet Order Ledger (Post-Receipt Split) */}
+                  <div className={`rounded-2xl border p-4 space-y-3 ${cardBg}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-sm sm:text-base font-extrabold">Wallet Order Ledger</h2>
+                        <p className={`text-xs ${mutedText}`}>
+                          Full customer payment received first, followed by automatic company commission deduction
+                        </p>
+                      </div>
+                      <span className="text-xs font-extrabold text-emerald-500 tabular-nums">
+                        {receivedWalletOrders.length} Settled
+                      </span>
+                    </div>
+                    {receivedWalletOrders.length === 0 ? (
+                      <div className={`rounded-xl border p-4 text-center text-xs ${subtleBg} ${mutedText}`}>
+                        No completed payments received yet. Complete an order to see Total Received, Company Commission, and Your Net Earning.
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {receivedWalletOrders.map((ord) => {
+                          const ordComm = Math.round((ord.eatsCommissionAmount || 0) * 100) / 100;
+                          const ordNet = Math.max(0, Math.round((ord.amount - ordComm) * 100) / 100);
+                          return (
+                            <div
+                              key={`ledger-${ord.id}`}
+                              className={`rounded-xl border p-3 text-xs space-y-1.5 ${subtleBg}`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-extrabold">
+                                  #{ord.id} · {ord.customerName} · {ord.paymentMethod}
+                                </span>
+                                <span className={`text-[11px] font-semibold ${mutedText}`}>
+                                  {ord.createdAt}
+                                </span>
+                              </div>
+                              <div className="pt-1.5 border-t border-slate-500/20 space-y-1 tabular-nums">
+                                <div className="flex items-center justify-between font-bold text-emerald-500">
+                                  <span>Total Received:</span>
+                                  <span>+ {formatPrice(ord.amount)}</span>
+                                </div>
+                                <div className="flex items-center justify-between font-bold text-rose-400">
+                                  <span>Company Commission:</span>
+                                  <span>- {formatPrice(ordComm)}</span>
+                                </div>
+                                <div className="flex items-center justify-between font-extrabold border-t border-slate-500/20 pt-1">
+                                  <span>Your Net Earning:</span>
+                                  <span>{formatPrice(ordNet)}</span>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-                </div>
+                </>
               );
             })()}
 
@@ -4527,6 +5608,17 @@ export function PartnerAccountShell({
                           amountAed: Number(taxiRefWithdrawAmt),
                           method: 'Bank Transfer',
                           accountDetail: taxiRefWithdrawDetail || effectivePartnerMobile,
+                          userEmail:
+                            partnerSession?.email ||
+                            matchedAccount?.email ||
+                            matchedAccount?.registrationProfile?.email ||
+                            homeUserProfile?.email ||
+                            undefined,
+                          userIdNumber:
+                            matchedAccount?.registrationProfile?.idNumber ||
+                            matchedAccount?.vehicleDetails?.idNumber ||
+                            session.customer?.idNumber ||
+                            undefined,
                         });
                         onOrderConfirmed(
                           res.ok
@@ -4846,9 +5938,22 @@ export function PartnerAccountShell({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm sm:text-base font-extrabold">Withdraw Net Earnings</h3>
-                <span className={`text-xs font-bold tabular-nums ${mutedText}`}>
-                  Max: {formatPrice(walletSummary.availableWallet)}
-                </span>
+                {balanceVisibility.showPartnerBalance && (
+                  <span className={`text-xs font-bold tabular-nums ${mutedText}`}>
+                    Max:{' '}
+                    {formatPrice(
+                      Math.max(
+                        walletSummary.availableWallet,
+                        Math.round(
+                          (walletSummary.combinedAllMethodsBalance +
+                            claimedTotalBonus +
+                            (serviceId === 'taxi' ? taxiRefProfile.totalEarnedAed : 0)) *
+                            100
+                        ) / 100
+                      )
+                    )}
+                  </span>
+                )}
               </div>
 
               {selectedSavedPayoutAccount ? (
@@ -4976,6 +6081,20 @@ export function PartnerAccountShell({
                           {formatPrice(combinedPartnerBalance)}
                         </span>
                       </div>
+                      {balanceVisibility.showCompanyBalance && (
+                        <div className="flex items-center justify-between">
+                          <span className={mutedText}>Company Balance (Auto-Cut)</span>
+                          <span
+                            className={`font-bold tabular-nums ${
+                              walletSummary.udhaarBalance > 0 ? 'text-rose-500' : 'text-emerald-500'
+                            }`}
+                          >
+                            {walletSummary.udhaarBalance > 0
+                              ? `-${formatPrice(walletSummary.udhaarBalance)}`
+                              : 'Clear'}
+                          </span>
+                        </div>
+                      )}
                       <div className="flex items-center justify-between">
                         <span className={mutedText}>Withdraw Amount</span>
                         <span
@@ -5163,15 +6282,9 @@ export function PartnerAccountShell({
           </section>
         )}
 
-        {/* ==================== 4. ORDER GROUP CHAT (Customer + Partner + Delivery Boy) ==================== */}
+        {/* ==================== 4. 1-TO-1 ORDER CHAT ==================== */}
         {activeTab === 'messages' && (
-          <section className="space-y-4" aria-label="Partner Order Group Chat">
-            {serviceId !== 'spa' && (
-              <CompanyWhatsAppBadge
-                variant={isDark ? 'dark' : 'compact'}
-                audience="Partner"
-              />
-            )}
+          <section className="space-y-3" aria-label="Partner Order Chat">
             <OrderGroupChatView
               viewerRole="partner"
               viewerId={effectivePartnerId}
@@ -5185,10 +6298,9 @@ export function PartnerAccountShell({
               hasBottomNav={!hideBottomNav}
               onToast={(msg) => {
                 onOrderConfirmed(msg);
-                setPartnerChatOrderId(null);
               }}
-              emptyTitle="No Order Group Chats Yet"
-              emptySubtitle="As soon as an order arrives, a 3-way Group Chat with Customer and Delivery Boy opens here."
+              emptyTitle="No Messages Yet"
+              emptySubtitle="When an order arrives, your 1-to-1 chat with the customer opens here."
             />
           </section>
         )}
@@ -5242,6 +6354,51 @@ export function PartnerAccountShell({
 
           return (
           <section className="space-y-4" aria-label="Partner Profile">
+            <PartnerIdAccountCard
+              account={partnerIdAccountInfo}
+              theme={isDark ? 'dark' : 'light'}
+              walletBalanceLabel={
+                balanceVisibility.showPartnerBalance
+                  ? formatPrice(walletSummary.yourEarning)
+                  : undefined
+              }
+              pendingDueLabel={
+                balanceVisibility.showCompanyBalance
+                  ? formatPrice(walletSummary.companySharePending)
+                  : undefined
+              }
+              approvalStatusLabel={matchedAccount?.approvalStatus || 'active'}
+              onNotify={onOrderConfirmed}
+            />
+            {/* WhatsApp Number Input Box (Auto Order Alerts - Profile Only) */}
+            <PartnerWhatsAppAlertCard
+              key={auth.currentUser?.uid || effectivePartnerId}
+              partnerId={effectivePartnerId}
+              serviceId={serviceId}
+              partnerName={effectivePartnerName}
+              partnerMobile={effectivePartnerMobile}
+              countryCode={partnerCountryCode}
+              city={shopCityInput || resolvedSavedShopCity || undefined}
+              area={matchedAccount?.registrationProfile?.area || undefined}
+              specialty={
+                matchedAccount?.registrationProfile?.homeServiceDetails?.skills?.join(', ') ||
+                partnerVehicleType ||
+                undefined
+              }
+              vehicleType={partnerVehicleType || undefined}
+              isOnline={isOnline && !partner48hSummary.isRestricted}
+              approvalStatus={
+                partner48hSummary.isRestricted
+                  ? 'suspended'
+                  : isPartnerApprovalBlocked
+                    ? 'pending'
+                    : 'approved'
+              }
+              variant={isDark ? 'dark' : 'light'}
+              onSaved={(wa) => {
+                onOrderConfirmed(`WhatsApp number ${wa} saved for automatic order alerts.`);
+              }}
+            />
             {/* Identity & Verification Card with Profile Photo Upload beside Name */}
             <div className={`rounded-2xl border p-4 space-y-3 ${cardBg}`}>
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -5435,7 +6592,10 @@ export function PartnerAccountShell({
                   <input
                     type="text"
                     value={shopNameInput}
-                    onChange={(e) => setShopNameInput(e.target.value)}
+                    onChange={(e) => {
+                      shopFormDirtyRef.current = true;
+                      setShopNameInput(e.target.value);
+                    }}
                     placeholder={`Enter your ${meta.shortName} shop or business name`}
                     className={`w-full min-h-[42px] rounded-xl border px-3 font-semibold ${inputCls}`}
                   />
@@ -5446,8 +6606,11 @@ export function PartnerAccountShell({
                     City ({resolvedPartnerCountry.flag} {resolvedPartnerCountry.name} Only)
                   </span>
                   <select
-                    value={shopCityInput}
-                    onChange={(e) => setShopCityInput(e.target.value)}
+                    value={shopCityInput || partnerCountryCities[0]?.name || ''}
+                    onChange={(e) => {
+                      shopFormDirtyRef.current = true;
+                      setShopCityInput(e.target.value);
+                    }}
                     className={`w-full min-h-[40px] rounded-xl border px-3 font-semibold ${inputCls}`}
                   >
                     {partnerCountryCities.map((c) => (
@@ -5463,7 +6626,10 @@ export function PartnerAccountShell({
                   <input
                     type="text"
                     value={shopAddressInput}
-                    onChange={(e) => setShopAddressInput(e.target.value)}
+                    onChange={(e) => {
+                      shopFormDirtyRef.current = true;
+                      setShopAddressInput(e.target.value);
+                    }}
                     placeholder="Street, Area, Building, City"
                     className={`w-full min-h-[40px] rounded-xl border px-3 ${inputCls}`}
                   />
@@ -5474,7 +6640,10 @@ export function PartnerAccountShell({
                   <input
                     type="text"
                     value={shopOpenTime}
-                    onChange={(e) => setShopOpenTime(e.target.value)}
+                    onChange={(e) => {
+                      shopFormDirtyRef.current = true;
+                      setShopOpenTime(e.target.value);
+                    }}
                     placeholder="09:00 AM"
                     className={`w-full min-h-[40px] rounded-xl border px-3 ${inputCls}`}
                   />
@@ -5485,7 +6654,10 @@ export function PartnerAccountShell({
                   <input
                     type="text"
                     value={shopCloseTime}
-                    onChange={(e) => setShopCloseTime(e.target.value)}
+                    onChange={(e) => {
+                      shopFormDirtyRef.current = true;
+                      setShopCloseTime(e.target.value);
+                    }}
                     placeholder="10:00 PM"
                     className={`w-full min-h-[40px] rounded-xl border px-3 ${inputCls}`}
                   />
@@ -6127,13 +7299,13 @@ export function PartnerAccountShell({
                 )}
 
                 {/* Staff Cards List */}
-                {(portal.spaStaff || []).length === 0 ? (
+                {mySpaStaff.length === 0 ? (
                   <div className={`rounded-xl border p-4 text-center text-xs ${subtleBg} ${mutedText}`}>
                     No staff members added yet. Tap &ldquo;+ Add New Staff&rdquo; to add your therapists.
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    {(portal.spaStaff || []).map((member) => (
+                    {mySpaStaff.map((member) => (
                       <div
                         key={member.id}
                         className={`rounded-xl border p-3 flex flex-wrap items-center justify-between gap-3 ${subtleBg}`}
@@ -7152,7 +8324,9 @@ export function PartnerAccountShell({
                   ? pendingOrders.length
                   : tab.id === 'order-list'
                     ? serviceOrders.length
-                    : 0;
+                    : tab.id === 'messages'
+                      ? partnerUnreadChatCount
+                      : 0;
 
               return (
                 <button
@@ -7183,7 +8357,11 @@ export function PartnerAccountShell({
                       {tab.icon}
                     </span>
                     {badgeCount > 0 && (
-                      <span className="absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#FF6B35] text-white text-[9px] font-extrabold flex items-center justify-center leading-none tabular-nums">
+                      <span
+                        className={`absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-white text-[9px] font-extrabold flex items-center justify-center leading-none tabular-nums ${
+                          tab.id === 'messages' ? 'bg-red-600 shadow' : 'bg-[#FF6B35]'
+                        }`}
+                      >
                         {badgeCount > 99 ? '99+' : badgeCount}
                       </span>
                     )}
@@ -7201,7 +8379,7 @@ export function PartnerAccountShell({
       <PartnerPortalModal
         isOpen={isPortalModalOpen}
         onClose={() => setIsPortalModalOpen(false)}
-        defaultServiceId={serviceId}
+        defaultServiceId={serviceId === 'taxi' ? 'taxi' : financeServiceId}
         partnerId={effectivePartnerId}
         partnerName={effectivePartnerName}
         onNotify={onOrderConfirmed}
@@ -7210,7 +8388,7 @@ export function PartnerAccountShell({
       {/* Spa Order Accept / Reassign Staff Picker Modal */}
       {grabStaffModal && (
         <div
-          className="fixed inset-0 z-[90] bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-3"
+          className="fixed inset-0 z-[96] bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-3"
           role="dialog"
           aria-modal="true"
           aria-label="Select Staff for Spa Order"
@@ -7237,7 +8415,7 @@ export function PartnerAccountShell({
             </div>
 
             <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
-              {(portal.spaStaff || []).map((member) => {
+              {mySpaStaff.map((member) => {
                 const selected = selectedStaffIdForGrab === member.id;
                 return (
                   <button
@@ -7295,18 +8473,21 @@ export function PartnerAccountShell({
               </button>
               <button
                 type="button"
+                disabled={grabbingOrderId === grabStaffModal.ord.id}
                 onClick={() => {
                   const chosen =
-                    (portal.spaStaff || []).find((s) => s.id === selectedStaffIdForGrab) ??
-                    (portal.spaStaff || [])[0] ??
+                    mySpaStaff.find((s) => s.id === selectedStaffIdForGrab) ??
+                    mySpaStaff[0] ??
                     null;
-                  executeAcceptSpaWithStaff(grabStaffModal.ord, chosen, grabStaffModal.mode);
+                  void executeAcceptSpaWithStaff(grabStaffModal.ord, chosen, grabStaffModal.mode);
                 }}
-                className="min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold cursor-pointer"
+                className="min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold cursor-pointer disabled:opacity-60"
               >
-                {grabStaffModal.mode === 'accept'
-                  ? 'Confirm Accept & Assign Staff'
-                  : 'Save Assigned Staff'}
+                {grabbingOrderId === grabStaffModal.ord.id
+                  ? 'Confirming...'
+                  : grabStaffModal.mode === 'accept'
+                    ? 'Confirm Accept & Assign Staff'
+                    : 'Save Assigned Staff'}
               </button>
             </div>
           </div>
@@ -7376,21 +8557,24 @@ export function PartnerAccountShell({
         isOpen={Boolean(paymentModalState)}
         dark={isDark}
         onClose={() => setPaymentModalState(null)}
-        requireOtp={
-          Boolean(
-            paymentModalState &&
-              !paymentModalState.isSpaTimed &&
-              (serviceId === 'eats' || serviceId === 'homeservices') &&
-              paymentModalState.ord.deliveryOtp
-          )
-        }
+        requireOtp={false}
         order={
           paymentModalState
             ? ({
                 id: paymentModalState.ord.id,
                 customerName: paymentModalState.ord.customerName,
                 summary: paymentModalState.ord.summary,
-                amount: paymentModalState.ord.netPartnerCreditedAmount ?? paymentModalState.ord.partnerEarningAmount,
+                amount:
+                  paymentModalState.isSpaTimed && paymentModalState.elapsedSec
+                    ? Math.round(
+                        Math.max(
+                          0.01,
+                          (paymentModalState.ord.originalAmount ?? paymentModalState.ord.amount) *
+                            (Math.max(1, paymentModalState.elapsedSec) /
+                              (Math.max(15, paymentModalState.ord.baseDurationMinutes || 60) * 60))
+                        ) * 100
+                      ) / 100
+                    : paymentModalState.ord.amount,
                 countryCode: paymentModalState.ord.countryCode,
                 deliveryOtp: paymentModalState.ord.deliveryOtp,
                 currentPaymentMethod: paymentModalState.ord.paymentMethod,
@@ -7400,6 +8584,154 @@ export function PartnerAccountShell({
         }
         onConfirm={handleConfirmPaymentModal}
       />
+
+      {/* Instant Automatic "New Order Alert" Popup (triggers automatically on all tabs including Live Grab Queue) */}
+      {incomingToast &&
+        isOnline &&
+        !isPartnerApprovalBlocked &&
+        incomingToast.bookingStatus === 'pending' &&
+        incomingToast.flowStageIndex === 0 &&
+        !isPendingOrderExpired(incomingToast) &&
+        !isOrderAcceptedLocally(incomingToast.id) &&
+        !isOrderPassedLocally(incomingToast.id, [effectivePartnerId, auth.currentUser?.uid || '']) &&
+        !isOrderAlertSnoozed(incomingToast.id) &&
+        newOrderPopupDismissedId !== incomingToast.id &&
+        (() => {
+          const popupRemSec = has60sAlertTimer ? getHomeOrderRemainingSeconds(incomingToast) : null;
+          return (
+            <div
+              className="fixed inset-0 z-[94] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+              role="alertdialog"
+              aria-modal="true"
+              aria-label="New Order Alert"
+            >
+              <div className="w-full max-w-md rounded-2xl bg-[#0f172a] border-2 border-emerald-400 text-white p-5 space-y-4 shadow-2xl">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-12 h-12 rounded-2xl bg-emerald-500/20 border border-emerald-400 flex items-center justify-center text-emerald-300 shrink-0 animate-bounce">
+                      <span className="material-symbols-outlined text-[28px]">notifications_active</span>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-300">
+                        New Order Alert · #{incomingToast.id}
+                      </div>
+                      <h3 className="text-base font-extrabold text-white truncate">
+                        {incomingToast.customerName}
+                      </h3>
+                    </div>
+                  </div>
+                  {popupRemSec !== null && (
+                    <span
+                      className={`px-2.5 py-1 rounded-lg text-xs font-black tabular-nums shrink-0 ${
+                        popupRemSec <= 10 && hasAutoForwardTimeout
+                          ? 'bg-rose-500 text-white animate-pulse'
+                          : 'bg-amber-400 text-slate-950'
+                      }`}
+                    >
+                      {popupRemSec}s
+                    </span>
+                  )}
+                </div>
+
+                <div className="rounded-xl bg-white/5 border border-white/10 p-3.5 space-y-1.5 text-xs">
+                  <div className="font-extrabold text-white text-sm">{incomingToast.summary}</div>
+                  <div className="text-slate-300">
+                    {incomingToast.customerAddress || 'Customer Location'} ·{' '}
+                    {incomingToast.scheduledDate
+                      ? `${incomingToast.scheduledDate} · ${incomingToast.scheduledTime || incomingToast.createdAt}`
+                      : incomingToast.createdAt}
+                  </div>
+                  <div className="flex items-center justify-between pt-1 border-t border-white/10">
+                    <span className="text-slate-300 font-semibold">
+                      Payment: {incomingToast.paymentMethod}
+                    </span>
+                    <span className="text-emerald-300 font-black text-sm tabular-nums">
+                      Collect from Customer: {formatPrice(incomingToast.amount)}
+                    </span>
+                  </div>
+                </div>
+
+                {popupRemSec !== null && (popupRemSec > 0 || hasAutoForwardTimeout) && (
+                  <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-700 ${
+                        popupRemSec <= 10 ? 'bg-rose-400' : 'bg-emerald-400'
+                      }`}
+                      style={{ width: `${Math.max(0, Math.min(100, (popupRemSec / 60) * 100))}%` }}
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={grabbingOrderId === incomingToast.id}
+                      onClick={() => {
+                        void handleGrabOrder(incomingToast);
+                      }}
+                      className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-extrabold cursor-pointer disabled:opacity-60"
+                    >
+                      {grabbingOrderId === incomingToast.id
+                        ? 'Confirming...'
+                        : 'Confirm Order'}
+                    </button>
+                    {(isUntilActionService || isThreeChimesService) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewOrderPopupDismissedId(incomingToast.id);
+                          handleDeclinePending(incomingToast, 'reject');
+                        }}
+                        className="min-h-[44px] px-3.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold cursor-pointer"
+                      >
+                        Reject
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ordId = incomingToast.id;
+                        silencePartnerOrderRing(ordId);
+                        stopPartnerOrderRingLoop();
+                        snoozeOrderAlertFor60s(ordId);
+                        setNewOrderPopupDismissedId(ordId);
+                        setIncomingToast(null);
+                        setActiveTab('grab-order');
+                      }}
+                      className="min-h-[40px] px-3 rounded-xl border border-white/25 hover:bg-white/10 text-slate-100 text-xs font-bold cursor-pointer"
+                    >
+                      Dismiss For Now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetOrd = incomingToast;
+                        setNewOrderPopupDismissedId(targetOrd.id);
+                        handleDeclinePending(targetOrd, 'pass');
+                      }}
+                      className="min-h-[40px] px-3 rounded-xl bg-rose-600/85 hover:bg-rose-600 text-white text-xs font-extrabold cursor-pointer"
+                    >
+                      Pass Forever
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+      {grabErrorMessage && (
+        <div
+          role="alert"
+          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[125] px-4 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold shadow-2xl border border-rose-300/60 flex items-center gap-2 max-w-[92vw]"
+        >
+          <span className="material-symbols-outlined text-[16px]">error</span>
+          <span>{grabErrorMessage}</span>
+        </div>
+      )}
 
       <ServiceInvoiceModal
         open={Boolean(invoiceBill)}

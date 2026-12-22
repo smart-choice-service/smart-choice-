@@ -72,12 +72,69 @@ export function BookingStatusFilterBar({
   onChange,
   counts,
   theme = 'light',
+  variant = 'default',
 }: {
   filter: BookingStatusFilter;
   onChange: (next: BookingStatusFilter) => void;
   counts: BookingFilterCounts;
   theme?: 'light' | 'dark';
+  variant?: 'default' | 'colored';
 }) {
+  if (variant === 'colored') {
+    const coloredTabs: Array<{
+      id: BookingStatusFilter;
+      label: string;
+      baseClass: string;
+      activeClass: string;
+    }> = [
+      {
+        id: 'accepted',
+        label: `New Order (${counts.accepted})`,
+        baseClass: 'bg-emerald-600/90 hover:bg-emerald-600 border-emerald-700 text-white opacity-90',
+        activeClass: 'bg-emerald-700 border-emerald-900 text-white ring-2 ring-emerald-400 ring-offset-1 shadow-md opacity-100',
+      },
+      {
+        id: 'pending',
+        label: `Pending (${counts.pending})`,
+        baseClass: 'bg-amber-500/90 hover:bg-amber-500 border-amber-600 text-white opacity-90',
+        activeClass: 'bg-amber-600 border-amber-800 text-white ring-2 ring-amber-300 ring-offset-1 shadow-md opacity-100',
+      },
+      {
+        id: 'cancelled',
+        label: `Cancelled (${counts.cancelled})`,
+        baseClass: 'bg-red-600/90 hover:bg-red-600 border-red-700 text-white opacity-90',
+        activeClass: 'bg-red-700 border-red-900 text-white ring-2 ring-red-400 ring-offset-1 shadow-md opacity-100',
+      },
+      {
+        id: 'all',
+        label: `All Orders (${counts.total})`,
+        baseClass: 'bg-blue-700/90 hover:bg-blue-700 border-blue-800 text-white opacity-90',
+        activeClass: 'bg-blue-800 border-blue-950 text-white ring-2 ring-blue-400 ring-offset-1 shadow-md opacity-100',
+      },
+    ];
+
+    return (
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        {coloredTabs.map((tab) => {
+          const active = filter === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => onChange(tab.id)}
+              aria-pressed={active}
+              className={`min-h-[42px] px-3 py-2 rounded-xl border text-[12px] font-extrabold tracking-tight text-white transition-all cursor-pointer flex items-center justify-center text-center whitespace-nowrap ${
+                active ? tab.activeClass : tab.baseClass
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
+
   const tabs: Array<{ id: BookingStatusFilter; label: string }> = [
     { id: 'all', label: `All (${counts.total})` },
     { id: 'accepted', label: `Accepted (${counts.accepted})` },
@@ -490,7 +547,9 @@ export const CustomerBookingsStatusSection: React.FC<CustomerBookingsStatusSecti
                     item.statusInfo.status === 'completed'
                       ? 5
                       : item.statusInfo.status === 'in_progress'
-                        ? 3
+                        ? item.serviceId === 'spa'
+                          ? 4
+                          : 3
                         : item.statusInfo.status === 'accepted'
                           ? 1
                           : 0;
@@ -500,6 +559,7 @@ export const CustomerBookingsStatusSection: React.FC<CustomerBookingsStatusSecti
                     <LiveOrderTrackingBar
                       compact
                       dark={theme === 'dark'}
+                      serviceId={finRec?.rawServiceId || finRec?.serviceId || item.serviceId}
                       stageIndex={
                         typeof finRec?.flowStageIndex === 'number'
                           ? finRec.flowStageIndex

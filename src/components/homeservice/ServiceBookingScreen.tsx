@@ -1,10 +1,11 @@
-import { type ChangeEvent, type FormEvent, useState } from 'react';
+import { type ChangeEvent, type FormEvent, useEffect, useState } from 'react';
 import {
   useBalanceVisibilityControl,
   useGlobalAccountVisibility,
 } from '../../utils/adminPanelStore';
+import { hydratePartnerRegistrationsFromServer } from '../../utils/realtimeOrderSync';
 import {
-  checkCountryPartnerAvailability,
+  ensureCountryPartnerAvailabilityWithServer,
   getCountryPaymentLabels,
   useServiceFinance,
 } from '../../utils/serviceFinanceStore';
@@ -16,6 +17,7 @@ import { BOOKING_SERVICE_OPTIONS } from './initialData';
 import { LiveMapWidget } from './LiveMapWidget';
 import { PlasterWallIcon } from './PlasterWallIcon';
 import { ServiceInvoiceModal } from '../ServiceInvoiceModal';
+import { CustomerRangeDebugBanner } from '../CustomerRangeDebugBanner';
 import type { ServiceBillData } from '../../utils/pdfGenerator';
 import type {
   BookingItem,
@@ -101,24 +103,29 @@ export function ServiceBookingScreen({
         subServices: subs,
       };
     });
-  const allOptions = [
-    ...BOOKING_SERVICE_OPTIONS.map((opt) => {
-      const matched = homeConfig.services.find((s) => s.bookingKey === opt.key);
-      return matched
-        ? {
-            ...opt,
-            baseFeeAed: matched.priceAed,
-            priceUnitLabel: matched.priceUnitLabel || opt.priceUnitLabel,
-          }
-        : opt;
-    }),
-    ...partnerBookingOptions,
-    ...homeConfig.services
-      .filter((s) => s.isCustom && !BOOKING_SERVICE_OPTIONS.some((o) => o.key === s.bookingKey))
-      .map((s) => ({
+  const configByBookingKey = new Map(homeConfig.services.map((s) => [s.bookingKey, s]));
+  const baseOptionByKey = new Map(BOOKING_SERVICE_OPTIONS.map((o) => [o.key, o]));
+
+  const sortedManagedBookingOptions = [...homeConfig.services]
+    .sort((a, b) => a.orderIndex - b.orderIndex)
+    .filter((s) => !s.isHidden && !s.isDeleted)
+    .map((s) => {
+      const opt = baseOptionByKey.get(s.bookingKey);
+      if (opt) {
+        return {
+          ...opt,
+          label: s.name || opt.label,
+          subtitle: s.details || opt.subtitle,
+          serviceCategory: s.serviceCategory || opt.serviceCategory,
+          defaultImage: s.imageUrl || opt.defaultImage,
+          baseFeeAed: s.priceAed,
+          priceUnitLabel: s.priceUnitLabel || opt.priceUnitLabel,
+        };
+      }
+      return {
         key: s.bookingKey,
         label: s.name,
-        subtitle: undefined as string | undefined,
+        subtitle: (s.details || undefined) as string | undefined,
         serviceCategory: s.serviceCategory,
         icon: 'home_repair_service',
         defaultImage: s.imageUrl,
@@ -126,7 +133,17 @@ export function ServiceBookingScreen({
         roomBaseFeeAed: undefined as number | undefined,
         priceUnitLabel: s.priceUnitLabel,
         subServices: [s.name, s.details || 'Standard Home Visit'],
-      })),
+      };
+    });
+
+  const missingBaseOptions = BOOKING_SERVICE_OPTIONS.filter(
+    (opt) => !configByBookingKey.has(opt.key),
+  );
+
+  const allOptions = [
+    ...sortedManagedBookingOptions,
+    ...missingBaseOptions,
+    ...partnerBookingOptions,
   ];
 
   const hasPreselectedService = Boolean(
@@ -146,26 +163,6 @@ export function ServiceBookingScreen({
   const [plasterQty, setPlasterQty] = useState<number>(20);
   const [isUrgent, setIsUrgent] = useState(false);
 
-  const getMatchingWorkersForCategory = (serviceCategory: string) => {
-    const activePool = partners.filter((p) => p.availability !== 'Suspended');
-    const catLower = serviceCategory.toLowerCase();
-    const firstWord = catLower.split(' ')[0];
-    const matched = activePool.filter(
-      (p) =>
-        p.trade.toLowerCase().includes(catLower) ||
-        catLower.includes(p.trade.split(' ')[0].toLowerCase()) ||
-        p.skills?.some((sk) => sk.toLowerCase().includes(catLower) || sk.toLowerCase().includes(firstWord)),
-    );
-    return matched.length > 0 ? matched : activePool;
-  };
-
-  const matchingWorkers = getMatchingWorkersForCategory(currentOption.serviceCategory);
-  const [selectedPartnerId, setSelectedPartnerId] = useState<string>(
-    () => matchingWorkers[0]?.id ?? '',
-  );
-  const selectedWorker =
-    matchingWorkers.find((p) => p.id === selectedPartnerId) ?? matchingWorkers[0] ?? null;
-
   const [customerName, setCustomerName] = useState(userProfile.fullName);
   const [customerPhone, setCustomerPhone] = useState(
     userProfile.phone || `${activeCountry.phoneCode} 50 912 4401`,
@@ -182,6 +179,7 @@ export function ServiceBookingScreen({
     lat: customerLocation.lat,
     lng: customerLocation.lng,
   });
+  const [hasUserPinnedLocation, setHasUserPinnedLocation] = useState(false);
   const [confirmedBooking, setConfirmedBooking] = useState<BookingItem | null>(null);
   const [earlyCashNotice, setEarlyCashNotice] = useState(false);
   const [inAppCallConnected, setInAppCallConnected] = useState(false);
@@ -228,8 +226,6 @@ export function ServiceBookingScreen({
       setDescription(
         `Need ${nextOpt.label} specialist for ${nextOpt.subServices[0] || nextOpt.label}.`,
       );
-      const nextWorkers = getMatchingWorkersForCategory(nextOpt.serviceCategory);
-      setSelectedPartnerId(nextWorkers[0]?.id ?? '');
     }
   };
 
@@ -246,10 +242,15 @@ export function ServiceBookingScreen({
   const handleMapSelect = (loc: { label: string; lat: number; lng: number }) => {
     setAddress(loc.label);
     setPinCoords({ lat: loc.lat, lng: loc.lng });
+    setHasUserPinnedLocation(true);
     onChangeCustomerLocation(loc);
   };
 
-  const handleSubmit = (e: FormEvent) => {
+  useEffect(() => {
+    void hydratePartnerRegistrationsFromServer({ summary: true });
+  }, []);
+
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (bookingBusy) return;
     if (!customerName.trim() || !address.trim()) return;
@@ -263,14 +264,12 @@ export function ServiceBookingScreen({
         );
         return;
       }
-      const availability = checkCountryPartnerAvailability({
+      const availability = await ensureCountryPartnerAvailabilityWithServer({
         serviceId: 'homeservices',
         countryCode: activeCountry.isoCode,
         address: address.trim(),
         customerLat: pinCoords.lat,
         customerLng: pinCoords.lng,
-        preferredPartnerId: selectedWorker?.id,
-        preferredPartnerName: selectedWorker?.name,
         specialtyHint: currentOption.serviceCategory,
       });
       if (!availability.matched) {
@@ -288,6 +287,7 @@ export function ServiceBookingScreen({
         area: address.trim(),
         customerLat: pinCoords.lat,
         customerLng: pinCoords.lng,
+        hasUserPinnedLocation,
         service: currentOption.serviceCategory,
         subService: selectedSubService,
         description: `${description.trim()}${rateNote}`,
@@ -295,10 +295,10 @@ export function ServiceBookingScreen({
         scheduledDate,
         scheduledTime,
         bookingType,
-        partnerId: availability.partnerId ?? selectedWorker?.id ?? null,
-        partnerName: availability.partnerName ?? selectedWorker?.name ?? null,
-        partnerPhone: selectedWorker?.phone ?? null,
-        partnerPhoto: selectedWorker?.avatarUrl ?? null,
+        partnerId: null,
+        partnerName: null,
+        partnerPhone: null,
+        partnerPhoto: null,
         paymentMethod: preferredPayMethod,
         cashPaid: preferredPayMethod === 'cash' ? false : true,
         amountAed: visitFeeAed,
@@ -322,18 +322,7 @@ export function ServiceBookingScreen({
     ? bookings?.find((b) => b.id === confirmedBooking.id) ?? confirmedBooking
     : null;
 
-  const partnerPins = partners
-    .filter((p) => p.availability !== 'Suspended')
-    .slice(0, 4)
-    .map((p, idx) => ({
-      id: p.id,
-      name: p.name,
-      trade: p.trade,
-      lat: p.city === 'Abu Dhabi' ? 24.512 : p.city === 'Dubai' ? 25.192 : 25.31 + idx * 0.012,
-      lng: p.city === 'Abu Dhabi' ? 54.425 : p.city === 'Dubai' ? 55.284 : 55.38 + idx * 0.01,
-      online: p.availability === 'Online',
-    }));
-
+  void partners;
   const stepOffset = hasPreselectedService ? 0 : 1;
 
   return (
@@ -420,7 +409,9 @@ export function ServiceBookingScreen({
                 <div className="rounded-xl bg-primary text-on-primary p-4 flex flex-col gap-3">
                   <div className="flex items-center justify-between">
                     <span className="font-label text-[10px] font-bold uppercase tracking-[0.5px] text-white/75">
-                      {isPending ? 'Requested Specialist' : 'Assigned Specialist'}
+                      {isPending || !liveConfirmedBooking.partnerName
+                        ? 'Partner Dispatch Status'
+                        : 'Assigned Partner'}
                     </span>
                     <span
                       className={`rounded-full px-2 py-0.5 font-label text-[10px] font-bold ${
@@ -435,82 +426,93 @@ export function ServiceBookingScreen({
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-3">
-                    <div className="w-12 h-12 rounded-full overflow-hidden border-2 border-white/30 bg-surface-container shrink-0">
-                      <HsResilientImage
-                        src={liveConfirmedBooking.partnerPhoto || currentOption.defaultImage}
-                        alt={liveConfirmedBooking.partnerName || 'Assigned Specialist'}
-                        className="w-full h-full object-cover"
-                        fallbackIcon="engineering"
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="font-headline text-[15px] font-bold truncate">
-                        {liveConfirmedBooking.partnerName || 'Matching Nearby Specialist'}
-                      </p>
-                      {liveConfirmedBooking.companyName && (
-                        <p className="font-label text-[11px] font-bold text-accent-container truncate">
-                          Company: {liveConfirmedBooking.companyName}
+                  {isPending || !liveConfirmedBooking.partnerName ? (
+                    <div className="flex items-center gap-3">
+                      <div className="w-12 h-12 rounded-full border-2 border-white/30 bg-white/15 flex items-center justify-center shrink-0">
+                        <span className="material-symbols-outlined text-[24px] text-amber-300 animate-pulse">
+                          hourglass_top
+                        </span>
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="font-headline text-[15px] font-bold">
+                          Sending to Nearby Available Partners
                         </p>
-                      )}
-                      <p className="font-label text-[11px] text-white/80">
-                        {liveConfirmedBooking.service} Specialist ·{' '}
-                        {selectedWorker?.experienceYears
-                          ? `${selectedWorker.experienceYears} yrs exp · `
-                          : ''}
-                        Verified (Number Private)
-                      </p>
-                      {selectedWorker?.equipment && selectedWorker.equipment.length > 0 && (
-                        <p className="font-label text-[10px] text-amber-200 truncate">
-                          Tools: {selectedWorker.equipment.join(', ')}
+                        <p className="font-label text-[11px] text-white/80">
+                          The first partner to accept will be assigned. Partner details will appear right after acceptance.
                         </p>
-                      )}
+                      </div>
                     </div>
-                  </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-3">
+                        <div className="w-12 h-12 rounded-full overflow-hidden border-2 border-white/30 bg-surface-container shrink-0">
+                          <HsResilientImage
+                            src={liveConfirmedBooking.partnerPhoto || currentOption.defaultImage}
+                            alt={liveConfirmedBooking.partnerName}
+                            className="w-full h-full object-cover"
+                            fallbackIcon="engineering"
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="font-headline text-[15px] font-bold truncate">
+                            {liveConfirmedBooking.partnerName}
+                          </p>
+                          {liveConfirmedBooking.companyName && (
+                            <p className="font-label text-[11px] font-bold text-accent-container truncate">
+                              Company: {liveConfirmedBooking.companyName}
+                            </p>
+                          )}
+                          <p className="font-label text-[11px] text-white/80">
+                            {liveConfirmedBooking.service} Specialist · Verified (Number Private)
+                          </p>
+                        </div>
+                      </div>
 
-                  {inAppCallConnected && (
-                    <div className="rounded-lg bg-white/15 px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-label font-semibold">
-                        ● In-App Audio Connected (Personal numbers hidden)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setInAppCallConnected(false)}
-                        className="rounded bg-error text-white px-2 py-0.5 font-label text-[10px] font-bold cursor-pointer"
-                      >
-                        End
-                      </button>
-                    </div>
+                      {inAppCallConnected && (
+                        <div className="rounded-lg bg-white/15 px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-label font-semibold">
+                            ● In-App Audio Connected (Personal numbers hidden)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setInAppCallConnected(false)}
+                            className="rounded bg-error text-white px-2 py-0.5 font-label text-[10px] font-bold cursor-pointer"
+                          >
+                            End
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setInAppCallConnected((v) => !v)}
+                          className="rounded-lg bg-white/15 hover:bg-white/25 py-2 font-label text-[12px] font-bold text-center text-white flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                            {inAppCallConnected ? 'call_end' : 'call'}
+                          </span>
+                          {inAppCallConnected ? 'End In-App Call' : 'In-App Call'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChatWithPartner(
+                              liveConfirmedBooking.partnerName!,
+                              selectedKey,
+                              liveConfirmedBooking.partnerPhoto,
+                            )
+                          }
+                          className="rounded-lg bg-accent text-white py-2 font-label text-[12px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                            chat
+                          </span>
+                          Chat Live
+                        </button>
+                      </div>
+                    </>
                   )}
-
-                  <div className="grid grid-cols-2 gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => setInAppCallConnected((v) => !v)}
-                      className="rounded-lg bg-white/15 hover:bg-white/25 py-2 font-label text-[12px] font-bold text-center text-white flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
-                        {inAppCallConnected ? 'call_end' : 'call'}
-                      </span>
-                      {inAppCallConnected ? 'End In-App Call' : 'In-App Call'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onChatWithPartner(
-                          liveConfirmedBooking.partnerName || 'Smart Choice Specialist',
-                          selectedKey,
-                          liveConfirmedBooking.partnerPhoto,
-                        )
-                      }
-                      className="rounded-lg bg-accent text-white py-2 font-label text-[12px] font-bold flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
-                        chat
-                      </span>
-                      Chat Live
-                    </button>
-                  </div>
                 </div>
 
                 <div className="w-full rounded-xl bg-surface-container-low border border-outline-variant p-3.5 text-left flex flex-col gap-1.5 text-[12px]">
@@ -828,88 +830,9 @@ export function ServiceBookingScreen({
             )}
           </section>
 
-          <section className="flex flex-col gap-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="font-headline text-[14px] font-bold text-on-surface">
-                {2 + stepOffset}. Select Worker
-              </h2>
-              <span className="font-label text-[10px] font-semibold text-on-surface-variant">
-                {matchingWorkers.length} Verified
-              </span>
-            </div>
-            <div className="flex flex-col gap-2">
-              {matchingWorkers.slice(0, 4).map((w) => {
-                const isSelected = selectedWorker?.id === w.id;
-                const tools =
-                  w.equipment && w.equipment.length > 0
-                    ? w.equipment
-                    : isPlaster
-                      ? ['Trowel (Karandi)', 'Spirit Level', 'Aluminium Phatti']
-                      : w.skills || ['Standard Trade Tools'];
-                return (
-                  <button
-                    key={w.id}
-                    type="button"
-                    onClick={() => setSelectedPartnerId(w.id)}
-                    className={`rounded-xl border p-3 flex flex-col gap-2 text-left transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'border-primary bg-primary-container/50 shadow-xs'
-                        : 'border-outline-variant bg-surface-container-low hover:bg-surface-container'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <HsResilientImage
-                        src={w.avatarUrl || currentOption.defaultImage}
-                        alt={w.name}
-                        className="w-10 h-10 rounded-full object-cover border border-outline-variant shrink-0"
-                        fallbackIcon="engineering"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-title text-[13px] font-bold text-on-surface truncate">
-                            {w.name}
-                          </span>
-                          <span
-                            className={`rounded-full px-2 py-0.5 font-label text-[10px] font-bold shrink-0 ${
-                              isSelected
-                                ? 'bg-primary text-on-primary'
-                                : 'bg-success-container text-on-success-container'
-                            }`}
-                          >
-                            {isSelected ? 'Selected' : w.availability}
-                          </span>
-                        </div>
-                        <p className="font-body text-[11px] text-on-surface-variant truncate">
-                          {w.trade} · {w.serviceArea || w.city} · ★ {w.rating.toFixed(1)} ·{' '}
-                          {w.completedJobs} jobs ·{' '}
-                          <strong className="text-on-surface">
-                            {w.experienceYears ?? 5} yrs exp
-                          </strong>
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-outline-variant/60">
-                      <span className="font-label text-[10px] font-bold text-on-surface-variant mr-1">
-                        Tools / Saman:
-                      </span>
-                      {tools.slice(0, 4).map((tool) => (
-                        <span
-                          key={tool}
-                          className="rounded-md bg-surface border border-outline-variant px-1.5 py-0.5 font-label text-[9px] font-semibold text-on-surface"
-                        >
-                          {tool}
-                        </span>
-                      ))}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
           <section className="flex flex-col gap-3">
             <h2 className="font-headline text-[14px] font-bold text-on-surface">
-              {3 + stepOffset}. Describe Work &amp; Attach Issue Photo
+              {2 + stepOffset}. Describe Work &amp; Attach Issue Photo
             </h2>
             <textarea
               rows={2}
@@ -949,7 +872,7 @@ export function ServiceBookingScreen({
 
           <section className="flex flex-col gap-3">
             <h2 className="font-headline text-[14px] font-bold text-on-surface">
-              {4 + stepOffset}. Schedule, Pin Location &amp; Address
+              {3 + stepOffset}. Schedule, Pin Location &amp; Address
             </h2>
             <div className="grid grid-cols-3 gap-2">
               {['Instant', 'Scheduled', 'Recurring Package'].map((type) => (
@@ -1002,7 +925,7 @@ export function ServiceBookingScreen({
                 customerLabel={address}
                 customerLat={pinCoords.lat}
                 customerLng={pinCoords.lng}
-                partnerPins={partnerPins}
+                partnerPins={[]}
                 pinDropEnabled
                 compact
                 onSelectLocation={handleMapSelect}
@@ -1157,6 +1080,16 @@ export function ServiceBookingScreen({
               </div>
             </div>
           </section>
+
+          <CustomerRangeDebugBanner
+            serviceId="homeservices"
+            countryCode={activeCountry.isoCode}
+            address={address.trim()}
+            lat={pinCoords.lat}
+            lng={pinCoords.lng}
+            specialtyHint={currentOption.serviceCategory}
+            theme="light"
+          />
 
           <button
             type="submit"

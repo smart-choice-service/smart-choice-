@@ -42,14 +42,19 @@ import {
   useAutoApproveDocs6Hours,
   useCompanyWhatsApp,
 } from '../../utils/adminPanelStore';
+import { formatAmountForCountry, resolveCountryMeta } from '../../utils/countryMatching';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 import { ResilientImage } from '../ResilientImage';
 import { ActionButton, ConfirmActionModal } from '../ui/ActionButton';
 import { AdminPhotoVideoBannerBox } from '../ui/AdminPhotoVideoBannerBox';
+import { matchesAdminDateFilter, useAdminDateFilter } from '../../utils/adminDateFilter';
+import { useServiceFinance } from '../../utils/serviceFinanceStore';
 import { AdminSectionFinance } from './AdminSectionFinance';
 import { AdminSectionMapZones } from './AdminSectionMapZones';
 import { AdminSectionUdharReportsAlert } from './AdminSectionUdharReportsAlert';
 import { AdminServiceBannersPanel } from './AdminServiceBannersPanel';
 import { AdminSplashPhotoPanel } from './AdminSplashPhotoPanel';
+import { AdminTwaAssetLinksPanel } from './AdminTwaAssetLinksPanel';
 
 type ReviewCategoryFilter =
   | 'ALL'
@@ -196,11 +201,50 @@ export function AdminSectionOperations({
     referralAmounts.customerWelcomeAmount,
   ]);
 
-  // Section 13: Push & Banners
+  // Section 13: Push, App Update Card & Banners
   const [pushTitle, setPushTitle] = useState('');
   const [pushMsg, setPushMsg] = useState('');
   const [pushTargetType, setPushTargetType] = useState<'All' | 'Service' | 'CityArea'>('All');
   const [pushTargetVal, setPushTargetVal] = useState('All Users');
+  const [appUpdTitle, setAppUpdTitle] = useState('New App Update Available');
+  const [appUpdVersion, setAppUpdVersion] = useState('1.1.0');
+  const [appUpdMessage, setAppUpdMessage] = useState(
+    'A newer version of Smart Choice is ready. Tap Update Now for the latest features & fixes.'
+  );
+  const [appUpdTargetRole, setAppUpdTargetRole] = useState<'all' | 'customer' | 'partner'>('all');
+  const [appUpdBusy, setAppUpdBusy] = useState(false);
+  const [activeReleaseSummary, setActiveReleaseSummary] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (section !== 'notifications') return;
+    let active = true;
+    void fetch('/api/app-version', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            release?: { versionLabel?: string; targetRole?: string; title?: string; message?: string } | null;
+          } | null
+        ) => {
+          if (!active || !data?.release) return;
+          const r = data.release;
+          const roleTxt =
+            r.targetRole === 'customer'
+              ? 'Customers'
+              : r.targetRole === 'partner'
+                ? 'Partners'
+                : 'Customers & Partners';
+          setActiveReleaseSummary(
+            `Active: Version ${r.versionLabel || 'Latest'} for ${roleTxt}`
+          );
+        }
+      )
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [section]);
+
   const [newAdLabel, setNewAdLabel] = useState('');
   const [newAdSvc, setNewAdSvc] = useState('eats');
   const [newAdType, setNewAdType] = useState<'photo' | 'video'>('photo');
@@ -332,8 +376,10 @@ export function AdminSectionOperations({
   // Section 16: Ratings & Reviews category filter
   const [reviewCategoryFilter, setReviewCategoryFilter] = useState<ReviewCategoryFilter>('ALL');
 
-  // Section 17: Report period
+  // Section 17: Report period + global Admin Date Filter
   const [reportPeriod, setReportPeriod] = useState<'Daily' | 'Weekly' | 'Monthly'>('Weekly');
+  const { dateRange } = useAdminDateFilter();
+  const financeForReports = useServiceFinance();
 
   // Custom React Delete / Block confirmation state (never window.confirm)
   const [pendingConfirm, setPendingConfirm] = useState<{
@@ -774,10 +820,138 @@ export function AdminSectionOperations({
 
   // ==================== 13. NOTIFICATION & BANNER ====================
   if (section === 'notifications') {
+    const handlePublishAppUpdate = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (appUpdBusy) return;
+      setAppUpdBusy(true);
+      try {
+        const res = await fetch('/api/app-release/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: appUpdTitle.trim() || 'New App Update Available',
+            versionLabel: appUpdVersion.trim() || 'Latest',
+            message: appUpdMessage.trim(),
+            targetRole: appUpdTargetRole,
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          release?: { versionLabel?: string; targetRole?: string; title?: string } | null;
+        } | null;
+        if (!res.ok || !data?.ok) {
+          onNotify('Could not publish app update notification.');
+          return;
+        }
+        const roleTxt =
+          appUpdTargetRole === 'all'
+            ? 'Customers & Partners'
+            : appUpdTargetRole === 'customer'
+              ? 'Customers'
+              : 'Partners';
+        setActiveReleaseSummary(
+          `Active: Version ${data.release?.versionLabel || appUpdVersion} for ${roleTxt}`
+        );
+        onNotify(`App Update notification published inside cards for ${roleTxt}.`);
+      } catch {
+        onNotify('Network error while publishing app update.');
+      } finally {
+        setAppUpdBusy(false);
+      }
+    };
+
+    const handleClearAppUpdate = async () => {
+      if (appUpdBusy) return;
+      setAppUpdBusy(true);
+      try {
+        const res = await fetch('/api/app-release/clear', { method: 'POST' });
+        if (res.ok) {
+          setActiveReleaseSummary(null);
+          onNotify('Active app update card notification cleared.');
+        } else {
+          onNotify('Could not clear app update notification.');
+        }
+      } catch {
+        onNotify('Network error clearing app update notification.');
+      } finally {
+        setAppUpdBusy(false);
+      }
+    };
+
     return (
       <div className="space-y-5">
         {/* App Splash Screen Photo (2s Full-Screen Intro) */}
         <AdminSplashPhotoPanel canEdit={canManagePhotos} onNotify={onNotify} />
+
+        {/* Live In-Card App Update Notification (Customer & Partner) */}
+        <section className="rounded-xl bg-white border border-orange-200 shadow-sm p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-slate-950">
+                App Update Notification Card (Customer &amp; Partner)
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Shows an update notification card with an Update Now button inside the app cards.
+              </p>
+            </div>
+            {activeReleaseSummary && (
+              <span className="text-[11px] font-semibold text-emerald-700">
+                {activeReleaseSummary}
+              </span>
+            )}
+          </div>
+          <form onSubmit={handlePublishAppUpdate} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+            <input
+              type="text"
+              value={appUpdTitle}
+              onChange={(e) => setAppUpdTitle(e.target.value)}
+              placeholder="Update Title *"
+              className="sm:col-span-2 bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 placeholder-slate-400"
+            />
+            <input
+              type="text"
+              value={appUpdVersion}
+              onChange={(e) => setAppUpdVersion(e.target.value)}
+              placeholder="Version (e.g. 1.1.0)"
+              className="bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 placeholder-slate-400"
+            />
+            <select
+              value={appUpdTargetRole}
+              onChange={(e) => setAppUpdTargetRole(e.target.value as 'all' | 'customer' | 'partner')}
+              className="bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-slate-900"
+            >
+              <option value="all">Customer &amp; Partner (Both)</option>
+              <option value="customer">Customer Only</option>
+              <option value="partner">Partner Only</option>
+            </select>
+            <input
+              type="text"
+              value={appUpdMessage}
+              onChange={(e) => setAppUpdMessage(e.target.value)}
+              placeholder="Update Message *"
+              className="sm:col-span-2 bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-900 placeholder-slate-400"
+            />
+            <div className="sm:col-span-3 flex flex-wrap gap-2">
+              <button
+                type="submit"
+                disabled={appUpdBusy}
+                className="flex-1 min-w-[180px] min-h-[40px] px-4 py-2 rounded-lg bg-[#ff6b35] hover:bg-[#ea580c] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+              >
+                {appUpdBusy ? 'Publishing...' : 'Publish App Update Card'}
+              </button>
+              <button
+                type="button"
+                disabled={appUpdBusy}
+                onClick={() => {
+                  void handleClearAppUpdate();
+                }}
+                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-800 text-xs font-semibold cursor-pointer"
+              >
+                Clear Active Notice
+              </button>
+            </div>
+          </form>
+        </section>
 
         <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-4 space-y-3">
           <h3 className="text-sm font-bold text-slate-950">Send Targeted Push Notification</h3>
@@ -2432,13 +2606,55 @@ export function AdminSectionOperations({
             </label>
           </div>
         </section>
+
+        <AdminTwaAssetLinksPanel canEdit={isSuperAdmin} onNotify={onNotify} />
       </div>
     );
   }
 
   // ==================== 17. REPORTS ADMIN ====================
   const periodFactor = reportPeriod === 'Daily' ? 1 : reportPeriod === 'Weekly' ? 7 : 30;
+  const dateFilteredFinOrders = dateRange.active
+    ? financeForReports.orders.filter((o) => matchesAdminDateFilter(o, dateRange))
+    : [];
   const reportRows = services.map((svc, idx) => {
+    if (dateRange.active) {
+      const svcFin = dateFilteredFinOrders.filter((o) => o.serviceId === svc.id);
+      const finIds = new Set(svcFin.map((f) => f.id));
+      const extraStored = orders.filter(
+        (o) => o.serviceId === svc.id && !finIds.has(o.id) && matchesAdminDateFilter(o, dateRange)
+      );
+      const cancelledFin = svcFin.filter(
+        (o) => o.bookingStatus === 'cancelled' || o.payoutStatus === 'Refunded'
+      ).length;
+      const cancelledStored = extraStored.filter((o) => o.status === 'Cancelled').length;
+      const activeFin = svcFin.filter(
+        (o) => o.bookingStatus !== 'cancelled' && o.payoutStatus !== 'Refunded'
+      );
+      const activeStored = extraStored.filter((o) => o.status !== 'Cancelled');
+      const grossEarning =
+        Math.round(
+          (activeFin.reduce((s, o) => s + (o.amount || 0), 0) +
+            activeStored.reduce((s, o) => s + (o.total || 0), 0)) *
+            100
+        ) / 100;
+      const commissionEarned =
+        Math.round(
+          (activeFin.reduce((s, o) => s + (o.eatsCommissionAmount || 0), 0) +
+            (activeStored.reduce((s, o) => s + (o.total || 0), 0) * svc.commissionPct) / 100) *
+            100
+        ) / 100;
+      return {
+        Service: svc.title,
+        Period: dateRange.label,
+        Orders: svcFin.length + extraStored.length,
+        Cancelled: cancelledFin + cancelledStored,
+        GrossEarning: grossEarning,
+        CommissionPct: `${svc.commissionPct}%`,
+        CommissionEarned: commissionEarned,
+      };
+    }
+
     const liveOrders = orders.filter((o) => o.serviceId === svc.id);
     const ordersCount = (18 + idx * 7) * periodFactor + liveOrders.length;
     const cancelledCount = (1 + (idx % 3)) * (reportPeriod === 'Daily' ? 1 : 3);
@@ -2466,36 +2682,44 @@ export function AdminSectionOperations({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
           <div>
             <h3 className="text-sm sm:text-base font-bold text-slate-950">
-              {reportPeriod} Performance &amp; Commission Reports
+              {dateRange.active ? `${dateRange.label} Performance & Commission Reports` : `${reportPeriod} Performance & Commission Reports`}
             </h3>
             <p className="text-xs text-slate-600">
-              New Users Joined: {totalCustomers + 24 * (periodFactor === 1 ? 1 : 4)} · Export to
-              Excel (CSV) or Printable PDF
+              {dateRange.active
+                ? `Filtered by selected dates (${dateRange.label}) · Export to Excel (CSV) or Printable PDF`
+                : `New Users Joined: ${totalCustomers + 24 * (periodFactor === 1 ? 1 : 4)} · Export to Excel (CSV) or Printable PDF`}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200">
-              {(['Daily', 'Weekly', 'Monthly'] as const).map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => setReportPeriod(p)}
-                  className={`px-2.5 py-1 rounded text-xs font-bold cursor-pointer ${
-                    reportPeriod === p ? 'bg-blue-600 text-white' : 'text-slate-700 hover:text-slate-950'
-                  }`}
-                >
-                  {p}
-                </button>
-              ))}
-            </div>
+            {!dateRange.active && (
+              <div className="inline-flex p-0.5 rounded-lg bg-slate-100 border border-slate-200">
+                {(['Daily', 'Weekly', 'Monthly'] as const).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setReportPeriod(p)}
+                    className={`px-2.5 py-1 rounded text-xs font-bold cursor-pointer ${
+                      reportPeriod === p ? 'bg-blue-600 text-white' : 'text-slate-700 hover:text-slate-950'
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+            )}
 
             <ActionButton
               variant="save"
               size="xs"
               onClick={() => {
-                downloadCsvReport(`smart-choice-${reportPeriod.toLowerCase()}-report.csv`, reportRows);
-                onNotify(`Downloaded ${reportPeriod} Excel (CSV) report ✅`);
+                const slug = dateRange.active
+                  ? `${dateRange.fromDate || 'start'}-to-${dateRange.toDate || 'end'}`
+                  : reportPeriod.toLowerCase();
+                downloadCsvReport(`smart-choice-${slug}-report.csv`, reportRows);
+                onNotify(
+                  `Downloaded ${dateRange.active ? dateRange.label : reportPeriod} Excel (CSV) report ✅`
+                );
               }}
             >
               Download Excel (CSV)
@@ -2549,19 +2773,33 @@ export function AdminSectionOperations({
       <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-4 space-y-3">
         <h3 className="text-sm font-bold text-slate-950">Top Providers Report</h3>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-          {topProviders.map((p, idx) => (
-            <div
-              key={p.id}
-              className="rounded-lg bg-[#F5F7FA] border border-slate-200 p-3"
-            >
-              <div className="font-bold text-slate-950">
-                #{idx + 1} {p.name}
+          {topProviders.map((p, idx) => {
+            const pMeta = resolveCountryMeta({
+              countryCode: p.countryCode,
+              city: p.city,
+              contactNumber: p.contactNumber,
+            });
+            return (
+              <div
+                key={p.id}
+                className="rounded-lg bg-[#F5F7FA] border border-slate-200 p-3"
+              >
+                <div className="font-bold text-slate-950 flex flex-wrap items-center gap-1.5">
+                  <span>#{idx + 1} {p.name}</span>
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-black text-slate-800">
+                    <CountryFlagBadge code={pMeta.code} flag={pMeta.flag} name={pMeta.name} size={12} />
+                    <span>{pMeta.code} · {pMeta.currency}</span>
+                  </span>
+                </div>
+                <div className="text-slate-600 mt-0.5">
+                  {p.roleLabel} · {p.totalJobs} Jobs ·{' '}
+                  <span className="font-bold text-emerald-700">
+                    {formatAmountForCountry(p.totalEarning, pMeta.currency)}
+                  </span>
+                </div>
               </div>
-              <div className="text-slate-600 mt-0.5">
-                {p.roleLabel} · {p.totalJobs} Jobs · <span className="font-bold text-emerald-700">{formatPrice(p.totalEarning)}</span>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 

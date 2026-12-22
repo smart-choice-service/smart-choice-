@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { SubAppMenuButton } from './SubAppMenuButton';
 import { useGlobalCurrency } from '../context/CurrencyContext';
 import { safeVibrate } from '../utils/safeVibrate';
 import { findCountryByCode, type CountryItem } from '../data/countriesData';
@@ -27,7 +28,10 @@ import { syncPartnerAccountToServer } from '../utils/realtimeOrderSync';
 import { PartnerBankYesNoSection } from './PartnerBankYesNoSection';
 import { OrderGroupChatView } from './OrderGroupChatView';
 import { ReferralQrScannerPanel } from './ReferralQrScannerPanel';
-import { hydrateOrderGroupChatsFromServer } from '../utils/orderGroupChatStore';
+import {
+  hydrateOrderGroupChatsFromServer,
+  useOrderChatUnreadCounts,
+} from '../utils/orderGroupChatStore';
 import { compressPartnerPhoto } from '../utils/fastImageCompress';
 import { auth } from '../firebase';
 import {
@@ -35,7 +39,6 @@ import {
   getSelectedDeliveryRingtone,
   notifyPartnerServiceCompleted,
   playSelectedDeliveryRingtone,
-  requestPartnerNotificationPermission,
   setSelectedDeliveryRingtone,
   silenceDeliveryOfferRing,
   startDeliveryOfferRingLoop,
@@ -43,12 +46,15 @@ import {
   type DeliveryRingtoneId,
 } from '../utils/notificationSound';
 import { setPartnerNotificationsEnabled } from '../utils/partnerPortalStore';
+import { syncPartnerScreenWakeLock } from '../utils/webPushClient';
 import {
   advanceDeliveryDispatchStage,
+  buildEmergencyTelHref,
   calculateRiderDeliveryEarning,
   captureAndVerifyRiderGps,
   claimWaitingDeliveryOrdersForRider,
   computeSmartRouteForRider,
+  DEFAULT_DELIVERY_SETTINGS,
   getAllDeliveryRidersMerged,
   getRiderActiveBatchSummary,
   getRiderBonusProgress,
@@ -56,6 +62,8 @@ import {
   getRiderShiftTodayLive,
   getRiderWalletTotalBalance,
   hydrateDeliveryStateFromServer,
+  initDeliveryRealtimeServerSync,
+  isTestDeliveryOrder,
   recordRiderCardOrderEarning,
   recordRiderCashCollection,
   respondToDeliveryOffer,
@@ -73,6 +81,8 @@ import {
 import { haversineKm, isSameCountry, vehiclesStrictlyMatch } from '../utils/countryMatching';
 import { getServiceRadiusKm } from '../utils/zoneControlStore';
 import type { ServiceBillData } from '../utils/pdfGenerator';
+import { PartnerIdAccountCard } from './PartnerIdAccountCard';
+import { resolvePartnerIdAccountInfo } from '../utils/partnerIdAccount';
 import { ServiceInvoiceModal } from './ServiceInvoiceModal';
 import {
   LocationPinCard,
@@ -81,6 +91,13 @@ import {
   type ServiceMapPinItem,
 } from './GoogleMapsWidgets';
 import deliveryBoyBikeImg from '../assets/images/delivery_boy_rider_bike_1795948774983.jpg';
+import { PartnerSettlement48hWarning } from './PartnerSettlement48hWarning';
+import { PartnerWhatsAppAlertCard } from './PartnerWhatsAppAlertCard';
+import {
+  computeSinglePartner48hDueSummary,
+  useSettlement48hState,
+} from '../utils/partnerSettlement48h';
+import { usePaymentProofs } from '../utils/paymentProofStore';
 
 interface DeliveryBoyDashboardProps {
   service: ServiceItem;
@@ -105,11 +122,22 @@ export function DeliveryBoyDashboard({
   const balanceVisibility = useBalanceVisibilityControl();
   const mapsConfig = useGoogleMapsClientConfig();
 
+  const [partnerAccountTick, setPartnerAccountTick] = useState(0);
+  useEffect(() => {
+    const syncAcc = () => setPartnerAccountTick((t) => t + 1);
+    window.addEventListener('sc-partner-account-updated', syncAcc);
+    window.addEventListener('storage', syncAcc);
+    return () => {
+      window.removeEventListener('sc-partner-account-updated', syncAcc);
+      window.removeEventListener('storage', syncAcc);
+    };
+  }, []);
+
   const deliveryPartner = session.partnersByService.delivery;
   const riderId = deliveryPartner?.id || 'rider-ae-101';
   const deliveryAccount = useMemo(
     () => (deliveryPartner?.id ? findPartnerAccountById(deliveryPartner.id) : undefined),
-    [deliveryPartner?.id]
+    [deliveryPartner?.id, partnerAccountTick]
   );
   const riderCountryCode = deliveryPartner?.countryCode || selectedCountry.code || 'AE';
   const riderCountryObj = findCountryByCode(riderCountryCode) || selectedCountry;
@@ -128,6 +156,8 @@ export function DeliveryBoyDashboard({
   );
   const bankingCfg = useMemo(() => getCountryBankingConfig(riderCountryCode), [riderCountryCode]);
   const finance = useServiceFinance();
+  const settlement48hState = useSettlement48hState();
+  const paymentProofs = usePaymentProofs();
   const { panel: adminPanel } = useSuperAdminPanel();
   const { partnerAmount: partnerReferralAmount } = useAdminReferralAmounts();
   const showBankYesNoControl = isBankYesNoEnabledForService(adminPanel, 'delivery');
@@ -215,6 +245,7 @@ export function DeliveryBoyDashboard({
         approvalStatus: 'approved',
       });
     }
+    initDeliveryRealtimeServerSync();
     void hydrateDeliveryStateFromServer();
   }, [deliveryAccount, deliveryPartner, riderCountryCode]);
 
@@ -316,10 +347,53 @@ export function DeliveryBoyDashboard({
   const riderRatingCount = riderProfile.ratingCount ?? 0;
   const isLowRated = riderRatingCount > 0 && riderAvgRating < lowRatingThreshold;
 
+  const rider48hSummary = useMemo(
+    () =>
+      computeSinglePartner48hDueSummary({
+        partnerId: riderId,
+        serviceId: 'delivery',
+        partnerName: riderProfile.name,
+        shopName: riderProfile.name,
+        mobile: riderProfile.mobile,
+        whatsappNumber:
+          deliveryAccount?.whatsappNumber ||
+          deliveryAccount?.registrationProfile?.whatsappNumber ||
+          riderProfile.mobile,
+        countryCode: riderCountryCode,
+        currencyCode: riderCountryObj.currency,
+        city: riderProfile.city,
+        approvalStatus:
+          deliveryAccount?.approvalStatus === 'suspended' ||
+          deliveryAccount?.approvalStatus === 'blocked'
+            ? deliveryAccount.approvalStatus
+            : riderProfile.approvalStatus,
+        rejectReason: deliveryAccount?.rejectReason || riderProfile.blockedReason,
+        finance,
+        deliveryStore,
+        settlementState: settlement48hState,
+        paymentProofs,
+      }),
+    [
+      riderId,
+      riderProfile,
+      deliveryAccount,
+      riderCountryCode,
+      riderCountryObj.currency,
+      finance,
+      deliveryStore,
+      settlement48hState,
+      paymentProofs,
+    ]
+  );
+
   const isBlocked = Boolean(
     wallet.isBlocked ||
       riderProfile.isAutoBlocked ||
       riderProfile.approvalStatus === 'blocked' ||
+      (riderProfile.approvalStatus as string) === 'suspended' ||
+      deliveryAccount?.approvalStatus === 'blocked' ||
+      deliveryAccount?.approvalStatus === 'suspended' ||
+      rider48hSummary.isRestricted ||
       (deliveryStore.settings.cashLimit > 0 && wallet.companyDue >= deliveryStore.settings.cashLimit)
   );
 
@@ -334,6 +408,14 @@ export function DeliveryBoyDashboard({
         ord.stage !== 'cancelled'
     );
   }, [deliveryStore.dispatchOrders, riderId, riderProfile.riderUid]);
+
+  useEffect(() => {
+    const active = Boolean(riderProfile.isOnline && !isBlocked);
+    syncPartnerScreenWakeLock(active);
+    return () => {
+      syncPartnerScreenWakeLock(false);
+    };
+  }, [riderProfile.isOnline, isBlocked]);
 
   // Hydrate delivery orders on mount, visibility resume, and delivery store updates (no 1.5s polling loop)
   useEffect(() => {
@@ -393,12 +475,28 @@ export function DeliveryBoyDashboard({
     return all
       .filter(
         (ord) =>
-          ord.assignedRiderId === riderId ||
-          (Boolean(riderProfile.riderUid) && ord.assignedRiderUid === riderProfile.riderUid) ||
-          (Boolean(currentUid) && ord.assignedRiderUid === currentUid)
+          !isTestDeliveryOrder(ord) &&
+          (ord.assignedRiderId === riderId ||
+            (Boolean(riderProfile.riderUid) && ord.assignedRiderUid === riderProfile.riderUid) ||
+            (Boolean(currentUid) && ord.assignedRiderUid === currentUid))
       )
       .sort((a, b) => Date.parse(b.createdAtIso || '') - Date.parse(a.createdAtIso || ''));
   }, [deliveryStore.dispatchOrders, riderId, riderProfile.riderUid]);
+
+  const riderOrderIds = useMemo(
+    () => riderOrders.map((o) => o.id).filter(Boolean),
+    [riderOrders]
+  );
+  const { totalUnread: riderUnreadChatCount } = useOrderChatUnreadCounts(
+    'delivery',
+    riderId,
+    undefined,
+    {
+      riderIdFilter: riderId,
+      riderNameFilter: riderProfile.name,
+      fallbackOrderIds: riderOrderIds,
+    }
+  );
 
   const openWaitingOrders = useMemo(() => {
     const all = Object.values(deliveryStore.dispatchOrders);
@@ -406,6 +504,7 @@ export function DeliveryBoyDashboard({
     const maxDeliveryKm = getServiceRadiusKm('delivery');
     return all
       .filter((ord) => {
+        if (isTestDeliveryOrder(ord)) return false;
         if (ord.stage !== 'awaiting_store' || ord.assignedRiderId) return false;
         if (!isSameCountry(ord.countryCode, riderCountryCode)) return false;
         if (
@@ -519,7 +618,12 @@ export function DeliveryBoyDashboard({
   );
 
   const riderLedger = useMemo(
-    () => deliveryStore.ledger.filter((e) => e.riderId === riderId),
+    () =>
+      deliveryStore.ledger.filter(
+        (e) =>
+          e.riderId === riderId &&
+          !isTestDeliveryOrder({ orderId: e.orderId, note: e.note })
+      ),
     [deliveryStore.ledger, riderId]
   );
 
@@ -536,7 +640,7 @@ export function DeliveryBoyDashboard({
   const [, setDutyTick] = useState(0);
   useEffect(() => {
     if (!riderProfile.isOnline) return;
-    const t = window.setInterval(() => setDutyTick((n) => n + 1), 15_000);
+    const t = window.setInterval(() => setDutyTick((n) => n + 1), 1000);
     return () => window.clearInterval(t);
   }, [riderProfile.isOnline]);
 
@@ -549,6 +653,7 @@ export function DeliveryBoyDashboard({
 
   const [activeTab, setActiveTab] = useState<RiderBottomTab>('home');
   const [orderSubTab, setOrderSubTab] = useState<RiderOrderSubTab>('new');
+  const [riderHomeSearch, setRiderHomeSearch] = useState('');
   const [ledgerFilter, setLedgerFilter] = useState<
     'all' | 'earning' | 'bonus' | 'fine' | 'cash' | 'paid'
   >('all');
@@ -660,7 +765,6 @@ export function DeliveryBoyDashboard({
     if (lastSoundOfferKeyRef.current !== offerKey) {
       lastSoundOfferKeyRef.current = offerKey;
       setPartnerNotificationsEnabled('delivery', riderId, true);
-      requestPartnerNotificationPermission();
     }
 
     if (initialSec > 0) {
@@ -768,6 +872,9 @@ export function DeliveryBoyDashboard({
         rawServiceId: 'delivery',
         partnerId: riderId,
         partnerName: riderProfile.name,
+        partnerMobile: riderProfile.mobile,
+        partnerEmail: riderProfile.email,
+        partnerIdNumber: riderProfile.idNumber,
         countryCode: riderCountryCode,
         amount: amt,
         destinationType: withdrawMethod === 'Bank' ? 'Bank' : 'Mobile Pay',
@@ -863,6 +970,16 @@ export function DeliveryBoyDashboard({
     if (gpsBusy) return;
     setGpsWarningBanner(null);
     if (!riderProfile.isOnline) {
+      if (isBlocked || rider48hSummary.isRestricted) {
+        onOrderConfirmed(
+          rider48hSummary.restrictReason ||
+            'Account Disabled / Blocked due to unpaid company dues. Please pay company payment & upload receipt to go Online.'
+        );
+        if (rider48hSummary.isRestricted || wallet.companyDue > 0) {
+          setPayModalOpen(true);
+        }
+        return;
+      }
       setGpsBusy(true);
       try {
         const gpsCheck = await captureAndVerifyRiderGps(riderId, 'online');
@@ -886,6 +1003,7 @@ export function DeliveryBoyDashboard({
       }
     } else {
       stopDeliveryOfferRingLoop();
+      syncPartnerScreenWakeLock(false);
       const res = toggleDeliveryRiderOnline(riderId, false);
       if (!res.ok && res.error) {
         onOrderConfirmed(res.error);
@@ -944,13 +1062,10 @@ export function DeliveryBoyDashboard({
         `SOS Alert #${alert.id} sent (${sosReason})! Admin notified with your Live GPS.`
       );
       onOrderConfirmed(`🚨 SOS SENT to Admin (${sosReason})! Calling Emergency Hotline...`);
-      const telClean = (deliveryStore.settings.emergencyPhone || '+97180076278').replace(
-        /[^+\d]/g,
-        ''
-      );
-      if (telClean && typeof window !== 'undefined') {
+      const telHref = buildEmergencyTelHref(deliveryStore.settings.emergencyPhone);
+      if (telHref && typeof window !== 'undefined') {
         try {
-          window.location.href = `tel:${telClean}`;
+          window.location.href = telHref;
         } catch {
           // ignore if tel scheme blocked in sandbox
         }
@@ -1209,14 +1324,12 @@ export function DeliveryBoyDashboard({
       <header className="sticky top-0 z-30 bg-[#050d25] text-white border-b border-slate-800 shadow-md">
         <div className="max-w-4xl mx-auto px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={onBack}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold cursor-pointer shrink-0"
-            >
-              <span className="material-symbols-outlined text-[15px]">arrow_back</span>
-              <span>Back</span>
-            </button>
+            <SubAppMenuButton
+              currentServiceId="delivery"
+              onGoHome={onBack}
+              variant="dark"
+              className="h-8 bg-slate-800 hover:bg-slate-700"
+            />
             <img
               src={riderProfile.photoUrl || deliveryBoyBikeImg}
               alt={riderProfile.name}
@@ -1241,6 +1354,16 @@ export function DeliveryBoyDashboard({
               <div className="text-[10px] text-slate-300 truncate">
                 ID: {riderProfile.idNumber} · {riderProfile.vehicleType}
                 {riderProfile.plateNumber ? ` (${riderProfile.plateNumber})` : ''}
+              </div>
+              <div className="text-[10px] font-mono text-amber-300 truncate">
+                ID Account: {resolvePartnerIdAccountInfo({
+                  partnerId: riderId,
+                  idAccountNumber: riderProfile.idAccountNumber,
+                  idNumber: riderProfile.idNumber,
+                  serviceId: 'delivery',
+                  countryCode: riderCountryObj.code,
+                }).idAccountNumber}{' '}
+                · Partner ID: {riderId}
               </div>
             </div>
           </div>
@@ -1300,6 +1423,15 @@ export function DeliveryBoyDashboard({
       </header>
 
       <main className="max-w-4xl w-full mx-auto px-3 sm:px-4 py-4 pb-24 space-y-4 flex-1">
+        <PartnerSettlement48hWarning
+          summary={rider48hSummary}
+          theme="light"
+          formatMoney={formatPrice}
+          onOpenDeposit={() => setPayModalOpen(true)}
+          onSignOut={onLogout || onBack}
+          onToast={(msg) => onOrderConfirmed(msg)}
+        />
+
         {/* SOS Sent Confirmation Banner */}
         {sosSentBanner && (
           <div className="rounded-xl bg-rose-950 text-white border-2 border-rose-500 p-3 flex flex-wrap items-center justify-between gap-2 text-xs font-bold shadow-md">
@@ -1351,8 +1483,8 @@ export function DeliveryBoyDashboard({
           </div>
         )}
 
-        {/* Auto Block Banner */}
-        {isBlocked && (
+        {/* Auto Block Banner (when not already handled by 48h Disable/Block card) */}
+        {isBlocked && !rider48hSummary.isRestricted && (
           <div className="rounded-xl bg-rose-600 text-white p-3.5 shadow-md border-2 border-rose-800 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-start gap-2.5">
               <span className="material-symbols-outlined text-[24px] shrink-0">block</span>
@@ -1401,6 +1533,84 @@ export function DeliveryBoyDashboard({
             ============================================================ */}
         {activeTab === 'home' && (
           <div className="space-y-4">
+            {/* Compact Rider Home Search Bar */}
+            <div className="relative">
+              <div className="flex items-center gap-2 rounded-xl bg-white border border-slate-200 focus-within:border-[#FF6B35] shadow-xs px-3 h-10">
+                <span className="material-symbols-outlined text-[18px] text-slate-400 shrink-0">
+                  search
+                </span>
+                <input
+                  type="search"
+                  value={riderHomeSearch}
+                  onChange={(e) => setRiderHomeSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setRiderHomeSearch('');
+                  }}
+                  placeholder="Search orders, store, customer, or items..."
+                  className="flex-1 min-w-0 bg-transparent text-xs font-medium text-slate-900 placeholder:text-slate-400 outline-none"
+                />
+                {riderHomeSearch.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setRiderHomeSearch('')}
+                    aria-label="Clear search"
+                    className="w-6 h-6 rounded-full hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">close</span>
+                  </button>
+                )}
+              </div>
+
+              {riderHomeSearch.trim().length > 0 && (() => {
+                const q = riderHomeSearch.trim().toLowerCase();
+                const allSearchable = [
+                  ...openWaitingOrders.map((o) => ({ ord: o, targetSub: 'new' as const, badge: 'New' })),
+                  ...activeOrders.map((o) => ({ ord: o, targetSub: 'active' as const, badge: 'Active' })),
+                  ...completedOrders.map((o) => ({ ord: o, targetSub: 'past' as const, badge: 'Past' })),
+                ].filter(({ ord }) => {
+                  const hay = `${ord.id} ${ord.storeName} ${ord.customerName} ${ord.summary} ${ord.customerAddress}`.toLowerCase();
+                  return hay.includes(q);
+                });
+                return (
+                  <div className="mt-1.5 rounded-xl bg-white border border-slate-200 shadow-lg overflow-hidden max-h-64 overflow-y-auto divide-y divide-slate-100">
+                    {allSearchable.length === 0 ? (
+                      <div className="px-3 py-3 text-center text-xs text-slate-500">
+                        No matching orders found for &ldquo;{riderHomeSearch.trim()}&rdquo;
+                      </div>
+                    ) : (
+                      allSearchable.slice(0, 8).map(({ ord, targetSub, badge }) => (
+                        <button
+                          key={`rh-${targetSub}-${ord.id}`}
+                          type="button"
+                          onClick={() => {
+                            setRiderHomeSearch('');
+                            setActiveTab('orders');
+                            setOrderSubTab(targetSub);
+                          }}
+                          className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-50 cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold text-slate-900 truncate">
+                              #{ord.id} · {ord.storeName} → {ord.customerName}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">{ord.summary}</div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="px-1.5 py-0.5 rounded bg-orange-100 text-orange-800 text-[10px] font-extrabold">
+                              {badge}
+                            </span>
+                            <span className="text-xs font-black text-emerald-700 tabular-nums">
+                              {formatPrice(ord.deliveryCharge)}
+                            </span>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+
             {/* Duty / Shift Live Bar & Safety Actions */}
             <section className="rounded-2xl bg-[#0b1636] text-white p-4 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1491,6 +1701,33 @@ export function DeliveryBoyDashboard({
               </div>
             </section>
 
+            {/* Read-Only Admin Emergency Contact Number (Tap to Call) */}
+            <section className="rounded-2xl bg-rose-50 border border-rose-200 p-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-[20px]">phone_in_talk</span>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wide text-rose-700">
+                    Emergency Contact Number
+                  </div>
+                  <div className="text-base font-black text-rose-950 tabular-nums truncate">
+                    {deliveryStore.settings.emergencyPhone || DEFAULT_DELIVERY_SETTINGS.emergencyPhone}
+                  </div>
+                  <div className="text-[11px] font-medium text-rose-800/80">
+                    Tap to call Admin emergency line directly
+                  </div>
+                </div>
+              </div>
+              <a
+                href={buildEmergencyTelHref(deliveryStore.settings.emergencyPhone)}
+                className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white text-xs font-black inline-flex items-center gap-1.5 shadow-sm shrink-0"
+              >
+                <span className="material-symbols-outlined text-[16px]">call</span>
+                <span>Emergency Call</span>
+              </a>
+            </section>
+
             {/* Quick Summary Wallet Cards on Home */}
             <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-sm">
@@ -1501,7 +1738,7 @@ export function DeliveryBoyDashboard({
                   <span className="material-symbols-outlined text-amber-600 text-[20px]">payments</span>
                 </div>
                 <div className="text-xl font-black text-slate-950 mt-1">
-                  {formatPrice(wallet.cashInHand)}
+                  {balanceVisibility.showPartnerBalance ? formatPrice(wallet.cashInHand) : 'Hidden'}
                 </div>
                 <div className="text-[11px] font-medium text-slate-600 mt-0.5">
                   Collected from Customer
@@ -1518,34 +1755,63 @@ export function DeliveryBoyDashboard({
                   </span>
                 </div>
                 <div className="text-xl font-black text-emerald-950 mt-1">
-                  {formatPrice(wallet.myEarning + (wallet.totalBonus || 0))}
+                  {balanceVisibility.showPartnerBalance
+                    ? formatPrice(wallet.myEarning + (wallet.totalBonus || 0))
+                    : 'Hidden'}
                 </div>
-                <div className="text-[11px] font-medium text-emerald-800 mt-0.5">
-                  Orders: {formatPrice(wallet.myEarning)} · Bonus: {formatPrice(wallet.totalBonus || 0)}
-                </div>
+                {balanceVisibility.showPartnerBalance && (
+                  <div className="text-[11px] font-medium text-emerald-800 mt-0.5">
+                    Orders: {formatPrice(wallet.myEarning)} · Bonus: {formatPrice(wallet.totalBonus || 0)}
+                  </div>
+                )}
               </div>
 
-              <div className="rounded-2xl bg-rose-50 border-2 border-rose-400 p-3.5 shadow-sm">
+              <div
+                className={`rounded-2xl border-2 p-3.5 shadow-sm ${
+                  wallet.companyDue > 0
+                    ? 'bg-rose-50 border-rose-400'
+                    : 'bg-emerald-50 border-emerald-300'
+                }`}
+              >
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-black uppercase tracking-wide text-rose-700">
+                  <span
+                    className={`text-[11px] font-black uppercase tracking-wide ${
+                      wallet.companyDue > 0 ? 'text-rose-700' : 'text-emerald-800'
+                    }`}
+                  >
                     Company Due / To Pay
                   </span>
-                  <span className="material-symbols-outlined text-rose-600 text-[20px]">warning</span>
-                </div>
-                <div className="text-xl font-black text-rose-700 mt-1">
-                  {wallet.companyDue > 0 ? `-${formatPrice(wallet.companyDue)}` : formatPrice(0)}
-                </div>
-                {wallet.companyDue > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => setPayModalOpen(true)}
-                    className="mt-2 w-full py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
+                  <span
+                    className={`material-symbols-outlined text-[20px] ${
+                      wallet.companyDue > 0 ? 'text-rose-600' : 'text-emerald-600'
+                    }`}
                   >
-                    Pay to Company
-                  </button>
-                ) : (
-                  <div className="text-[11px] font-bold text-rose-800 mt-0.5">Account Clear</div>
-                )}
+                    {wallet.companyDue > 0 ? 'warning' : 'check_circle'}
+                  </span>
+                </div>
+                <div
+                  className={`text-xl font-black mt-1 ${
+                    wallet.companyDue > 0 ? 'text-rose-700' : 'text-emerald-900'
+                  }`}
+                >
+                  {!balanceVisibility.showCompanyBalance
+                    ? 'Hidden'
+                    : wallet.companyDue > 0
+                      ? `-${formatPrice(wallet.companyDue)}`
+                      : formatPrice(0)}
+                </div>
+                {balanceVisibility.showCompanyBalance &&
+                  (wallet.companyDue > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setPayModalOpen(true)}
+                      className="mt-2 w-full py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
+                    >
+                      Pay to Company
+                    </button>
+                  ) : (
+                    <div className="text-[11px] font-bold text-emerald-700 mt-0.5">Account Clear</div>
+                  ))}
               </div>
             </section>
 
@@ -1966,7 +2232,7 @@ export function DeliveryBoyDashboard({
                             {ord.summary} · {ord.customerAddress}
                           </div>
                           <div className="font-extrabold text-emerald-700">
-                            Your Earning: +{formatPrice(earn)} · {ord.paymentMethod}
+                            Collect from Customer: {formatPrice(ord.orderTotal)} · Delivery Fee: +{formatPrice(earn)} · {ord.paymentMethod}
                           </div>
                         </div>
                         <div className="grid grid-cols-2 gap-2.5">
@@ -1975,6 +2241,14 @@ export function DeliveryBoyDashboard({
                             onClick={() => {
                               const key = `${ord.id}:${ord.offeredRiderId || ''}:${ord.offerExpiresAtIso || ''}`;
                               silenceDeliveryOfferRing([key, ord.id]);
+                              if (isBlocked || rider48hSummary.isRestricted) {
+                                onOrderConfirmed(
+                                  rider48hSummary.restrictReason ||
+                                    'Account Disabled / Blocked due to unpaid company dues. Pay company payment first to accept orders.'
+                                );
+                                setPayModalOpen(true);
+                                return;
+                              }
                               const res = respondToDeliveryOffer(ord.id, riderId, 'accept');
                               if (!res.ok) {
                                 onOrderConfirmed(res.error || 'Could not accept order.');
@@ -2124,11 +2398,11 @@ export function DeliveryBoyDashboard({
                             <span className="font-bold text-slate-900">{ord.summary}</span>
                           </div>
                           <div className="flex items-center gap-3 font-black">
-                            <span className="text-slate-900">
-                              Order Total: {formatPrice(ord.orderTotal)}
+                            <span className="text-emerald-800">
+                              Collect from Customer: {formatPrice(ord.orderTotal)}
                             </span>
-                            <span className="text-emerald-700">
-                              My Earning: {formatPrice(riderEarn)}
+                            <span className="text-slate-700">
+                              Delivery Fee: {formatPrice(riderEarn)}
                             </span>
                           </div>
                         </div>
@@ -2150,8 +2424,8 @@ export function DeliveryBoyDashboard({
                             }}
                             className="px-3 py-2 rounded-xl bg-[#FF6B35]/15 hover:bg-[#FF6B35]/25 text-[#c2410c] border border-[#FF6B35]/30 text-xs font-black inline-flex items-center gap-1 cursor-pointer"
                           >
-                            <span className="material-symbols-outlined text-[15px]">groups</span>
-                            <span>Group Chat</span>
+                            <span className="material-symbols-outlined text-[15px]">chat</span>
+                            <span>Chat</span>
                           </button>
                           <button
                             type="button"
@@ -2302,7 +2576,7 @@ export function DeliveryBoyDashboard({
                             className="px-2.5 py-1 rounded-lg bg-[#FF6B35]/15 hover:bg-[#FF6B35]/25 text-[#c2410c] text-[10px] font-black inline-flex items-center gap-1 cursor-pointer"
                           >
                             <span className="material-symbols-outlined text-[13px]">forum</span>
-                            <span>Group Chat</span>
+                            <span>Chat</span>
                           </button>
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
@@ -2381,6 +2655,7 @@ export function DeliveryBoyDashboard({
                 partnerName: o.storeName,
                 riderId: o.assignedRiderId || riderId,
                 riderName: o.assignedRiderName || riderProfile.name,
+                riderPhoto: riderProfile.photoUrl || undefined,
                 riderMobile: o.assignedRiderMobile || riderProfile.mobile,
                 orderSummary: o.summary,
                 orderStatus:
@@ -2394,8 +2669,8 @@ export function DeliveryBoyDashboard({
                 countryCode: o.countryCode,
                 createdAtIso: o.createdAtIso,
               }))}
-              emptyTitle="No Order Group Chats Yet"
-              emptySubtitle="Accept an order to automatically start the 3-way Group Chat with Customer and Restaurant/Store Partner."
+              emptyTitle="No Messages Yet"
+              emptySubtitle="Accept an order to start a 1-to-1 chat for that order."
             />
           </div>
         )}
@@ -2405,6 +2680,28 @@ export function DeliveryBoyDashboard({
             ============================================================ */}
         {activeTab === 'wallet' && (
           <div className="space-y-4">
+            <PartnerIdAccountCard
+              account={{
+                partnerId: riderId,
+                idAccountNumber: riderProfile.idAccountNumber,
+                idNumber: riderProfile.idNumber,
+                serviceId: 'delivery',
+                countryCode: riderCountryObj.code,
+                partnerName: riderProfile.name,
+                mobile: riderProfile.mobile,
+                email: riderProfile.email,
+              }}
+              walletBalanceLabel={
+                balanceVisibility.showPartnerBalance ? formatPrice(availableToWithdraw) : undefined
+              }
+              pendingDueLabel={
+                balanceVisibility.showCompanyBalance
+                  ? formatPrice(Math.max(0, Number(wallet.companyDue) || 0))
+                  : undefined
+              }
+              approvalStatusLabel={riderProfile.approvalStatus}
+              onNotify={onOrderConfirmed}
+            />
             {/* Last Cash Collection Summary Banner */}
             {cashSummaryBanner && (
               <div className="rounded-xl bg-slate-900 text-white p-3.5 border border-slate-700 space-y-2 shadow-sm">
@@ -2430,36 +2727,141 @@ export function DeliveryBoyDashboard({
                   <div className="rounded-lg bg-emerald-950/70 border border-emerald-700 p-2">
                     <div className="text-[10px] text-emerald-300">My Earning</div>
                     <div className="text-sm font-black text-emerald-300">
-                      {formatPrice(cashSummaryBanner.riderEarning)}
+                      {balanceVisibility.showPartnerBalance
+                        ? formatPrice(cashSummaryBanner.riderEarning)
+                        : 'Hidden'}
                     </div>
                   </div>
                   <div className="rounded-lg bg-rose-950/80 border border-rose-600 p-2">
                     <div className="text-[10px] text-rose-200">Company Due</div>
                     <div className="text-sm font-black text-rose-300">
-                      {formatPrice(cashSummaryBanner.companyDueAdded)}
+                      {balanceVisibility.showCompanyBalance
+                        ? formatPrice(cashSummaryBanner.companyDueAdded)
+                        : 'Hidden'}
                     </div>
                   </div>
                 </div>
               </div>
             )}
 
-            {/* Unified Combined Balance (All Payment Methods) */}
-            {balanceVisibility.showPartnerBalance && (
-              <div className="rounded-2xl bg-emerald-50 border border-emerald-300 p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
-                <div className="text-xl sm:text-2xl font-black text-emerald-900 tabular-nums">
-                  Your Balance: {formatPrice(availableToWithdraw)}
-                </div>
-                {wallet.companyDue > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setPayModalOpen(true)}
-                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
-                  >
-                    Pay to Company
-                  </button>
-                )}
-              </div>
-            )}
+            {/* Wallet Top: Total Balance / Company Share Pending / Your Earning */}
+            {(balanceVisibility.showPartnerBalance || balanceVisibility.showCompanyBalance) && (() => {
+              const companySharePending = Math.max(0, Math.round((Number(wallet.companyDue) || 0) * 100) / 100);
+              const yourEarning = availableToWithdraw;
+              const totalBalance = Math.round((yourEarning + companySharePending) * 100) / 100;
+              const deliveredLedgerOrders = riderOrders.filter(
+                (o) => o.stage === 'delivered' && !isTestDeliveryOrder(o)
+              );
+              return (
+                <>
+                  <div className="rounded-2xl bg-slate-900 text-white p-4 shadow-sm space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {balanceVisibility.showPartnerBalance && (
+                        <div className="rounded-xl bg-white/10 border border-white/15 p-3">
+                          <div className="text-[11px] font-bold text-slate-300">Total Balance:</div>
+                          <div className="text-lg sm:text-xl font-black text-white tabular-nums mt-0.5">
+                            {formatPrice(totalBalance)}
+                          </div>
+                        </div>
+                      )}
+                      {balanceVisibility.showCompanyBalance && (
+                        <div
+                          className={`rounded-xl border p-3 ${
+                            companySharePending > 0
+                              ? 'bg-rose-500/20 border-rose-400/50'
+                              : 'bg-white/5 border-white/15'
+                          }`}
+                        >
+                          <div className="text-[11px] font-bold text-slate-200">
+                            Company Share Pending:
+                          </div>
+                          <div
+                            className={`text-lg sm:text-xl font-black tabular-nums mt-0.5 ${
+                              companySharePending > 0 ? 'text-rose-300' : 'text-emerald-300'
+                            }`}
+                          >
+                            {formatPrice(companySharePending)}
+                          </div>
+                        </div>
+                      )}
+                      {balanceVisibility.showPartnerBalance && (
+                        <div className="rounded-xl bg-emerald-500/20 border border-emerald-400/50 p-3">
+                          <div className="text-[11px] font-bold text-emerald-200">Your Earning:</div>
+                          <div className="text-lg sm:text-xl font-black text-emerald-300 tabular-nums mt-0.5">
+                            {formatPrice(yourEarning)}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    {balanceVisibility.showCompanyBalance && companySharePending > 0 && (
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setPayModalOpen(true)}
+                          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer"
+                        >
+                          Pay Company Share Pending
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 3-Line Wallet Order Ledger */}
+                  <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <div className="text-xs font-black uppercase text-slate-700">
+                        Wallet Order Ledger ({deliveredLedgerOrders.length})
+                      </div>
+                      <span className="text-[11px] font-bold text-emerald-700">
+                        Received first → Company Commission deducted
+                      </span>
+                    </div>
+                    {deliveredLedgerOrders.length === 0 ? (
+                      <div className="text-xs text-slate-500 py-2">
+                        No delivered orders yet.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {deliveredLedgerOrders.map((ord) => {
+                          const totalReceived = Number(ord.orderTotal) || 0;
+                          const netEarn =
+                            Number(ord.riderEarningAmount ?? ord.deliveryCharge ?? 0) || 0;
+                          const companyComm = Math.max(
+                            0,
+                            Math.round((totalReceived - netEarn) * 100) / 100
+                          );
+                          return (
+                            <div
+                              key={`rider-ord-ledger-${ord.id}`}
+                              className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs space-y-1 tabular-nums"
+                            >
+                              <div className="flex items-center justify-between font-bold text-slate-900">
+                                <span>
+                                  #{ord.id} · {ord.customerName} ({ord.paymentMethod})
+                                </span>
+                                <span className="text-[11px] text-slate-500">{ord.createdAt}</span>
+                              </div>
+                              <div className="flex items-center justify-between font-bold text-emerald-700">
+                                <span>Total Received:</span>
+                                <span>+ {formatPrice(totalReceived)}</span>
+                              </div>
+                              <div className="flex items-center justify-between font-bold text-rose-600">
+                                <span>Company Commission:</span>
+                                <span>- {formatPrice(companyComm)}</span>
+                              </div>
+                              <div className="flex items-center justify-between font-extrabold text-slate-950 border-t border-slate-200 pt-1">
+                                <span>Your Net Earning:</span>
+                                <span>{formatPrice(netEarn)}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
 
             {/* 3 Ways to Pay Company Due */}
             <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-3">
@@ -2469,7 +2871,12 @@ export function DeliveryBoyDashboard({
                     3 Ways to Pay Company Due
                   </div>
                   <div className="text-xs text-slate-600">
-                    Current Due: <strong className="text-rose-700">{formatPrice(wallet.companyDue)}</strong>
+                    Current Due:{' '}
+                    <strong className="text-rose-700">
+                      {balanceVisibility.showCompanyBalance
+                        ? formatPrice(wallet.companyDue)
+                        : 'Hidden'}
+                    </strong>
                   </div>
                 </div>
                 <button
@@ -2730,6 +3137,53 @@ export function DeliveryBoyDashboard({
             ============================================================ */}
         {activeTab === 'profile' && (
           <div className="space-y-4">
+            <PartnerIdAccountCard
+              account={{
+                partnerId: riderId,
+                idAccountNumber: riderProfile.idAccountNumber,
+                idNumber: riderProfile.idNumber,
+                serviceId: 'delivery',
+                countryCode: riderCountryObj.code,
+                partnerName: riderProfile.name,
+                mobile: riderProfile.mobile,
+                email: riderProfile.email,
+              }}
+              walletBalanceLabel={
+                balanceVisibility.showPartnerBalance ? formatPrice(availableToWithdraw) : undefined
+              }
+              pendingDueLabel={
+                balanceVisibility.showCompanyBalance
+                  ? formatPrice(Math.max(0, Number(wallet.companyDue) || 0))
+                  : undefined
+              }
+              approvalStatusLabel={riderProfile.approvalStatus}
+              onNotify={onOrderConfirmed}
+            />
+            {/* WhatsApp Number Input Box (Auto Order Alerts - Profile Only) */}
+            <PartnerWhatsAppAlertCard
+              key={auth.currentUser?.uid || riderId}
+              partnerId={riderId}
+              serviceId="delivery"
+              partnerName={riderProfile.name}
+              partnerMobile={riderProfile.mobile}
+              countryCode={riderCountryCode}
+              city={riderProfile.city}
+              area={riderProfile.area}
+              specialty={riderProfile.vehicleType}
+              vehicleType={riderProfile.vehicleType}
+              isOnline={riderProfile.isOnline && !isBlocked}
+              approvalStatus={
+                rider48hSummary.isRestricted || isBlocked
+                  ? 'suspended'
+                  : riderProfile.approvalStatus === 'pending'
+                    ? 'pending'
+                    : 'approved'
+              }
+              variant="light"
+              onSaved={(wa) => {
+                onOrderConfirmed(`WhatsApp number ${wa} saved for automatic delivery alerts.`);
+              }}
+            />
             {/* Profile Hero Card + Online/Offline Toggle */}
             <section className="rounded-2xl bg-white border border-slate-200 p-4 shadow-sm space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -3132,7 +3586,10 @@ export function DeliveryBoyDashboard({
                     <span>Mobile Payment Account Details</span>
                   </div>
                   <div className="text-[11px] text-slate-600 mt-0.5">
-                    {bankingCfg.mobileAccounts.join(' · ')}
+                    {bankingCfg.mobileAccounts
+                      .map((m) => (typeof m === 'string' ? m : m?.name || ''))
+                      .filter(Boolean)
+                      .join(' · ')}
                   </div>
                 </div>
                 {profileMobilePayNumber.trim() && (
@@ -3494,6 +3951,28 @@ export function DeliveryBoyDashboard({
                   </button>
                 </div>
               </div>
+              <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="material-symbols-outlined text-[18px] text-rose-600 shrink-0">
+                    phone_in_talk
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-extrabold uppercase tracking-wide text-rose-700">
+                      Emergency Contact Number (View Only)
+                    </div>
+                    <div className="text-sm font-black text-rose-950 tabular-nums truncate">
+                      {deliveryStore.settings.emergencyPhone || DEFAULT_DELIVERY_SETTINGS.emergencyPhone}
+                    </div>
+                  </div>
+                </div>
+                <a
+                  href={buildEmergencyTelHref(deliveryStore.settings.emergencyPhone)}
+                  className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-black inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <span className="material-symbols-outlined text-[15px]">call</span>
+                  <span>Call Now</span>
+                </a>
+              </div>
               {riderAccidents.length > 0 && (
                 <div className="space-y-2">
                   {riderAccidents.slice(0, 5).map((rep) => (
@@ -3586,6 +4065,11 @@ export function DeliveryBoyDashboard({
                   {item.id === 'orders' && newCount > 0 && (
                     <span className="absolute -top-1.5 -right-3 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-black flex items-center justify-center leading-none tabular-nums shadow border border-white">
                       {newCount > 99 ? '99+' : newCount}
+                    </span>
+                  )}
+                  {item.id === 'chat' && riderUnreadChatCount > 0 && (
+                    <span className="absolute -top-1.5 -right-3 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-black flex items-center justify-center leading-none tabular-nums shadow border border-white">
+                      {riderUnreadChatCount > 99 ? '99+' : riderUnreadChatCount}
                     </span>
                   )}
                 </div>
@@ -3739,6 +4223,14 @@ export function DeliveryBoyDashboard({
                     setDismissedPopupOfferKeys((prev) =>
                       prev.includes(key) ? prev : [...prev, key]
                     );
+                    if (isBlocked || rider48hSummary.isRestricted) {
+                      onOrderConfirmed(
+                        rider48hSummary.restrictReason ||
+                          'Account Disabled / Blocked due to unpaid company dues. Pay company payment first to accept orders.'
+                      );
+                      setPayModalOpen(true);
+                      return;
+                    }
                     const res = respondToDeliveryOffer(incomingOfferOrder.id, riderId, 'accept');
                     if (!res.ok) {
                       onOrderConfirmed(res.error || 'Could not accept order.');
@@ -3782,8 +4274,8 @@ export function DeliveryBoyDashboard({
               <p className="text-slate-700 font-semibold">
                 Your Live GPS Location, Name, ID &amp; Mobile will immediately alert Admin with sound
                 and place an emergency call to{' '}
-                <strong className="text-rose-700">
-                  {deliveryStore.settings.emergencyPhone}
+                <strong className="text-rose-700 tabular-nums">
+                  {deliveryStore.settings.emergencyPhone || DEFAULT_DELIVERY_SETTINGS.emergencyPhone}
                 </strong>
                 .
               </p>
@@ -3833,10 +4325,7 @@ export function DeliveryBoyDashboard({
 
               <div className="flex flex-wrap gap-2 pt-1">
                 <a
-                  href={`tel:${(deliveryStore.settings.emergencyPhone || '+97180076278').replace(
-                    /[^+\d]/g,
-                    ''
-                  )}`}
+                  href={buildEmergencyTelHref(deliveryStore.settings.emergencyPhone)}
                   className="px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-black text-white font-extrabold inline-flex items-center gap-1.5"
                 >
                   <span className="material-symbols-outlined text-[16px]">call</span>

@@ -397,7 +397,7 @@ export const CustomerAssignedRiderCard: React.FC<CustomerAssignedRiderCardProps>
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-bold shrink-0"
             >
               <span className="material-symbols-outlined text-[13px]">chat</span>
-              <span>Group Chat</span>
+              <span>Chat</span>
             </button>
           )}
         </div>

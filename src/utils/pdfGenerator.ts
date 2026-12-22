@@ -281,7 +281,27 @@ export async function generateServiceBillPdf(
   doc.text(formatMoney(bill.totalAmount, cc), 192, ty + 2, { align: 'right' });
   ty += 8;
 
-  if (viewerRole === 'admin' && typeof bill.partnerEarningAmount === 'number') {
+  if (viewerRole === 'partner' && typeof bill.partnerEarningAmount === 'number') {
+    const isCompletedBill =
+      (bill.status || '').toLowerCase().includes('completed') ||
+      bill.payoutStatus === 'Paid to Bank' ||
+      bill.payoutStatus === 'In Partner Wallet' ||
+      bill.payoutStatus === 'Cash Udhaar Recorded';
+    const commAmt =
+      bill.adminCommissionAmount ??
+      Math.max(0, Math.round((bill.totalAmount - bill.partnerEarningAmount) * 100) / 100);
+    const netAmt = Math.max(0, Math.round((bill.totalAmount - commAmt) * 100) / 100);
+    doc.setFontSize(9);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(15, 23, 42);
+    doc.text(
+      isCompletedBill
+        ? `Total Received: +${formatMoney(bill.totalAmount, cc)}  |  Company Commission: -${formatMoney(commAmt, cc)}  |  Your Net Earning: ${formatMoney(netAmt, cc)}`
+        : `Collect from Customer: ${formatMoney(bill.totalAmount, cc)}`,
+      18,
+      ty + 2
+    );
+  } else if (viewerRole === 'admin' && typeof bill.partnerEarningAmount === 'number') {
     doc.setFontSize(9);
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(15, 23, 42);
@@ -295,16 +315,12 @@ export async function generateServiceBillPdf(
     );
   }
 
-  if (bill.deliveryOtp || bill.payoutStatus) {
+  if (bill.payoutStatus) {
     y += totalsBoxH + 8;
     doc.setFontSize(9);
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(71, 85, 105);
-    const metaParts = [
-      bill.deliveryOtp ? `Verification OTP: ${bill.deliveryOtp}` : '',
-      bill.payoutStatus ? `Settlement Status: ${bill.payoutStatus}` : '',
-    ].filter(Boolean);
-    doc.text(metaParts.join('   •   '), 14, y);
+    doc.text(`Settlement Status: ${bill.payoutStatus}`, 14, y);
   }
 
   // Footer
@@ -429,14 +445,28 @@ export async function generateOrderInvoicePdf(
     doc.text(`Total Paid (${order.paymentLabel})`, 18, y);
     doc.text(formatMoney(order.totalAmount, countryCode), 190, y, { align: 'right' });
   } else if (viewerRole === 'driver') {
-    doc.setFont('helvetica', 'normal');
-    doc.text(`You Received ${formatMoney(order.driverNet, countryCode)} for this Order`, 18, y);
-    y += 8;
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11.5);
-    doc.setTextColor(16, 185, 129);
-    doc.text('Amount Received', 18, y);
-    doc.text(formatMoney(order.driverNet, countryCode), 190, y, { align: 'right' });
+    if (order.status === 'completed') {
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(16, 185, 129);
+      doc.text('Total Received', 18, y);
+      doc.text(`+ ${formatMoney(order.totalAmount, countryCode)}`, 190, y, { align: 'right' });
+      y += 7;
+      doc.setTextColor(225, 29, 72);
+      doc.text('Company Commission', 18, y);
+      doc.text(`- ${formatMoney(order.adminCommission, countryCode)}`, 190, y, { align: 'right' });
+      y += 8;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text('Your Net Earning', 18, y);
+      doc.text(formatMoney(order.driverNet, countryCode), 190, y, { align: 'right' });
+    } else {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(11.5);
+      doc.setTextColor(16, 185, 129);
+      doc.text('Collect from Customer', 18, y);
+      doc.text(formatMoney(order.totalAmount, countryCode), 190, y, { align: 'right' });
+    }
   } else {
     const vatLabelPct = order.vatPct ?? 5;
     doc.setFont('helvetica', 'normal');

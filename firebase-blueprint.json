@@ -55,8 +55,13 @@
         },
         "role": {
           "type": "string",
-          "enum": ["customer", "driver", "admin"],
+          "enum": ["customer", "partner", "driver", "admin"],
           "description": "Selected portal role"
+        },
+        "serviceId": {
+          "type": "string",
+          "description": "Normalized partner service category (e.g. drive, taxi, delivery, eats, mart, homeservices, spa, marketplace)",
+          "maxLength": 32
         },
         "status": {
           "type": "string",
@@ -75,6 +80,15 @@
         "documents": {
           "type": "object",
           "description": "Optional KYC document photo URLs keyed by slot name (profile_photo, emirates_id_front, emirates_id_back, passport_photo, driving_license_or_visa, live_selfie)"
+        },
+        "isOnline": {
+          "type": "boolean",
+          "description": "Live online/offline presence flag updated on login and logout"
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last authenticated login timestamp"
         },
         "createdAt": {
           "type": "string",
@@ -132,6 +146,17 @@
           "description": "Assigned partner display name",
           "maxLength": 80
         },
+        "providerId": {
+          "type": "string",
+          "description": "Exact Document ID from Firestore partners collection for assigned partner",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "providerName": {
+          "type": "string",
+          "description": "Display name of assigned provider",
+          "maxLength": 80
+        },
         "serviceId": {
           "type": "string",
           "enum": ["mart", "eats", "marketplace", "drive", "homeservices", "spa", "taxi", "delivery"],
@@ -164,7 +189,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["pending", "accepted", "in_progress", "completed", "cancelled"],
+          "enum": ["pending", "accepted", "on-the-way", "in_progress", "completed", "cancelled"],
           "description": "Real-time booking lifecycle status"
         },
         "address": {
@@ -338,6 +363,25 @@
           "description": "Delivery dispatch stage",
           "maxLength": 40
         },
+        "acceptedBy": {
+          "type": "string",
+          "description": "Partner ID or UID who permanently accepted the order",
+          "maxLength": 128
+        },
+        "assignedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when order was accepted and assigned to partner"
+        },
+        "passedBy": {
+          "type": "array",
+          "description": "List of partner IDs/UIDs who permanently passed this booking"
+        },
+        "passedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when a partner last passed this booking"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -423,6 +467,11 @@
           "type": "string",
           "description": "Registered partner vehicle type for strict ride/delivery matching",
           "maxLength": 48
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "description": "Partner WhatsApp number in international format for automatic new order alerts",
+          "maxLength": 32
         },
         "isOnline": {
           "type": "boolean",
@@ -1111,6 +1160,199 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "riderId", "riderUid", "orderIds", "status", "totalDistanceKm", "estimatedMinutes", "totalRiderEarning", "updatedAt"]
+    },
+    "CloudOrder": {
+      "title": "CloudOrder",
+      "description": "Cross-device cloud-synced Customer & Partner Orders, Requests, and Withdrawals readable live by Admin Panel.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userRole": {
+          "type": "string",
+          "enum": ["customer", "partner", "driver", "admin"]
+        },
+        "orderType": {
+          "type": "string",
+          "enum": ["order", "request", "withdrawal"]
+        },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "userMobile": { "type": "string", "maxLength": 32 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "amount": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "accepted",
+            "on-the-way",
+            "in_progress",
+            "completed",
+            "cancelled",
+            "Pending",
+            "Accepted",
+            "Approved",
+            "Paid",
+            "Partially Paid",
+            "Paid to Bank",
+            "Rejected"
+          ]
+        },
+        "time": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "serviceId": { "type": "string", "maxLength": 32 },
+        "rawServiceId": { "type": "string", "maxLength": 32 },
+        "serviceName": { "type": "string", "maxLength": 120 },
+        "summary": { "type": "string", "maxLength": 240 },
+        "countryCode": { "type": "string", "maxLength": 8 },
+        "orderCountry": { "type": "string", "maxLength": 80 },
+        "orderCity": { "type": "string", "maxLength": 64 },
+        "customerAddress": { "type": "string", "maxLength": 240 },
+        "paymentMethod": { "type": "string", "maxLength": 48 },
+        "collectedPaymentType": { "type": "string", "enum": ["CASH", "CARD", "ONLINE"] },
+        "paymentClearStatus": { "type": "string", "enum": ["Pending", "Pending Cash Settlement", "On Hold", "Clear", "Refunded"] },
+        "flowStageIndex": { "type": "integer" },
+        "flowStageLabel": { "type": "string", "maxLength": 64 },
+        "partnerId": { "type": "string", "maxLength": 128 },
+        "partnerUid": { "type": "string", "maxLength": 128 },
+        "partnerName": { "type": "string", "maxLength": 120 },
+        "providerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "vehicleType": { "type": "string", "maxLength": 48 },
+        "vehicleLabel": { "type": "string", "maxLength": 64 },
+        "plateNumber": { "type": "string", "maxLength": 32 },
+        "category": { "type": "string", "maxLength": 80 },
+        "fulfillmentType": { "type": "string", "maxLength": 32 },
+        "deliveryCharge": { "type": "number" },
+        "distanceKm": { "type": "number" },
+        "customerLat": { "type": "number" },
+        "customerLng": { "type": "number" },
+        "commissionPct": { "type": "number" },
+        "payoutStatus": { "type": "string", "maxLength": 48 },
+        "withdrawScope": {
+          "type": "string",
+          "enum": [
+            "customer_wallet",
+            "taxi_referral",
+            "partner_payout",
+            "smartdrive_withdraw",
+            "smartdrive_mobile_send"
+          ]
+        },
+        "destinationType": { "type": "string", "maxLength": 32 },
+        "providerName": { "type": "string", "maxLength": 64 },
+        "accountDetail": { "type": "string", "maxLength": 160 },
+        "referralCode": { "type": "string", "maxLength": 32 },
+        "paidAmount": { "type": "number" },
+        "remainingAmount": { "type": "number" },
+        "adminNote": { "type": "string", "maxLength": 240 },
+        "cancelledBy": { "type": "string", "enum": ["customer", "partner", "admin"] },
+        "cancelReason": { "type": "string", "maxLength": 160 },
+        "acceptedBy": { "type": "string", "maxLength": 128 },
+        "assignedAt": { "type": "string", "format": "date-time" },
+        "passedBy": { "type": "array", "description": "Up to 100 partner IDs/UIDs who permanently passed this order" },
+        "passedAt": { "type": "string", "format": "date-time" },
+        "createdAtIso": { "type": "string", "maxLength": 48 },
+        "updatedAtIso": { "type": "string", "maxLength": 48 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderId",
+        "userUid",
+        "userRole",
+        "orderType",
+        "userName",
+        "userMobile",
+        "amount",
+        "status",
+        "time",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ServiceConfig": {
+      "title": "ServiceConfig",
+      "description": "Global Admin service settings synced live across Customer booking and Partner dispatch via settings/serviceConfig.",
+      "type": "object",
+      "properties": {
+        "maxServiceRadiusKm": { "type": "number", "description": "Global Admin KM service range (default 100)" },
+        "serviceRadiusKm": { "type": "object", "description": "Per-service KM map synchronized with global Admin setting" },
+        "updatedAtIso": { "type": "string", "maxLength": 48 },
+        "updatedBy": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["maxServiceRadiusKm", "updatedAt"]
+    },
+    "HomeServiceCatalogItem": {
+      "title": "HomeServiceCatalogItem",
+      "description": "Live Admin-managed Home Service catalog record (edit name/AED price/description/photo, add new, hide/delete, reorder) synced across all customers without app update.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderIndex": { "type": "number" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "bookingKey": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceCategory": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "priceAed": { "type": "number" },
+        "priceUnitLabel": { "type": "string", "maxLength": 80 },
+        "commissionPct": { "type": "number" },
+        "details": { "type": "string", "maxLength": 1000 },
+        "imageUrl": { "type": "string", "maxLength": 250000 },
+        "isHidden": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "isDefault": { "type": "boolean" },
+        "isCustom": { "type": "boolean" },
+        "updatedAtIso": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderIndex", "name", "bookingKey", "serviceCategory", "priceAed", "commissionPct", "details", "imageUrl", "isHidden", "isDeleted", "updatedAt"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Payment IN/OUT settlement record auto-created when an order completes, tracking totalAmount, partnerShare, adminShare, method, and status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "partnerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "partnerId": { "type": "string", "maxLength": 128 },
+        "totalAmount": { "type": "number" },
+        "partnerShare": { "type": "number" },
+        "adminShare": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["Cash", "Card", "Online"] },
+        "paymentStatus": { "type": "string", "enum": ["paid", "pending"] },
+        "date": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "currency": { "type": "string", "maxLength": 16 },
+        "serviceId": { "type": "string", "maxLength": 32 },
+        "createdByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "orderId",
+        "customerName",
+        "partnerName",
+        "totalAmount",
+        "partnerShare",
+        "adminShare",
+        "paymentMethod",
+        "paymentStatus",
+        "date",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1118,13 +1360,25 @@
       "schema": {
         "$ref": "#/entities/UserAuthProfile"
       },
-      "description": "Owner-only authenticated user metadata synced after real Firebase Phone OTP or Google sign-in."
+      "description": "Customer and Partner user profiles (name, mobileNumber, role, email, isOnline, createdAt) stored per Firebase UID, readable by owner and Admin."
+    },
+    "/orders/{orderId}": {
+      "schema": {
+        "$ref": "#/entities/CloudOrder"
+      },
+      "description": "Cross-device Customer & Partner orders, service requests, and withdrawal requests synced live with Admin Panel and Partner Live Grab Queue."
+    },
+    "/payments/{paymentId}": {
+      "schema": {
+        "$ref": "#/entities/PaymentRecord"
+      },
+      "description": "Completed order payment IN (from customer) and payment OUT (partnerShare / adminShare) records for Owner Admin Dashboard."
     },
     "/bookings/{bookingId}": {
       "schema": {
         "$ref": "#/entities/Booking"
       },
-      "description": "Primary real-time cross-device bookings collection listened to by Partner App via onSnapshot(where partnerId == loggedInPartnerId AND status == 'pending')."
+      "description": "Primary real-time cross-device bookings collection streamed automatically to Partner App via bounded onSnapshot(where status == 'pending') and UID-scoped listeners."
     },
     "/partners/{partnerId}": {
       "schema": {
@@ -1148,7 +1402,7 @@
       "schema": {
         "$ref": "#/entities/PartnerRegistration"
       },
-      "description": "Partner account creation requests synced for Admin Accept, Reject, or Cancel review."
+      "description": "Partner account profiles synced for Admin Panel viewing and management."
     },
     "/delivery_settings/{settingId}": {
       "schema": {
@@ -1215,6 +1469,18 @@
         "$ref": "#/entities/DeliveryBatch"
       },
       "description": "Real-time Batch Delivery order groups & Smart Route metrics per Rider."
+    },
+    "/settings/{settingId}": {
+      "schema": {
+        "$ref": "#/entities/ServiceConfig"
+      },
+      "description": "Global Admin service range and operational settings (settings/serviceConfig)."
+    },
+    "/home_service_catalog/{serviceId}": {
+      "schema": {
+        "$ref": "#/entities/HomeServiceCatalogItem"
+      },
+      "description": "Live Admin-controlled Home Services catalog (all services editable, reorderable, hideable, deletable, and addable with cropped photos)."
     }
   }
 }

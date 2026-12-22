@@ -22,6 +22,9 @@ import {
   useServiceFinance,
 } from '../../utils/serviceFinanceStore';
 import { ActionButton } from '../ui/ActionButton';
+import { CountryFlagBadge } from '../CountryFlagBadge';
+import { formatAmountForCountry, resolveCountryMeta } from '../../utils/countryMatching';
+import { matchesAdminDateFilter, useAdminDateFilter } from '../../utils/adminDateFilter';
 import { AdminBalanceVisibilityControlCard } from './AdminBalanceVisibilityControlCard';
 import { AdminFrontWithdrawalsLedger } from './AdminFrontWithdrawalsLedger';
 import { AdminSplashPhotoPanel } from './AdminSplashPhotoPanel';
@@ -34,6 +37,9 @@ interface AdminSectionDashboardProps {
   totalCustomers: number;
   customers?: CustomerAccount[];
   allowedSectionIds?: string[];
+  cloudUsersAdminConnected?: boolean;
+  cloudSyncBusy?: boolean;
+  onRefreshCloudUsers?: () => void;
   onNavigate: (tab: string) => void;
   onNotify?: (msg: string) => void;
 }
@@ -56,12 +62,16 @@ export function AdminSectionDashboard({
   totalCustomers,
   customers = [],
   allowedSectionIds,
+  cloudUsersAdminConnected = false,
+  cloudSyncBusy = false,
+  onRefreshCloudUsers,
   onNavigate,
   onNotify,
 }: AdminSectionDashboardProps) {
   const { formatPrice, selectedCountry } = useGlobalCurrency();
   const { taxiService, deliveryService } = useAdminPlatformData();
   const finance = useServiceFinance();
+  const { dateRange } = useAdminDateFilter();
   const [chartWindow, setChartWindow] = useState<'7d' | '30d'>('7d');
   const [chartService, setChartService] = useState<string>('all');
   const [visibilityModalSvc, setVisibilityModalSvc] = useState<ManagedServiceItem | null>(null);
@@ -89,6 +99,31 @@ export function AdminSectionDashboard({
   const countryReturns = panel.marketplaceReturns.filter((r) => matchesAdminCountryFilter(r, countryFilter));
   const countryTickets = panel.tickets.filter((t) => matchesAdminCountryFilter(t, countryFilter));
 
+  const dateFilteredFinanceOrders = dateRange.active
+    ? finance.orders.filter((o) => matchesAdminDateFilter(o, dateRange))
+    : finance.orders;
+  const dateFilteredOrders = dateRange.active
+    ? orders.filter((o) => matchesAdminDateFilter(o, dateRange))
+    : orders;
+  const dateFilteredRides = dateRange.active
+    ? countryRides.filter((r) => matchesAdminDateFilter(r, dateRange))
+    : countryRides;
+  const dateFilteredHomeJobs = dateRange.active
+    ? panel.homeJobs.filter((j) => matchesAdminDateFilter(j, dateRange))
+    : panel.homeJobs;
+  const dateFilteredTxns = dateRange.active
+    ? countryTxns.filter((t) => matchesAdminDateFilter(t, dateRange))
+    : countryTxns;
+  const dateFilteredReturns = dateRange.active
+    ? countryReturns.filter((r) => matchesAdminDateFilter(r, dateRange))
+    : countryReturns;
+  const dateFilteredTickets = dateRange.active
+    ? countryTickets.filter((t) => matchesAdminDateFilter(t, dateRange))
+    : countryTickets;
+  const dateFilteredCustomers = dateRange.active
+    ? customers.filter((c) => matchesAdminDateFilter(c, dateRange))
+    : customers;
+
   const onlineDrivers = countryProviders.filter((p) => p.serviceId === 'drive' && p.online).length;
   const onlineRiders = countryRiders.filter((r) => r.online).length;
   const onlineTechs = countryProviders.filter((p) => p.serviceId === 'homeservices' && p.online).length;
@@ -104,31 +139,77 @@ export function AdminSectionDashboard({
     0
   );
 
-  const cancelledRides = countryRides.filter((r) => r.status === 'Cancelled').length;
-  const cancelledOrders = orders.filter((o) => o.status === 'Cancelled').length + cancelledRides;
+  const cancelledRides = dateFilteredRides.filter((r) => r.status === 'Cancelled').length;
+  const cancelledFinOrders = dateFilteredFinanceOrders.filter(
+    (o) => o.bookingStatus === 'cancelled' || o.payoutStatus === 'Refunded'
+  ).length;
+  const cancelledOrders = dateRange.active
+    ? cancelledFinOrders +
+      dateFilteredOrders.filter(
+        (o) => o.status === 'Cancelled' && !dateFilteredFinanceOrders.some((f) => f.id === o.id)
+      ).length +
+      cancelledRides
+    : orders.filter((o) => o.status === 'Cancelled').length + cancelledRides;
   const refundRequests =
-    countryTxns.filter((t) => t.type === 'Refund' && t.status === 'Pending').length +
-    countryReturns.filter((r) => r.status === 'Pending').length;
-  const openComplaints = countryTickets.filter((t) => t.status !== 'Solved').length;
+    dateFilteredTxns.filter((t) => t.type === 'Refund' && t.status === 'Pending').length +
+    dateFilteredReturns.filter((r) => r.status === 'Pending').length;
+  const openComplaints = dateFilteredTickets.filter((t) => t.status !== 'Solved').length;
 
-  const liveOrderRevenue = orders.reduce((s, o) => s + (o.total || 0), 0);
-  const txnRevenue = countryTxns
+  const finOrderIdSet = new Set(dateFilteredFinanceOrders.map((f) => f.id));
+  const extraStoredOrders = dateFilteredOrders.filter((o) => !finOrderIdSet.has(o.id));
+  const nonCancelledFinOrders = dateFilteredFinanceOrders.filter(
+    (o) => o.bookingStatus !== 'cancelled' && o.payoutStatus !== 'Refunded'
+  );
+  const finOrdersSales = nonCancelledFinOrders.reduce((s, o) => s + (o.amount || 0), 0);
+  const finOrdersCommission = nonCancelledFinOrders.reduce(
+    (s, o) => s + (o.eatsCommissionAmount || 0),
+    0
+  );
+  const extraOrdersRevenue = extraStoredOrders
+    .filter((o) => o.status !== 'Cancelled')
+    .reduce((s, o) => s + (o.total || 0), 0);
+  const ridesRevenue = dateFilteredRides
+    .filter((r) => r.status !== 'Cancelled')
+    .reduce((s, r) => s + (r.fare || 0), 0);
+  const homeJobsRevenue = dateFilteredHomeJobs
+    .filter((j) => j.status !== 'Cancelled')
+    .reduce((s, j) => s + (j.totalAmount || 0), 0);
+
+  const liveOrderRevenue = dateFilteredOrders.reduce((s, o) => s + (o.total || 0), 0);
+  const txnRevenue = dateFilteredTxns
     .filter((t) => t.type === 'Payment')
     .reduce((s, t) => s + t.amount, 0);
-  const todayEarning = 12840 + liveOrderRevenue + txnRevenue;
-  const todayCommission = Math.round(todayEarning * 0.145);
+
+  const totalOrdersCount = dateRange.active
+    ? dateFilteredFinanceOrders.length +
+      extraStoredOrders.length +
+      dateFilteredRides.length +
+      dateFilteredHomeJobs.length
+    : orders.length + panel.driveRides.length + panel.homeJobs.length;
+
+  const todayEarning = dateRange.active
+    ? Math.round((finOrdersSales + extraOrdersRevenue + ridesRevenue + homeJobsRevenue + txnRevenue) * 100) / 100
+    : 12840 + liveOrderRevenue + txnRevenue;
+  const todayCommission = dateRange.active
+    ? Math.round(
+        (finOrdersCommission + (extraOrdersRevenue + ridesRevenue + homeJobsRevenue + txnRevenue) * 0.145) *
+          100
+      ) / 100
+    : Math.round(todayEarning * 0.145);
 
   const serviceBreakdown = services.map((svc) => {
     const svcProviders = countryProviders.filter((p) => p.serviceId === svc.id);
-    const provTotal = svcProviders.reduce((s, p) => s + p.totalEarning, 0);
-    const svcOrdersTotal = orders
-      .filter((o) => o.serviceId === svc.id)
+    const provTotal = dateRange.active ? 0 : svcProviders.reduce((s, p) => s + p.totalEarning, 0);
+    const svcFinOrders = nonCancelledFinOrders.filter((o) => o.serviceId === svc.id);
+    const svcFinTotal = svcFinOrders.reduce((s, o) => s + (o.amount || 0), 0);
+    const svcOrdersTotal = extraStoredOrders
+      .filter((o) => o.serviceId === svc.id && o.status !== 'Cancelled')
       .reduce((s, o) => s + o.total, 0);
     return {
       id: svc.id,
       title: svc.title,
       enabled: svc.enabled,
-      earning: provTotal + svcOrdersTotal,
+      earning: dateRange.active ? svcFinTotal + svcOrdersTotal : provTotal + svcOrdersTotal + svcFinTotal,
       commissionPct: svc.commissionPct,
       providersCount: svcProviders.length,
     };
@@ -143,6 +224,21 @@ export function AdminSectionDashboard({
       : ['Wk 1', 'Wk 2', 'Wk 3', 'Wk 4', 'Wk 5', 'Wk 6', 'Current'];
 
   const activeSeries = labels.map((_, idx) => {
+    if (dateRange.active) {
+      const targetOrders = nonCancelledFinOrders.filter(
+        (o) => chartService === 'all' || o.serviceId === chartService || o.rawServiceId === chartService
+      );
+      const bucketSum = targetOrders.reduce((sum, o) => {
+        const d = new Date(o.createdAtIso || o.createdAt || '');
+        const bucketIdx = Number.isNaN(d.getTime())
+          ? 0
+          : chartWindow === '7d'
+            ? (d.getDay() + 6) % 7
+            : Math.min(6, Math.floor((d.getDate() - 1) / 5));
+        return bucketIdx === idx ? sum + (o.amount || 0) : sum;
+      }, 0);
+      return Math.round(bucketSum);
+    }
     const multiplier = chartWindow === '30d' ? 4.1 : 1;
     if (chartService === 'all') {
       return Math.round(
@@ -156,6 +252,59 @@ export function AdminSectionDashboard({
 
   return (
     <div className="space-y-6">
+      {/* Live Cloud Sync Bar for Cross-Device Firestore Users & Orders */}
+      {onRefreshCloudUsers && (
+        <section className="rounded-2xl bg-white border-2 border-blue-200 shadow-sm p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                cloudUsersAdminConnected
+                  ? 'bg-emerald-100 text-emerald-700'
+                  : 'bg-blue-100 text-blue-700'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[22px]">
+                {cloudUsersAdminConnected ? 'cloud_done' : 'cloud_sync'}
+              </span>
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs sm:text-sm font-extrabold text-slate-950 flex flex-wrap items-center gap-2">
+                <span>Firebase Cloud Sync (Users &amp; Orders)</span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                    cloudUsersAdminConnected
+                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                      : 'bg-amber-100 text-amber-800 border border-amber-300'
+                  }`}
+                >
+                  {cloudUsersAdminConnected ? 'LIVE CONNECTED' : 'CLICK REFRESH TO CONNECT'}
+                </span>
+              </div>
+              <p className="text-[11px] font-medium text-slate-600">
+                Fetch all Customer &amp; Partner signups, orders, requests, and withdrawals from Firestore across devices.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onRefreshCloudUsers}
+              disabled={cloudSyncBusy}
+              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-extrabold cursor-pointer shadow-sm inline-flex items-center gap-1.5 transition-colors"
+            >
+              <span
+                className={`material-symbols-outlined text-[16px] ${
+                  cloudSyncBusy ? 'animate-spin' : ''
+                }`}
+              >
+                sync
+              </span>
+              <span>{cloudSyncBusy ? 'Refreshing Cloud Users...' : 'Refresh Cloud Users'}</span>
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* Live All 8 Services Withdrawals & IN / OUT / PENDING Front Screen Ledger */}
       <AdminFrontWithdrawalsLedger
         panel={panel}
@@ -167,14 +316,14 @@ export function AdminSectionDashboard({
 
       {/* Live Orders Quick Launch Bar + Cash Alert */}
       {(() => {
-        const activeOrders = finance.orders.filter(
+        const activeOrders = dateFilteredFinanceOrders.filter(
           (o) =>
             o.bookingStatus !== 'cancelled' &&
             o.payoutStatus !== 'Refunded' &&
             o.bookingStatus !== 'completed' &&
             (o.flowStageIndex ?? 0) < 5
         );
-        const cashCollected = finance.orders.filter(
+        const cashCollected = dateFilteredFinanceOrders.filter(
           (o) =>
             o.bookingStatus !== 'cancelled' &&
             o.payoutStatus !== 'Refunded' &&
@@ -209,6 +358,16 @@ export function AdminSectionDashboard({
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {(!allowedSet || allowedSet.has('managers')) && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('managers')}
+                    className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-black cursor-pointer shadow-sm inline-flex items-center gap-1.5"
+                  >
+                    <span className="material-symbols-outlined text-[15px]">manage_accounts</span>
+                    <span>Company Managers</span>
+                  </button>
+                )}
                 {(!allowedSet || allowedSet.has('km-range')) && (
                   <button
                     type="button"
@@ -240,28 +399,45 @@ export function AdminSectionDashboard({
                 )}
               </div>
             </div>
-            {latestCash && (
-              <div className="rounded-xl bg-amber-500/15 border border-amber-400/50 px-3 py-2 text-xs font-bold text-amber-200 flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  Latest Cash Payment: Partner{' '}
-                  <strong className="text-white">
-                    {latestCash.collectedByPartnerName || latestCash.partnerName}
-                  </strong>{' '}
-                  ne Customer <strong className="text-white">{latestCash.customerName}</strong> se{' '}
-                  <strong className="text-amber-300">{formatPrice(latestCash.amount)}</strong> CASH
-                  liya (#{latestCash.id})
-                </span>
-                {canOpenLiveOrders && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('live-orders')}
-                    className="text-[11px] font-black underline text-white cursor-pointer"
-                  >
-                    Review Cash &amp; Clear →
-                  </button>
-                )}
-              </div>
-            )}
+            {latestCash && (() => {
+              const cashMeta = resolveCountryMeta({
+                countryCode: latestCash.countryCode,
+                city: latestCash.customerAddress,
+                phone: latestCash.customerPhone,
+              });
+              return (
+                <div className="rounded-xl bg-amber-500/15 border border-amber-400/50 px-3 py-2 text-xs font-bold text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <CountryFlagBadge
+                      code={cashMeta.code}
+                      flag={cashMeta.flag}
+                      name={cashMeta.name}
+                      size={13}
+                    />
+                    <span>
+                      Latest Cash Payment: Partner{' '}
+                      <strong className="text-white">
+                        {latestCash.collectedByPartnerName || latestCash.partnerName}
+                      </strong>{' '}
+                      ne Customer <strong className="text-white">{latestCash.customerName}</strong> se{' '}
+                      <strong className="text-amber-300">
+                        {formatAmountForCountry(latestCash.amount, cashMeta.currency)}
+                      </strong>{' '}
+                      CASH liya (#{latestCash.id})
+                    </span>
+                  </span>
+                  {canOpenLiveOrders && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('live-orders')}
+                      className="text-[11px] font-black underline text-white cursor-pointer"
+                    >
+                      Review Cash &amp; Clear →
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </section>
         );
       })()}
@@ -421,11 +597,17 @@ export function AdminSectionDashboard({
           onClick={() => onNavigate('users')}
           className="rounded-xl bg-blue-50 border-2 border-blue-300 shadow-sm p-4 text-left hover:bg-blue-100/70 transition-colors cursor-pointer"
         >
-          <div className="text-xs font-bold text-blue-800">Total Users</div>
-          <div className="text-2xl font-extrabold text-slate-950 mt-1 tabular-nums">
-            {totalCustomers + Object.keys(panel.userOverrides).length}
+          <div className="text-xs font-bold text-blue-800">
+            {dateRange.active ? 'Users Joined (Filtered)' : 'Total Users'}
           </div>
-          <div className="text-[11px] font-bold text-emerald-700 mt-1">View user wallets &amp; history</div>
+          <div className="text-2xl font-extrabold text-slate-950 mt-1 tabular-nums">
+            {dateRange.active
+              ? dateFilteredCustomers.length
+              : totalCustomers + Object.keys(panel.userOverrides).length}
+          </div>
+          <div className="text-[11px] font-bold text-emerald-700 mt-1">
+            {dateRange.active ? dateRange.label : 'View user wallets & history'}
+          </div>
         </button>
 
         <button
@@ -444,14 +626,18 @@ export function AdminSectionDashboard({
 
         <button
           type="button"
-          onClick={() => onNavigate('eats')}
+          onClick={() => onNavigate('live-orders')}
           className="rounded-xl bg-orange-50 border-2 border-orange-300 shadow-sm p-4 text-left hover:bg-orange-100/70 transition-colors cursor-pointer"
         >
-          <div className="text-xs font-bold text-orange-800">Total Orders Today</div>
-          <div className="text-2xl font-extrabold text-slate-950 mt-1 tabular-nums">
-            {orders.length + panel.driveRides.length + panel.homeJobs.length}
+          <div className="text-xs font-bold text-orange-800">
+            {dateRange.active ? 'Orders (Selected Dates)' : 'Total Orders Today'}
           </div>
-          <div className="text-[11px] font-semibold text-slate-700 mt-1">Across 6 active services</div>
+          <div className="text-2xl font-extrabold text-slate-950 mt-1 tabular-nums">
+            {totalOrdersCount}
+          </div>
+          <div className="text-[11px] font-semibold text-slate-700 mt-1">
+            {dateRange.active ? dateRange.label : 'Across 8 active services'}
+          </div>
         </button>
 
         <button
@@ -459,12 +645,18 @@ export function AdminSectionDashboard({
           onClick={() => onNavigate('payments')}
           className="rounded-xl bg-emerald-50 border-2 border-emerald-400 shadow-sm p-4 text-left hover:bg-emerald-100/70 transition-colors cursor-pointer"
         >
-          <div className="text-xs font-bold text-emerald-800">Today Total Earning</div>
+          <div className="text-xs font-bold text-emerald-800">
+            {dateRange.active ? 'Sales / Earning (Filtered)' : 'Today Total Earning'}
+          </div>
           <div className="text-xl font-extrabold text-slate-950 mt-1 tabular-nums">
             {formatPrice(todayEarning)}
           </div>
           <div className={`text-[11px] font-bold mt-1 ${panel.globalPayoutHold ? 'text-red-700' : 'text-emerald-700'}`}>
-            {panel.globalPayoutHold ? 'Payouts on Hold' : 'Payouts Active'}
+            {dateRange.active
+              ? dateRange.label
+              : panel.globalPayoutHold
+                ? 'Payouts on Hold'
+                : 'Payouts Active'}
           </div>
         </button>
 
@@ -473,11 +665,15 @@ export function AdminSectionDashboard({
           onClick={() => onNavigate('reports')}
           className="rounded-xl bg-teal-50 border-2 border-teal-400 shadow-sm p-4 text-left hover:bg-teal-100/70 transition-colors cursor-pointer col-span-2 lg:col-span-1"
         >
-          <div className="text-xs font-bold text-teal-800">Today Commission</div>
+          <div className="text-xs font-bold text-teal-800">
+            {dateRange.active ? 'Commission (Filtered)' : 'Today Commission'}
+          </div>
           <div className="text-xl font-extrabold text-slate-950 mt-1 tabular-nums">
             {formatPrice(todayCommission)}
           </div>
-          <div className="text-[11px] font-semibold text-slate-700 mt-1">Per-item commission active</div>
+          <div className="text-[11px] font-semibold text-slate-700 mt-1">
+            {dateRange.active ? dateRange.label : 'Per-item commission active'}
+          </div>
         </button>
       </section>
 

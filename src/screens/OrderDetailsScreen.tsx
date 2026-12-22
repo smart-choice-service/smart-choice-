@@ -277,6 +277,7 @@ export const OrderDetailsScreen: React.FC = () => {
                 <div className="pt-1" onClick={(e) => e.stopPropagation()}>
                   <LiveOrderTrackingBar
                     compact
+                    serviceId={finRec?.rawServiceId || finRec?.serviceId || 'drive'}
                     stageIndex={
                       typeof finRec?.flowStageIndex === 'number'
                         ? finRec.flowStageIndex
@@ -304,62 +305,60 @@ export const OrderDetailsScreen: React.FC = () => {
                 </span>
               </span>
             </div>
-            {rawSt === 'completed' && (() => {
-              const finMatch = finance.orders.find((f) => f.id === ord.id);
-              const existingRating =
-                finMatch?.customerRating ??
-                (typeof ord.rating === 'number' && ord.rating >= 1 && (ord.ratedAtIso || ord.reviewText || finMatch?.customerRating)
-                  ? ord.rating
-                  : undefined);
-              const existingReview = finMatch?.customerReview ?? ord.reviewText;
-              return (
-                <div
-                  className="pt-1 flex items-center justify-between gap-2"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {existingRating ? (
-                    <div className="w-full rounded-xl bg-amber-50 border border-amber-200 px-3 py-1.5 text-[11px] flex items-center justify-between gap-2">
-                      <span className="font-extrabold text-amber-800">
-                        Your Rating: {'★'.repeat(existingRating)}{'☆'.repeat(5 - existingRating)} ({existingRating}/5)
-                      </span>
-                      {existingReview ? (
-                        <span className="text-slate-600 truncate max-w-[55%]">
-                          &ldquo;{existingReview}&rdquo;
-                        </span>
-                      ) : null}
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!finMatch) {
-                          recordServiceOrderToFinanceLedger({
-                            id: ord.id,
-                            serviceId: 'drive',
-                            serviceName: `Smart Drive (${ord.vehicleLabel})`,
-                            customerName: ord.customerName || 'Customer',
-                            customerAddress: `${ord.pickup} → ${ord.dropoff}`,
-                            partnerId: ord.driverId,
-                            partnerName: ord.driverName || 'Smart Drive Driver',
-                            summary: `${ord.pickup} → ${ord.dropoff} (${ord.vehicleLabel})`,
-                            amount: ord.totalAmount,
-                            paymentMethod: ord.paymentMethod === 'cash' ? 'Cash' : 'Card',
-                            countryCode: (ord.regionCode || 'AE').toUpperCase(),
-                            skipRemoteSync: true,
-                          });
-                        }
-                        openCustomerRatingModal(ord.id);
-                      }}
-                      className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
-                    >
-                      <span className="material-symbols-outlined text-sm">star</span>
-                      <span>Rate &amp; Review Delivery</span>
-                    </button>
-                  )}
-                </div>
-              );
-            })()}
           </button>
+
+          {rawSt === 'completed' && (() => {
+            const finMatch = finance.orders.find((f) => f.id === ord.id);
+            const existingRating =
+              finMatch?.customerRating ??
+              (typeof ord.rating === 'number' && ord.rating >= 1 && (ord.ratedAtIso || ord.reviewText || finMatch?.customerRating)
+                ? ord.rating
+                : undefined);
+            const existingReview = finMatch?.customerReview ?? ord.reviewText;
+            return (
+              <div className="px-4 pb-3 flex items-center justify-between gap-2">
+                {existingRating ? (
+                  <div className="w-full rounded-xl bg-amber-50 border border-amber-200 px-3 py-1.5 text-[11px] flex items-center justify-between gap-2">
+                    <span className="font-extrabold text-amber-800">
+                      Your Rating: {'★'.repeat(existingRating)}{'☆'.repeat(5 - existingRating)} ({existingRating}/5)
+                    </span>
+                    {existingReview ? (
+                      <span className="text-slate-600 truncate max-w-[55%]">
+                        &ldquo;{existingReview}&rdquo;
+                      </span>
+                    ) : null}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!finMatch) {
+                        recordServiceOrderToFinanceLedger({
+                          id: ord.id,
+                          serviceId: 'drive',
+                          serviceName: `Smart Drive (${ord.vehicleLabel})`,
+                          customerName: ord.customerName || 'Customer',
+                          customerAddress: `${ord.pickup} → ${ord.dropoff}`,
+                          partnerId: ord.driverId,
+                          partnerName: ord.driverName || 'Smart Drive Driver',
+                          summary: `${ord.pickup} → ${ord.dropoff} (${ord.vehicleLabel})`,
+                          amount: ord.totalAmount,
+                          paymentMethod: ord.paymentMethod === 'cash' ? 'Cash' : 'Card',
+                          countryCode: (ord.regionCode || 'AE').toUpperCase(),
+                          skipRemoteSync: true,
+                        });
+                      }
+                      openCustomerRatingModal(ord.id);
+                    }}
+                    className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-sm">star</span>
+                    <span>Rate &amp; Review Delivery</span>
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
           {isExpanded && (
             <div className="px-4 pb-4 pt-2 border-t border-slate-100 space-y-3 bg-slate-50/40">

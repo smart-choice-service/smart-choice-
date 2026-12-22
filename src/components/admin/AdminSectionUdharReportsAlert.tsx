@@ -1,6 +1,9 @@
 import { useMemo, useState } from 'react';
-import { useGlobalCurrency } from '../../context/CurrencyContext';
-import { findCountryByCode } from '../../data/countriesData';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import { getCustomerAccounts, getPartnerAccounts } from '../../utils/authStorage';
 import {
   buildProviderRecordFromPartnerAccount,
@@ -24,6 +27,7 @@ import {
   UdharServiceCategory,
   updateSuperAdminState,
 } from '../../utils/adminPanelStore';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 import { ActionButton, ConfirmActionModal } from '../ui/ActionButton';
 
 interface AdminSectionUdharReportsAlertProps {
@@ -50,7 +54,6 @@ export function AdminSectionUdharReportsAlert({
   panel,
   onNotify,
 }: AdminSectionUdharReportsAlertProps) {
-  const { formatPrice } = useGlobalCurrency();
   const effectiveCountry = getEffectiveAdminCountryFilter(panel);
 
   const [accountFilter, setAccountFilter] = useState<'all' | 'partner' | 'customer'>('all');
@@ -595,7 +598,7 @@ export function AdminSectionUdharReportsAlert({
               {(newAccountType === 'partner' ? partnerDirectoryOptions : customerDirectoryOptions).map(
                 (item) => (
                   <option key={item.id} value={item.id}>
-                    {item.name} ({item.city})
+                    {item.name} ({item.city} · {item.countryCode})
                   </option>
                 )
               )}
@@ -636,7 +639,7 @@ export function AdminSectionUdharReportsAlert({
               min={1}
               value={newAmount}
               onChange={(e) => setNewAmount(e.target.value)}
-              placeholder="Udhar Amount *"
+              placeholder={`Udhar Amount (${resolveCountryMeta({ countryCode: newCountryCode, city: newCity, mobile: newMobile }).currency}) *`}
               className="bg-white border border-slate-300 rounded-lg px-2.5 py-2 font-black text-slate-950"
             />
             <input
@@ -763,7 +766,12 @@ export function AdminSectionUdharReportsAlert({
             const is1m = isCreditUdharOneMonthDue(entry, todayMs);
             const is5d = isCreditUdharFiveDaysDue(entry, todayMs);
             const inactive = isCreditUdharInactive(entry);
-            const cMeta = findCountryByCode(entry.countryCode);
+            const cMeta = resolveCountryMeta({
+              countryCode: entry.countryCode,
+              city: entry.city,
+              mobile: entry.mobile,
+            });
+            const formattedPhone = formatPhoneWithCountryCode(entry.mobile, cMeta.code);
 
             return (
               <div
@@ -792,6 +800,10 @@ export function AdminSectionUdharReportsAlert({
                       </span>
                       <span className="px-2 py-0.5 rounded bg-slate-800 text-white text-[10px] font-black uppercase">
                         {cat.label}
+                      </span>
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-black text-slate-800">
+                        <CountryFlagBadge code={cMeta.code} flag={cMeta.flag} name={cMeta.name} size={13} />
+                        <span>{cMeta.code} ({cMeta.dialCode}) · {cMeta.currency}</span>
                       </span>
                       <span className="font-extrabold text-sm text-slate-950">{entry.fullName}</span>
                       {is1m ? (
@@ -822,9 +834,9 @@ export function AdminSectionUdharReportsAlert({
                     </div>
 
                     <div className="text-slate-700 font-semibold flex flex-wrap gap-x-3 gap-y-0.5">
-                      <span>📱 {entry.mobile}</span>
+                      <span className="font-mono">{formattedPhone}</span>
                       <span>
-                        {cMeta?.flag || '🌍'} {entry.city} ({entry.countryCode})
+                        {cMeta.name} · {entry.city} ({cMeta.code})
                       </span>
                       <span>
                         Issued: <strong>{entry.issuedAt}</strong> · Due: <strong>{entry.dueDate}</strong>
@@ -835,7 +847,7 @@ export function AdminSectionUdharReportsAlert({
                   <div className="flex flex-wrap items-center gap-3 shrink-0">
                     <div className="text-right">
                       <div className="text-[10px] font-bold text-slate-500 uppercase">
-                        Total {formatPrice(entry.amount)} · Paid {formatPrice(entry.paidAmount)}
+                        Total {formatAmountForCountry(entry.amount, cMeta.currency)} · Paid {formatAmountForCountry(entry.paidAmount, cMeta.currency)}
                       </div>
                       <div
                         className={`text-base font-black ${
@@ -848,7 +860,7 @@ export function AdminSectionUdharReportsAlert({
                                 : 'text-slate-950'
                         }`}
                       >
-                        Due: {formatPrice(remaining)}
+                        Due: {formatAmountForCountry(remaining, cMeta.currency)}
                       </div>
                     </div>
 

@@ -89,7 +89,7 @@ export const CustomerRatingModal: React.FC<CustomerRatingModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[120] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+      className="fixed inset-0 z-[1000] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-labelledby="customerRatingModalTitle"

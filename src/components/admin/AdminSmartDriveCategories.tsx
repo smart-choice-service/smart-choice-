@@ -291,7 +291,7 @@ function AdminAreaMapModal({
         </div>
 
         {/* Interactive Google Map Pin */}
-        <div className="rounded-xl overflow-hidden border border-slate-300 h-52 relative bg-sky-50">
+        <div className="rounded-xl overflow-hidden border border-slate-300 h-52 relative isolate z-0 bg-sky-50">
           <GoogleMapCanvas
             region={selectedCountry.code}
             center={{ lat, lng }}

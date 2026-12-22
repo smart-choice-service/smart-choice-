@@ -1,5 +1,10 @@
 import { useMemo, useState } from 'react';
-import { useGlobalCurrency } from '../../context/CurrencyContext';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 import {
   ALL_COMMISSION_SERVICE_KEYS,
   type CollectedPaymentType,
@@ -11,11 +16,15 @@ import {
   completeFinanceOrderWithPayment,
   getAdminOrderPaymentMethod,
   getCommissionSettingForService,
+  getLiveTrackingStepLabel,
+  getLiveTrackingStepsForService,
   getOrderBalanceToPay,
   getOrderPaymentBadgeType,
   getOrderPaymentClearLabel,
   getOrderServiceDisplayLabel,
+  isSpaServiceId,
   setOrderLiveTrackingStage,
+  startSpaTimedService,
   updateCommissionSettingForService,
   useServiceFinance,
 } from '../../utils/serviceFinanceStore';
@@ -28,6 +37,7 @@ import {
   useDeliveryBoyStore,
 } from '../../utils/deliveryBoyStore';
 import { ActionButton } from '../ui/ActionButton';
+import { matchesAdminDateFilter, useAdminDateFilter } from '../../utils/adminDateFilter';
 import {
   LiveOrderTrackingBar,
   resolvePaymentBadgeClass,
@@ -68,9 +78,9 @@ export function AdminLiveOrdersPanel({
   onNotify,
   onJumpToCommission,
 }: AdminLiveOrdersPanelProps) {
-  const { formatPrice } = useGlobalCurrency();
   const finance = useServiceFinance();
   const deliveryStore = useDeliveryBoyStore();
+  const { dateRange } = useAdminDateFilter();
 
   const [serviceFilter, setServiceFilter] = useState<ServiceFilterKey>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('all');
@@ -84,6 +94,11 @@ export function AdminLiveOrdersPanel({
   const [ordersPage, setOrdersPage] = useState(1);
   const [cashPage, setCashPage] = useState(1);
   const ORDERS_PAGE_SIZE = 20;
+
+  const dateFilteredOrders = useMemo(() => {
+    if (!dateRange.active) return finance.orders;
+    return finance.orders.filter((ord) => matchesAdminDateFilter(ord, dateRange));
+  }, [finance.orders, dateRange]);
 
   const approvedRiders = useMemo(() => {
     return getAllDeliveryRidersMerged().filter(
@@ -108,56 +123,77 @@ export function AdminLiveOrdersPanel({
     return ord.serviceId === tab;
   };
 
+  const resolveOrdMeta = (ord: (typeof finance.orders)[number]) =>
+    resolveCountryMeta({
+      countryCode: ord.countryCode,
+      phone: ord.customerPhone,
+      city: ord.orderCity || ord.customerAddress,
+      address: ord.customerAddress,
+    });
+
+  const formatCurrencyBuckets = (buckets: Record<string, number>): string => {
+    const entries = Object.entries(buckets).filter(([, v]) => Math.abs(v) > 0.001);
+    if (entries.length === 0) return 'AED 0.00';
+    return entries.map(([cur, val]) => formatAmountForCountry(val, cur)).join(' · ');
+  };
+
   const stats = useMemo(() => {
     let liveActive = 0;
     let completed = 0;
-    let cashTotal = 0;
-    let cardTotal = 0;
-    let onlineTotal = 0;
+    const cashByCurrency: Record<string, number> = {};
+    const cardByCurrency: Record<string, number> = {};
+    const onlineByCurrency: Record<string, number> = {};
+    const commByCurrency: Record<string, number> = {};
     let pendingClearCount = 0;
-    let totalCommission = 0;
 
-    for (const ord of finance.orders) {
+    for (const ord of dateFilteredOrders) {
       const isCancelled = ord.bookingStatus === 'cancelled' || ord.payoutStatus === 'Refunded';
       if (isCancelled) continue;
       const isDone = ord.bookingStatus === 'completed' || (ord.flowStageIndex ?? 0) >= 5;
       if (isDone) completed += 1;
       else liveActive += 1;
 
+      const cur = resolveCountryMeta({
+        countryCode: ord.countryCode,
+        phone: ord.customerPhone,
+        city: ord.orderCity || ord.customerAddress,
+        address: ord.customerAddress,
+      }).currency;
+
       const payType = getOrderPaymentBadgeType(ord);
-      if (payType === 'CASH') cashTotal += Number(ord.amount || 0);
-      else if (payType === 'CARD') cardTotal += Number(ord.amount || 0);
-      else onlineTotal += Number(ord.amount || 0);
+      if (payType === 'CASH') cashByCurrency[cur] = (cashByCurrency[cur] || 0) + Number(ord.amount || 0);
+      else if (payType === 'CARD') cardByCurrency[cur] = (cardByCurrency[cur] || 0) + Number(ord.amount || 0);
+      else onlineByCurrency[cur] = (onlineByCurrency[cur] || 0) + Number(ord.amount || 0);
 
       const clearLabel = getOrderPaymentClearLabel(ord);
       if (clearLabel !== 'Clear' && clearLabel !== 'Refunded') {
         pendingClearCount += 1;
       }
-      totalCommission += Number(ord.eatsCommissionAmount || 0);
+      commByCurrency[cur] = (commByCurrency[cur] || 0) + Number(ord.eatsCommissionAmount || 0);
     }
 
     return {
-      total: finance.orders.length,
+      total: dateFilteredOrders.length,
       liveActive,
       completed,
-      cashTotal,
-      cardTotal,
-      onlineTotal,
+      cashText: formatCurrencyBuckets(cashByCurrency),
+      cardText: formatCurrencyBuckets(cardByCurrency),
+      onlineText: formatCurrencyBuckets(onlineByCurrency),
+      commText: formatCurrencyBuckets(commByCurrency),
       pendingClearCount,
-      totalCommission,
     };
-  }, [finance.orders]);
+  }, [dateFilteredOrders]);
 
   const cashCollectedOrders = useMemo(() => {
-    return finance.orders.filter((ord) => {
+    return dateFilteredOrders.filter((ord) => {
       const isCancelled = ord.bookingStatus === 'cancelled' || ord.payoutStatus === 'Refunded';
       if (isCancelled) return false;
       return getOrderPaymentBadgeType(ord) === 'CASH';
     });
-  }, [finance.orders]);
+  }, [dateFilteredOrders]);
 
   const pendingOrdersCount = useMemo(() => {
-    return finance.orders.filter((ord) => {
+    return dateFilteredOrders.filter((ord) => {
       const isCancelled = ord.bookingStatus === 'cancelled' || ord.payoutStatus === 'Refunded';
       const isDone = !isCancelled && (ord.bookingStatus === 'completed' || (ord.flowStageIndex ?? 0) >= 5);
       if (isCancelled || isDone) return false;
@@ -168,11 +204,11 @@ export function AdminLiveOrdersPanel({
         (!ord.assignedRiderId || dOrd?.stage === 'awaiting_store' || Boolean(dOrd?.needsAdminManualAssign));
       return awaitingDelivery || ord.bookingStatus === 'pending';
     }).length;
-  }, [finance.orders, deliveryStore.dispatchOrders]);
+  }, [dateFilteredOrders, deliveryStore.dispatchOrders]);
 
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return finance.orders.filter((ord) => {
+    return dateFilteredOrders.filter((ord) => {
       if (!matchesServiceTab(ord, serviceFilter)) return false;
       const isCancelled = ord.bookingStatus === 'cancelled' || ord.payoutStatus === 'Refunded';
       const isDone = !isCancelled && (ord.bookingStatus === 'completed' || (ord.flowStageIndex ?? 0) >= 5);
@@ -201,7 +237,7 @@ export function AdminLiveOrdersPanel({
       }
       return true;
     });
-  }, [finance.orders, deliveryStore.dispatchOrders, serviceFilter, statusFilter, searchQuery]);
+  }, [dateFilteredOrders, deliveryStore.dispatchOrders, serviceFilter, statusFilter, searchQuery]);
 
   const handleSaveRuleCommission = (serviceKey: CommissionServiceKey) => {
     const nextPct = Math.max(0, Math.min(95, Number(rulePctInput) || 0));
@@ -267,23 +303,23 @@ export function AdminLiveOrdersPanel({
           </div>
           <div className="rounded-xl bg-rose-500/15 border border-rose-400/40 p-2.5">
             <div className="text-[10px] font-bold uppercase text-rose-200">CASH Orders</div>
-            <div className="text-lg font-black tabular-nums">{formatPrice(stats.cashTotal)}</div>
+            <div className="text-sm sm:text-base font-black tabular-nums break-words">{stats.cashText}</div>
             <div className="text-[10px] text-rose-200">{stats.pendingClearCount} Clear Due</div>
           </div>
           <div className="rounded-xl bg-blue-500/15 border border-blue-400/40 p-2.5">
             <div className="text-[10px] font-bold uppercase text-blue-200">CARD Orders</div>
-            <div className="text-lg font-black tabular-nums">{formatPrice(stats.cardTotal)}</div>
+            <div className="text-sm sm:text-base font-black tabular-nums break-words">{stats.cardText}</div>
             <div className="text-[10px] text-blue-200">POS / Card</div>
           </div>
           <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/40 p-2.5">
             <div className="text-[10px] font-bold uppercase text-emerald-200">ONLINE Paid</div>
-            <div className="text-lg font-black tabular-nums">{formatPrice(stats.onlineTotal)}</div>
+            <div className="text-sm sm:text-base font-black tabular-nums break-words">{stats.onlineText}</div>
             <div className="text-[10px] text-emerald-200">Wallet / Online</div>
           </div>
           <div className="rounded-xl bg-amber-500/20 border border-amber-400/50 p-2.5">
             <div className="text-[10px] font-bold uppercase text-amber-200">EATS Commission</div>
-            <div className="text-lg font-black text-amber-300 tabular-nums">
-              {formatPrice(stats.totalCommission)}
+            <div className="text-sm sm:text-base font-black text-amber-300 tabular-nums break-words">
+              {stats.commText}
             </div>
             <div className="text-[10px] text-amber-100">Admin Controlled</div>
           </div>
@@ -327,6 +363,7 @@ export function AdminLiveOrdersPanel({
                   ORDERS_PAGE_SIZE
               )
               .map((ord) => {
+              const ordMeta = resolveOrdMeta(ord);
               const clearLabel = getOrderPaymentClearLabel(ord);
               const collector = ord.collectedByPartnerName || ord.partnerName;
               const isClear = clearLabel === 'Clear';
@@ -341,7 +378,11 @@ export function AdminLiveOrdersPanel({
                 >
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-1.5">
+                      <CountryFlagBadge code={ordMeta.code} flag={ordMeta.flag} name={ordMeta.name} size={14} />
                       <span className="font-mono font-black text-slate-950">#{ord.id}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-800 text-[9.5px] font-black">
+                        {ordMeta.code} · {ordMeta.currency}
+                      </span>
                       <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[9.5px] font-black uppercase">
                         {getOrderServiceDisplayLabel(ord)}
                       </span>
@@ -357,7 +398,10 @@ export function AdminLiveOrdersPanel({
                     <div className="text-[11px] font-extrabold text-rose-900">
                       Partner <span className="text-blue-700">{collector}</span> ne Customer{' '}
                       <span className="text-slate-950">{ord.customerName}</span> se{' '}
-                      <span className="text-amber-700">{formatPrice(ord.amount)}</span> CASH Payment liya
+                      <span className="text-amber-700">
+                        {formatAmountForCountry(ord.amount, ordMeta.currency)}
+                      </span>{' '}
+                      CASH Payment liya
                     </div>
                   </div>
                   {!isClear && (
@@ -550,14 +594,24 @@ export function AdminLiveOrdersPanel({
                 ORDERS_PAGE_SIZE
             )
             .map((ord) => {
+            const ordMeta = resolveOrdMeta(ord);
+            const formattedPhone = ord.customerPhone
+              ? formatPhoneWithCountryCode(ord.customerPhone, ordMeta.code)
+              : '';
             const payBadge = getOrderPaymentBadgeType(ord);
             const clearLabel = getOrderPaymentClearLabel(ord);
             const serviceLabel = getOrderServiceDisplayLabel(ord);
             const isCancelled = ord.bookingStatus === 'cancelled' || ord.payoutStatus === 'Refunded';
             const isCompleted =
               !isCancelled && (ord.bookingStatus === 'completed' || (ord.flowStageIndex ?? 0) >= 5);
+            const isSpaOrd = isSpaServiceId(ord.rawServiceId || ord.serviceId);
+            const ordSteps = getLiveTrackingStepsForService(ord.rawServiceId || ord.serviceId);
             const nextStageIdx = Math.min(5, Math.max(0, (ord.flowStageIndex ?? 0) + 1));
-            const nextStageLabel = UNIFIED_LIVE_TRACKING_STEPS[nextStageIdx] || 'Delivered / Completed';
+            const nextStageLabel = getLiveTrackingStepLabel(
+              ord.rawServiceId || ord.serviceId,
+              nextStageIdx,
+              isSpaOrd ? 'Completed' : 'Delivered / Completed'
+            );
             const isEditingComm = editingOrderCommId === ord.id;
             const isSelectingPayForComplete = completingOrderId === ord.id;
 
@@ -576,8 +630,12 @@ export function AdminLiveOrdersPanel({
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
+                      <CountryFlagBadge code={ordMeta.code} flag={ordMeta.flag} name={ordMeta.name} size={14} />
                       <span className="font-mono font-black text-sm text-slate-950">
                         #{ord.id}
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-800 text-[10px] font-black">
+                        {ordMeta.code} ({ordMeta.dialCode}) · {ordMeta.currency}
                       </span>
                       <span className="px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-black uppercase">
                         {serviceLabel}
@@ -601,8 +659,11 @@ export function AdminLiveOrdersPanel({
                     </div>
 
                     <div className="text-xs font-bold text-slate-800">
-                      Customer: <span className="text-black">{ord.customerName}</span> · Partner:{' '}
-                      <span className="text-blue-700">{ord.partnerName}</span>
+                      Customer: <span className="text-black">{ord.customerName}</span>
+                      {formattedPhone && formattedPhone !== '—' ? (
+                        <span className="font-mono text-slate-600 ml-1">({formattedPhone})</span>
+                      ) : null}{' '}
+                      · Partner: <span className="text-blue-700">{ord.partnerName}</span>
                     </div>
                     <div className="text-xs text-slate-600">
                       {ord.summary}
@@ -621,7 +682,7 @@ export function AdminLiveOrdersPanel({
                     <div className="rounded-xl bg-slate-100 border border-slate-200 px-3 py-1.5 text-right">
                       <div className="text-[10px] font-bold text-slate-500">Order Amount</div>
                       <div className="text-sm font-black text-slate-950 tabular-nums">
-                        {formatPrice(ord.amount)}
+                        {formatAmountForCountry(ord.amount, ordMeta.currency)}
                       </div>
                     </div>
                     <div className="rounded-xl bg-orange-50 border border-orange-200 px-3 py-1.5 text-right">
@@ -629,19 +690,19 @@ export function AdminLiveOrdersPanel({
                         Company Share ({ord.commissionPct}%)
                       </div>
                       <div className="text-sm font-black text-orange-700 tabular-nums">
-                        {formatPrice(ord.eatsCommissionAmount)}
+                        {formatAmountForCountry(ord.eatsCommissionAmount, ordMeta.currency)}
                       </div>
                     </div>
                     <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-1.5 text-right">
                       <div className="text-[10px] font-bold text-emerald-700">Partner Share</div>
                       <div className="text-sm font-black text-emerald-700 tabular-nums">
-                        {formatPrice(ord.partnerEarningAmount)}
+                        {formatAmountForCountry(ord.partnerEarningAmount, ordMeta.currency)}
                       </div>
                     </div>
                     <div className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-1.5 text-right col-span-2 sm:col-span-1">
                       <div className="text-[10px] font-bold text-rose-700">Balance to Pay</div>
                       <div className="text-sm font-black text-rose-700 tabular-nums">
-                        {formatPrice(getOrderBalanceToPay(ord))}
+                        {formatAmountForCountry(getOrderBalanceToPay(ord), ordMeta.currency)}
                       </div>
                     </div>
                   </div>
@@ -662,7 +723,7 @@ export function AdminLiveOrdersPanel({
                         {ord.collectedByPartnerName || ord.partnerName}
                       </span>{' '}
                       ne Customer <span className="text-slate-950">{ord.customerName}</span> se{' '}
-                      {formatPrice(ord.amount)} CASH Payment liya
+                      {formatAmountForCountry(ord.amount, ordMeta.currency)} CASH Payment liya
                     </span>
                     <span className="text-[10px] font-black uppercase">
                       {clearLabel === 'Clear' ? 'Settled / Clear ✓' : clearLabel}
@@ -672,6 +733,8 @@ export function AdminLiveOrdersPanel({
 
                 {/* Unified 6-Stage Live Tracking Bar */}
                 <LiveOrderTrackingBar
+                  serviceId={ord.rawServiceId || ord.serviceId}
+                  steps={ordSteps}
                   stageIndex={ord.flowStageIndex}
                   bookingStatus={ord.bookingStatus}
                   collectedPaymentType={payBadge}
@@ -719,7 +782,10 @@ export function AdminLiveOrdersPanel({
                               );
                               return;
                             }
-                            const res = setOrderLiveTrackingStage(ord.id, nextStageIdx);
+                            const res =
+                              isSpaOrd && nextStageIdx === 4
+                                ? startSpaTimedService(ord.id)
+                                : setOrderLiveTrackingStage(ord.id, nextStageIdx);
                             if (res.ok) {
                               onNotify(
                                 `#${ord.id} updated to "${nextStageLabel}" (Synced Live <1s)`
@@ -728,7 +794,9 @@ export function AdminLiveOrdersPanel({
                           }}
                         >
                           {nextStageIdx === 5
-                            ? 'Mark Delivered / Completed →'
+                            ? isSpaOrd
+                              ? 'Complete Service →'
+                              : 'Mark Delivered / Completed →'
                             : `Next: ${nextStageLabel}`}
                         </ActionButton>
 
@@ -741,16 +809,19 @@ export function AdminLiveOrdersPanel({
                               setCompletingOrderId(ord.id);
                               return;
                             }
-                            const res = setOrderLiveTrackingStage(ord.id, idx);
+                            const res =
+                              isSpaOrd && idx === 4
+                                ? startSpaTimedService(ord.id)
+                                : setOrderLiveTrackingStage(ord.id, idx);
                             if (res.ok) {
                               onNotify(
-                                `#${ord.id} stage set to "${UNIFIED_LIVE_TRACKING_STEPS[idx]}"`
+                                `#${ord.id} stage set to "${ordSteps[idx] || UNIFIED_LIVE_TRACKING_STEPS[idx]}"`
                               );
                             }
                           }}
                           className="rounded-lg border border-slate-300 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-800"
                         >
-                          {UNIFIED_LIVE_TRACKING_STEPS.map((st, idx) => (
+                          {ordSteps.map((st, idx) => (
                             <option key={st} value={idx}>
                               {idx + 1}. {st}
                             </option>
@@ -931,17 +1002,18 @@ export function AdminLiveOrdersPanel({
                     </label>
                     <span className="font-bold text-orange-700">
                       EATS:{' '}
-                      {formatPrice(
+                      {formatAmountForCountry(
                         Math.round(
                           ord.amount *
                             (Math.max(0, Math.min(95, Number(commPctInput) || 0)) / 100) *
                             100
-                        ) / 100
+                        ) / 100,
+                        ordMeta.currency
                       )}
                     </span>
                     <span className="font-bold text-emerald-700">
                       Partner:{' '}
-                      {formatPrice(
+                      {formatAmountForCountry(
                         Math.max(
                           0,
                           ord.amount -
@@ -951,7 +1023,8 @@ export function AdminLiveOrdersPanel({
                                 100
                             ) /
                               100
-                        )
+                        ),
+                        ordMeta.currency
                       )}
                     </span>
                     <ActionButton
@@ -966,8 +1039,9 @@ export function AdminLiveOrdersPanel({
                         if (res.ok) {
                           setEditingOrderCommId(null);
                           onNotify(
-                            `Updated #${ord.id} Commission to ${commPctInput}% (EATS ${formatPrice(
-                              res.eatsCommissionAmount || 0
+                            `Updated #${ord.id} Commission to ${commPctInput}% (EATS ${formatAmountForCountry(
+                              res.eatsCommissionAmount || 0,
+                              ordMeta.currency
                             )})`
                           );
                         }

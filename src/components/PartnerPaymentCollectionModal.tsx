@@ -45,14 +45,10 @@ export const PartnerPaymentCollectionModal: React.FC<PartnerPaymentCollectionMod
 
   if (!isOpen || !order) return null;
 
-  const needsOtp = Boolean(order.deliveryOtp) && requireOtp;
+  const needsOtp = false;
 
   const handleSelect = async (paymentType: CollectedPaymentType) => {
     const cleanOtp = otpInput.trim();
-    if (needsOtp && cleanOtp !== order.deliveryOtp) {
-      setErrorText(`Please enter Customer 4-digit OTP (${order.deliveryOtp}) first.`);
-      return;
-    }
     setErrorText(null);
     setSubmittingType(paymentType);
     try {
@@ -121,7 +117,7 @@ export const PartnerPaymentCollectionModal: React.FC<PartnerPaymentCollectionMod
           <div className="flex items-center justify-between gap-2">
             <span className="font-mono font-black text-orange-500">#{order.id}</span>
             <span className="text-base font-black text-emerald-500 tabular-nums">
-              Amount Received: {formatPrice(order.amount)}
+              Collect from Customer: {formatPrice(order.amount)}
             </span>
           </div>
           <div className="font-bold truncate">
@@ -136,27 +132,43 @@ export const PartnerPaymentCollectionModal: React.FC<PartnerPaymentCollectionMod
               Booked as: {order.currentPaymentMethod}
             </div>
           )}
+          <div
+            className={`mt-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-bold leading-snug ${
+              dark
+                ? 'bg-emerald-950/60 border border-emerald-500/30 text-emerald-200'
+                : 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+            }`}
+          >
+            Collect FULL {formatPrice(order.amount)} from customer. Full amount enters your balance first, then company commission is deducted automatically in your Wallet Ledger.
+          </div>
         </div>
 
         {/* OTP Input when needed */}
         {needsOtp && (
           <div className="space-y-1">
             <label className="block text-xs font-extrabold">
-              Customer Delivery OTP * (Demo: {order.deliveryOtp})
+              Customer Service OTP *
             </label>
             <input
               type="text"
               inputMode="numeric"
+              autoComplete="one-time-code"
               maxLength={6}
               value={otpInput}
-              onChange={(e) => setOtpInput(e.target.value)}
-              placeholder={`Enter OTP (${order.deliveryOtp})`}
+              onChange={(e) => {
+                setOtpInput(e.target.value.replace(/\D/g, ''));
+                if (errorText) setErrorText(null);
+              }}
+              placeholder="Ask customer & enter 4-digit OTP"
               className={`w-full rounded-xl border-2 px-3 py-2.5 text-sm font-mono font-black tracking-widest ${
                 dark
                   ? 'bg-slate-800 border-slate-600 text-white placeholder-slate-400'
                   : 'bg-white border-slate-300 text-slate-900 placeholder-slate-400'
               }`}
             />
+            <p className={`text-[10px] font-semibold ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
+              Ask the customer for the 4-digit Service OTP shown in their Customer App.
+            </p>
           </div>
         )}
 
@@ -169,7 +181,7 @@ export const PartnerPaymentCollectionModal: React.FC<PartnerPaymentCollectionMod
         {/* 3 Mandatory Collection Buttons */}
         <div className="space-y-2.5">
           <div className={`text-[11px] font-bold uppercase tracking-wide ${dark ? 'text-slate-300' : 'text-slate-600'}`}>
-            Select One Payment Method to Complete &amp; Sync Live:
+            Confirm Payment Received &amp; Order Completed:
           </div>
 
           <button
@@ -180,10 +192,10 @@ export const PartnerPaymentCollectionModal: React.FC<PartnerPaymentCollectionMod
           >
             <span className="flex items-center gap-2.5">
               <span className="material-symbols-outlined text-[22px]">payments</span>
-              <span>CASH Liya</span>
+              <span>Cash Received / Order Completed</span>
             </span>
             <span className="text-[11px] font-extrabold bg-black/15 px-2.5 py-1 rounded-lg">
-              {submittingType === 'CASH' ? 'Saving...' : 'Cash Collected'}
+              {submittingType === 'CASH' ? 'Saving...' : 'CASH Liya'}
             </span>
           </button>
 

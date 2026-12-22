@@ -1,6 +1,9 @@
 import { useMemo, useState } from 'react';
-import { useGlobalCurrency } from '../../context/CurrencyContext';
-import { findCountryByCode } from '../../data/countriesData';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import type { CustomerAccount, PartnerAccount } from '../../utils/authStorage';
 import {
   buildProviderRecordFromPartnerAccount,
@@ -21,6 +24,7 @@ import {
   UdharServiceCategory,
   updateSuperAdminState,
 } from '../../utils/adminPanelStore';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 import { ActionButton, ConfirmActionModal } from '../ui/ActionButton';
 
 interface AdminSectionCreditUdharProps {
@@ -38,13 +42,35 @@ function addDaysIso(baseIso: string, days: number): string {
   return new Date(ts + days * 86400000).toISOString().slice(0, 10);
 }
 
+function formatUdharTotalsByCurrency(
+  entries: CreditUdharEntry[],
+  getValue: (e: CreditUdharEntry) => number
+): string {
+  const buckets = new Map<string, number>();
+  for (const e of entries) {
+    const val = Number(getValue(e) || 0);
+    if (val === 0 && entries.length > 0) continue;
+    const meta = resolveCountryMeta({
+      countryCode: e.countryCode,
+      city: e.city,
+      mobile: e.mobile,
+    });
+    buckets.set(meta.currency, (buckets.get(meta.currency) || 0) + val);
+  }
+  if (buckets.size === 0) {
+    return formatAmountForCountry(0, 'AED');
+  }
+  return Array.from(buckets.entries())
+    .map(([cur, amt]) => formatAmountForCountry(amt, cur))
+    .join(' · ');
+}
+
 export function AdminSectionCreditUdhar({
   panel,
   customers,
   partners,
   onNotify,
 }: AdminSectionCreditUdharProps) {
-  const { formatPrice } = useGlobalCurrency();
   const effectiveCountry = getEffectiveAdminCountryFilter(panel);
 
   const [filterCountryMode, setFilterCountryMode] = useState<'active' | 'all'>('all');
@@ -204,19 +230,20 @@ export function AdminSectionCreditUdhar({
     });
   }, [countryScopedLedger, tabFilter, searchQuery, todayMs]);
 
-  const totalDue1mAmount = useMemo(
-    () => oneMonthDueList.reduce((sum, e) => sum + getCreditUdharRemaining(e), 0),
+  const totalDue1mSummary = useMemo(
+    () => formatUdharTotalsByCurrency(oneMonthDueList, (e) => getCreditUdharRemaining(e)),
     [oneMonthDueList]
   );
-  const totalActiveUdhar = useMemo(
+  const totalActiveUdharSummary = useMemo(
     () =>
-      countryScopedLedger
-        .filter((e) => !isCreditUdharInactive(e))
-        .reduce((sum, e) => sum + getCreditUdharRemaining(e), 0),
+      formatUdharTotalsByCurrency(
+        countryScopedLedger.filter((e) => !isCreditUdharInactive(e)),
+        (e) => getCreditUdharRemaining(e)
+      ),
     [countryScopedLedger]
   );
-  const totalCollected = useMemo(
-    () => countryScopedLedger.reduce((sum, e) => sum + (e.paidAmount || 0), 0),
+  const totalCollectedSummary = useMemo(
+    () => formatUdharTotalsByCurrency(countryScopedLedger, (e) => e.paidAmount || 0),
     [countryScopedLedger]
   );
 
@@ -269,10 +296,15 @@ export function AdminSectionCreditUdhar({
     setAmountInput('');
     setNoteInput('');
     const dueNow = isCreditUdharOneMonthDue(nextEntry, Date.now());
+    const addedMeta = resolveCountryMeta({
+      countryCode: nextEntry.countryCode,
+      city: nextEntry.city,
+      mobile: nextEntry.mobile,
+    });
     onNotify(
       dueNow
-        ? `Added ${cleanName} (${formatPrice(numAmount)}) — 1 Month Completed, shown at TOP Alert!`
-        : `Credit / Udhar added for ${cleanName} (${catMeta.label} · 1-Month Due Date: ${dueIso}) ✅`
+        ? `Added ${cleanName} (${formatAmountForCountry(numAmount, addedMeta.currency)}) — 1 Month Completed, shown at TOP Alert!`
+        : `Credit / Udhar added for ${cleanName} (${catMeta.label} · ${addedMeta.currency} · 1-Month Due Date: ${dueIso}) ✅`
     );
     return true;
   };
@@ -345,10 +377,15 @@ export function AdminSectionCreditUdhar({
       ),
     }));
     void syncUdharStateToServer(nextState);
+    const targetMeta = resolveCountryMeta({
+      countryCode: partialTarget.countryCode,
+      city: partialTarget.city,
+      mobile: partialTarget.mobile,
+    });
     onNotify(
       settled
         ? `${partialTarget.fullName} Credit / Udhar fully cleared ✅`
-        : `Recorded ${formatPrice(Math.min(payAmt, rem))} payment from ${partialTarget.fullName} ✅`
+        : `Recorded ${formatAmountForCountry(Math.min(payAmt, rem), targetMeta.currency)} payment from ${partialTarget.fullName} ✅`
     );
     setPartialTarget(null);
     setPartialAmountInput('');
@@ -384,7 +421,7 @@ export function AdminSectionCreditUdhar({
           <div className="flex items-center gap-2">
             {oneMonthDueList.length > 0 && (
               <span className="px-3 py-1 rounded-xl bg-rose-600 text-white text-xs font-black shadow-xs">
-                Total 1M Due: {formatPrice(totalDue1mAmount)}
+                Total 1M Due: {totalDue1mSummary}
               </span>
             )}
             <div className="inline-flex rounded-lg bg-white border border-slate-300 p-0.5 text-[10px] font-extrabold">
@@ -419,7 +456,12 @@ export function AdminSectionCreditUdhar({
             {oneMonthDueList.map((entry) => {
               const remaining = getCreditUdharRemaining(entry);
               const ageDays = getCreditUdharAgeDays(entry, todayMs);
-              const cMeta = findCountryByCode(entry.countryCode);
+              const cMeta = resolveCountryMeta({
+                countryCode: entry.countryCode,
+                city: entry.city,
+                mobile: entry.mobile,
+              });
+              const formattedPhone = formatPhoneWithCountryCode(entry.mobile, cMeta.code);
               return (
                 <div
                   key={`top-${entry.id}`}
@@ -436,8 +478,12 @@ export function AdminSectionCreditUdhar({
                       >
                         {entry.accountType === 'partner' ? 'Partner' : 'Customer'}
                       </span>
+                      <CountryFlagBadge code={cMeta.code} flag={cMeta.flag} name={cMeta.name} size={14} />
                       <span className="font-extrabold text-sm text-slate-950 truncate">
                         {entry.fullName}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-black text-slate-700 shrink-0">
+                        {cMeta.code} ({cMeta.dialCode}) · {cMeta.currency}
                       </span>
                     </div>
                     <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-black uppercase">
@@ -448,7 +494,7 @@ export function AdminSectionCreditUdhar({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="text-slate-700 font-semibold space-y-0.5">
                       <div>
-                        📱 {entry.mobile} · {cMeta?.flag || '🌍'} {entry.city}
+                        <span className="font-mono">{formattedPhone}</span> · {cMeta.name} ({entry.city})
                         {entry.serviceLabel ? ` · ${entry.serviceLabel}` : ''}
                       </div>
                       <div className="text-[11px] text-slate-500">
@@ -458,7 +504,7 @@ export function AdminSectionCreditUdhar({
                     <div className="text-right">
                       <div className="text-[10px] font-bold text-rose-700 uppercase">Remaining Udhar</div>
                       <div className="text-base font-black text-rose-700">
-                        {formatPrice(remaining)}
+                        {formatAmountForCountry(remaining, cMeta.currency)}
                       </div>
                     </div>
                   </div>
@@ -504,24 +550,24 @@ export function AdminSectionCreditUdhar({
           <div className="font-bold text-rose-700 uppercase text-[10px]">
             1 Month+ Overdue Accounts
           </div>
-          <div className="text-xl font-black text-rose-900 mt-0.5">
-            {oneMonthDueList.length} · {formatPrice(totalDue1mAmount)}
+          <div className="text-lg font-black text-rose-900 mt-0.5">
+            {oneMonthDueList.length} · {totalDue1mSummary}
           </div>
         </div>
         <div className="rounded-xl bg-amber-50 border border-amber-200 p-3.5">
           <div className="font-bold text-amber-800 uppercase text-[10px]">
             Total Pending Credit / Udhar
           </div>
-          <div className="text-xl font-black text-amber-950 mt-0.5">
-            {formatPrice(totalActiveUdhar)}
+          <div className="text-lg font-black text-amber-950 mt-0.5">
+            {totalActiveUdharSummary}
           </div>
         </div>
         <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5">
           <div className="font-bold text-emerald-700 uppercase text-[10px]">
             Total Recovered / Paid
           </div>
-          <div className="text-xl font-black text-emerald-900 mt-0.5">
-            {formatPrice(totalCollected)}
+          <div className="text-lg font-black text-emerald-900 mt-0.5">
+            {totalCollectedSummary}
           </div>
         </div>
       </section>
@@ -578,7 +624,7 @@ export function AdminSectionCreditUdhar({
             {(accountType === 'partner' ? partnerDirectoryOptions : customerDirectoryOptions).map(
               (item) => (
                 <option key={item.id} value={item.id}>
-                  {item.name} ({item.city})
+                  {item.name} ({item.city} · {item.countryCode})
                 </option>
               )
             )}
@@ -629,7 +675,9 @@ export function AdminSectionCreditUdhar({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
           <label className="space-y-1">
-            <span className="text-[11px] font-bold text-slate-700 block">Credit / Udhar Amount *</span>
+            <span className="text-[11px] font-bold text-slate-700 block">
+              Credit / Udhar Amount ({resolveCountryMeta({ countryCode, city, mobile }).currency}) *
+            </span>
             <input
               type="number"
               min={1}
@@ -731,7 +779,12 @@ export function AdminSectionCreditUdhar({
               const is5d = isCreditUdharFiveDaysDue(entry, todayMs);
               const isInactive = isCreditUdharInactive(entry);
               const cat = resolveUdharCategory(entry);
-              const cMeta = findCountryByCode(entry.countryCode);
+              const cMeta = resolveCountryMeta({
+                countryCode: entry.countryCode,
+                city: entry.city,
+                mobile: entry.mobile,
+              });
+              const formattedPhone = formatPhoneWithCountryCode(entry.mobile, cMeta.code);
 
               return (
                 <div
@@ -760,6 +813,10 @@ export function AdminSectionCreditUdhar({
                         </span>
                         <span className="px-2 py-0.5 rounded bg-slate-800 text-white text-[10px] font-black uppercase">
                           {cat.label}
+                        </span>
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-black text-slate-800">
+                          <CountryFlagBadge code={cMeta.code} flag={cMeta.flag} name={cMeta.name} size={13} />
+                          <span>{cMeta.code} ({cMeta.dialCode}) · {cMeta.currency}</span>
                         </span>
                         <span className="font-extrabold text-sm text-slate-950">
                           {entry.fullName}
@@ -795,9 +852,9 @@ export function AdminSectionCreditUdhar({
                       </div>
 
                       <div className="text-xs text-slate-700 font-semibold flex flex-wrap gap-x-3 gap-y-0.5">
-                        <span>📱 {entry.mobile}</span>
+                        <span className="font-mono">{formattedPhone}</span>
                         <span>
-                          {cMeta?.flag || '🌍'} {cMeta?.name || entry.countryCode} · {entry.city}
+                          {cMeta.name} · {entry.city}
                         </span>
                         <span>🏷️ {cat.label}</span>
                       </div>
@@ -811,7 +868,7 @@ export function AdminSectionCreditUdhar({
                     <div className="flex flex-wrap items-center gap-3 shrink-0">
                       <div className="text-right">
                         <div className="text-[10px] font-bold text-slate-500 uppercase">
-                          Total: {formatPrice(entry.amount)} · Paid: {formatPrice(entry.paidAmount)}
+                          Total: {formatAmountForCountry(entry.amount, cMeta.currency)} · Paid: {formatAmountForCountry(entry.paidAmount, cMeta.currency)}
                         </div>
                         <div
                           className={`text-base font-black ${
@@ -822,7 +879,7 @@ export function AdminSectionCreditUdhar({
                                 : 'text-slate-950'
                           }`}
                         >
-                          Due: {formatPrice(remaining)}
+                          Due: {formatAmountForCountry(remaining, cMeta.currency)}
                         </div>
                       </div>
 
@@ -925,7 +982,15 @@ export function AdminSectionCreditUdhar({
             <div>
               <h4 className="text-base font-extrabold text-slate-950">Record Credit Payment</h4>
               <p className="text-xs text-slate-600 mt-0.5">
-                {partialTarget.fullName} · Remaining: {formatPrice(getCreditUdharRemaining(partialTarget))}
+                {partialTarget.fullName} · Remaining:{' '}
+                {formatAmountForCountry(
+                  getCreditUdharRemaining(partialTarget),
+                  resolveCountryMeta({
+                    countryCode: partialTarget.countryCode,
+                    city: partialTarget.city,
+                    mobile: partialTarget.mobile,
+                  }).currency
+                )}
               </p>
             </div>
             <input
@@ -950,7 +1015,18 @@ export function AdminSectionCreditUdhar({
       <ConfirmActionModal
         isOpen={Boolean(deleteTarget)}
         title="Delete Credit / Udhar Entry?"
-        message={`Remove record for "${deleteTarget?.fullName}" (${deleteTarget ? formatPrice(deleteTarget.amount) : ''})?`}
+        message={`Remove record for "${deleteTarget?.fullName}" (${
+          deleteTarget
+            ? formatAmountForCountry(
+                deleteTarget.amount,
+                resolveCountryMeta({
+                  countryCode: deleteTarget.countryCode,
+                  city: deleteTarget.city,
+                  mobile: deleteTarget.mobile,
+                }).currency
+              )
+            : ''
+        })?`}
         confirmVariant="delete"
         confirmLabel="Yes, Delete"
         onCancel={() => setDeleteTarget(null)}

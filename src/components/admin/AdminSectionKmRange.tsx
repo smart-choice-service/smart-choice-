@@ -9,9 +9,11 @@ import {
 } from '../../utils/adminPanelStore';
 import {
   clampServiceRadiusKm,
+  DEFAULT_GLOBAL_RADIUS_KM,
   DEFAULT_SERVICE_RADIUS_KM,
   hydrateServiceRadiusFromServer,
   updateAllServiceRadiusKm,
+  updateGlobalServiceRadiusKm,
   updateServiceRadiusKm,
   useZoneControl,
   ZONE_SERVICE_IDS,
@@ -34,7 +36,9 @@ export const AdminSectionKmRange: React.FC<AdminSectionKmRangeProps> = ({
 }) => {
   const zoneState = useZoneControl();
   const [drafts, setDrafts] = useState<Partial<Record<ZoneServiceId, string>>>({});
-  const [bulkKmInput, setBulkKmInput] = useState<string>('25');
+  const [bulkKmInput, setBulkKmInput] = useState<string>(() =>
+    String(zoneState.maxServiceRadiusKm ?? DEFAULT_GLOBAL_RADIUS_KM)
+  );
 
   useEffect(() => {
     void hydrateServiceRadiusFromServer();
@@ -65,7 +69,8 @@ export const AdminSectionKmRange: React.FC<AdminSectionKmRangeProps> = ({
   }, [panel.providers]);
 
   const handleSaveSingle = (svcId: ZoneServiceId, label: string, overrideKm?: number) => {
-    const current = zoneState.serviceRadiusKm[svcId] ?? DEFAULT_SERVICE_RADIUS_KM[svcId] ?? 50;
+    const current =
+      zoneState.serviceRadiusKm[svcId] ?? DEFAULT_SERVICE_RADIUS_KM[svcId] ?? DEFAULT_GLOBAL_RADIUS_KM;
     const raw = overrideKm !== undefined ? overrideKm : drafts[svcId] ?? current;
     const nextKm = clampServiceRadiusKm(raw, current);
     updateServiceRadiusKm(svcId, nextKm);
@@ -79,28 +84,30 @@ export const AdminSectionKmRange: React.FC<AdminSectionKmRangeProps> = ({
     const payload: Partial<Record<ZoneServiceId, number>> = {};
     const nextDrafts: Partial<Record<ZoneServiceId, string>> = {};
     for (const meta of ZONE_SERVICE_META) {
-      const current = zoneState.serviceRadiusKm[meta.id] ?? DEFAULT_SERVICE_RADIUS_KM[meta.id] ?? 50;
+      const current =
+        zoneState.serviceRadiusKm[meta.id] ??
+        DEFAULT_SERVICE_RADIUS_KM[meta.id] ??
+        DEFAULT_GLOBAL_RADIUS_KM;
       const safeKm = clampServiceRadiusKm(drafts[meta.id] ?? current, current);
       payload[meta.id] = safeKm;
       nextDrafts[meta.id] = String(safeKm);
     }
-    updateAllServiceRadiusKm(payload);
+    const maxKm = Math.max(...Object.values(payload).map((v) => Number(v) || 0), DEFAULT_GLOBAL_RADIUS_KM);
+    updateAllServiceRadiusKm(payload, { maxServiceRadiusKm: maxKm });
     setDrafts(nextDrafts);
-    onNotify('All 8 Services Kilometer Ranges saved and synced to Customer & Partner apps!');
+    onNotify('All 8 Services Kilometer Ranges saved and synced live to Firestore!');
   };
 
   const handleApplyBulkAll = () => {
-    const safeBulk = clampServiceRadiusKm(bulkKmInput, 25);
-    const payload: Partial<Record<ZoneServiceId, number>> = {};
+    const safeBulk = clampServiceRadiusKm(bulkKmInput, DEFAULT_GLOBAL_RADIUS_KM);
     const nextDrafts: Partial<Record<ZoneServiceId, string>> = {};
     for (const meta of ZONE_SERVICE_META) {
-      payload[meta.id] = safeBulk;
       nextDrafts[meta.id] = String(safeBulk);
     }
-    updateAllServiceRadiusKm(payload);
+    updateGlobalServiceRadiusKm(safeBulk);
     setDrafts(nextDrafts);
     setBulkKmInput(String(safeBulk));
-    onNotify(`All 8 Services KM Range updated to ${safeBulk} KM!`);
+    onNotify(`Global Service Range updated to ${safeBulk} KM across all 8 services in Firestore!`);
   };
 
   const handleModeToggle = (svcId: ZoneServiceId, label: string, mode: AutoManualMode) => {
@@ -109,7 +116,8 @@ export const AdminSectionKmRange: React.FC<AdminSectionKmRangeProps> = ({
   };
 
   const dirtyCount = ZONE_SERVICE_META.filter((m) => {
-    const current = zoneState.serviceRadiusKm[m.id] ?? DEFAULT_SERVICE_RADIUS_KM[m.id] ?? 50;
+    const current =
+      zoneState.serviceRadiusKm[m.id] ?? DEFAULT_SERVICE_RADIUS_KM[m.id] ?? DEFAULT_GLOBAL_RADIUS_KM;
     const draftVal = drafts[m.id];
     return draftVal !== undefined && String(current) !== String(clampServiceRadiusKm(draftVal, current));
   }).length;
@@ -206,7 +214,10 @@ export const AdminSectionKmRange: React.FC<AdminSectionKmRangeProps> = ({
       {/* 8 Individual Service KM Cards */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {ZONE_SERVICE_META.map((svc, idx) => {
-          const currentKm = zoneState.serviceRadiusKm[svc.id] ?? DEFAULT_SERVICE_RADIUS_KM[svc.id] ?? 50;
+          const currentKm =
+            zoneState.serviceRadiusKm[svc.id] ??
+            DEFAULT_SERVICE_RADIUS_KM[svc.id] ??
+            DEFAULT_GLOBAL_RADIUS_KM;
           const draftStr = drafts[svc.id] ?? String(currentKm);
           const draftNum = clampServiceRadiusKm(draftStr, currentKm);
           const isEdited = drafts[svc.id] !== undefined && draftNum !== currentKm;

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { SubAppMenuButton } from './SubAppMenuButton';
 import { useGlobalCurrency } from '../context/CurrencyContext';
 import { CountryItem, findCountryByCode } from '../data/countriesData';
 import { ServiceItem } from '../data/servicesData';
@@ -15,6 +16,7 @@ import {
 import { processSuperAppCustomerPayment } from '../utils/customerWalletLedger';
 import { openDeviceAppMicrophoneSettings } from '../utils/microphonePermission';
 import {
+  hydratePartnerRegistrationsFromServer,
   resolveAssignedPartner,
   syncCustomerAccountToServer,
 } from '../utils/realtimeOrderSync';
@@ -22,14 +24,14 @@ import {
   acceptFinanceOrder,
   advanceFinanceOrderFlow,
   BOOKINGS_SYNCED_EVENT,
-  checkCountryPartnerAvailability,
+  ensureCountryPartnerAvailabilityWithServer,
   getServiceFinanceState,
   PaymentMethodOption,
   recordServiceOrderToFinanceLedger,
   useServiceFinance,
 } from '../utils/serviceFinanceStore';
 import {
-  getCustomerOrdersCountryBanner,
+  extractCityFromText,
   getNoPartnerAvailableMessage,
   isSameCountry,
 } from '../utils/countryMatching';
@@ -39,6 +41,7 @@ import {
   useDeliveryBoyStore,
 } from '../utils/deliveryBoyStore';
 import { CustomerAssignedRiderCard } from './CustomerAssignedRiderCard';
+import { useOrderChatUnreadCounts } from '../utils/orderGroupChatStore';
 import { OrderGroupChatView } from './OrderGroupChatView';
 import { ServiceWalletProfileModal } from './ServiceWalletProfileModal';
 import {
@@ -48,6 +51,7 @@ import {
   useGoogleMapsClientConfig,
 } from './GoogleMapsWidgets';
 import type { ServiceBillData } from '../utils/pdfGenerator';
+import { PartnerAccountShell } from './PartnerAccountShell';
 import { ServiceInvoiceModal } from './ServiceInvoiceModal';
 
 interface MarketplaceScreenProps {
@@ -78,6 +82,18 @@ export function MarketplaceScreen({
   onCountryChange,
   onOrderConfirmed,
 }: MarketplaceScreenProps) {
+  if (session.activeRole === 'partner' && session.partnersByService.marketplace) {
+    return (
+      <PartnerAccountShell
+        serviceId="marketplace"
+        serviceTitle={service.title}
+        session={session}
+        onBack={onBack}
+        onOrderConfirmed={onOrderConfirmed}
+        theme="light"
+      />
+    );
+  }
   return (
     <MarketplaceCustomerView
       service={service}
@@ -95,7 +111,7 @@ function MarketplaceCustomerView({
   onBack,
   onOrderConfirmed,
 }: MarketplaceScreenProps) {
-  const { selectedCountry, formatPrice } = useGlobalCurrency();
+  const { selectedCountry, formatPrice, language } = useGlobalCurrency();
   const mapsConfig = useGoogleMapsClientConfig();
   const [liveSession, setLiveSession] = useState<AuthSession>(() => getAuthSession());
   const [showLiveShopMap, setShowLiveShopMap] = useState(false);
@@ -275,6 +291,12 @@ function MarketplaceCustomerView({
       o.serviceId === 'marketplace' &&
       (!o.countryCode || o.countryCode.toUpperCase() === selectedCountry.code.toUpperCase())
   );
+  const { totalUnread: mktUnreadChatCount } = useOrderChatUnreadCounts(
+    'customer',
+    session.customer?.id || session.customer?.email || 'customer',
+    'marketplace',
+    { fallbackOrderIds: marketplaceOrders.map((o) => o.id) }
+  );
   const { panel } = useSuperAdminPanel();
   const marketRule = finance.rules.marketplace;
 
@@ -330,8 +352,13 @@ function MarketplaceCustomerView({
     'Card';
 
   useEffect(() => {
+    void hydratePartnerRegistrationsFromServer({ summary: true });
+  }, []);
+
+  useEffect(() => {
     const seenBridgeIds = new Set<string>();
-    const onMsg = (ev: MessageEvent) => {
+    const pendingBridgeIds = new Set<string>();
+    const onMsg = async (ev: MessageEvent) => {
       if (!ev.data || typeof ev.data !== 'object') return;
       if (ev.data.type === 'SC_MKT_BACK_HANDLED') {
         if (mktBackTimerRef.current) {
@@ -355,6 +382,10 @@ function MarketplaceCustomerView({
       if (ev.data.type === 'SC_MKT_OPEN_ORDER_GROUP_CHAT') {
         setMktChatOrderId(typeof ev.data.orderId === 'string' ? ev.data.orderId : null);
         setMktGroupChatOpen(true);
+        return;
+      }
+      if (ev.data.type === 'SC_MKT_SCREEN' && ev.data.screen === 'account') {
+        setIsProfileModalOpen(true);
         return;
       }
       if (ev.data.type === 'SC_MARKETPLACE_CONNECT_DELIVERY_BOY') {
@@ -456,7 +487,7 @@ function MarketplaceCustomerView({
           distanceKm?: number;
         };
         const ordId = rawOrder.id || `MKT-${Math.floor(1000 + Math.random() * 8999)}`;
-        if (seenBridgeIds.has(ordId)) return;
+        if (seenBridgeIds.has(ordId) || pendingBridgeIds.has(ordId)) return;
 
         const amt = Number(rawOrder.amount || 0);
         if (!Number.isFinite(amt) || amt <= 0) return;
@@ -472,15 +503,22 @@ function MarketplaceCustomerView({
 
         const preferredPartner =
           rawOrder.sellerMart || rawOrder.sellerName || defaultSellerName;
-        const mktAvailability = checkCountryPartnerAvailability({
-          serviceId: 'marketplace',
-          countryCode: buyerCountryCode,
-          address: rawOrder.deliveryAddress,
-          distanceKm:
-            typeof rawOrder.distanceKm === 'number' ? rawOrder.distanceKm : undefined,
-          preferredPartnerName: preferredPartner,
-        });
-        if (!mktAvailability.matched) {
+        pendingBridgeIds.add(ordId);
+        let mktAvailability: Awaited<ReturnType<typeof ensureCountryPartnerAvailabilityWithServer>>;
+        try {
+          mktAvailability = await ensureCountryPartnerAvailabilityWithServer({
+            serviceId: 'marketplace',
+            countryCode: buyerCountryCode,
+            address: rawOrder.deliveryAddress,
+            distanceKm:
+              typeof rawOrder.distanceKm === 'number' ? rawOrder.distanceKm : undefined,
+            preferredPartnerName: preferredPartner,
+          });
+        } finally {
+          pendingBridgeIds.delete(ordId);
+        }
+        const hasListingSeller = Boolean(rawOrder.sellerName || rawOrder.sellerMart);
+        if (!mktAvailability.matched && !hasListingSeller) {
           onOrderConfirmed(mktAvailability.message);
           return;
         }
@@ -495,6 +533,7 @@ function MarketplaceCustomerView({
           try {
             processSuperAppCustomerPayment({
               serviceLabel: 'Marketplace',
+              serviceScope: 'marketplace',
               orderId: ordId,
               amount: amt,
               paymentMethod: 'Wallet',
@@ -555,12 +594,8 @@ function MarketplaceCustomerView({
           delivFee > 0 ? ` (+ ${formatPrice(delivFee)} delivery)` : ' (Free Shipping)'
         }`;
 
-        const custFallbackCoords = resolveEntityCoords({
-          countryCode: buyerCountryCode,
-          countryName: selectedCountry.name,
-          city: resolvedMktPartner.partnerCity,
-          area: deliveryAddr,
-        });
+        const explicitMktCity =
+          extractCityFromText(deliveryAddr, buyerCountryCode) || undefined;
         const rec = recordServiceOrderToFinanceLedger({
           id: ordId,
           serviceId: 'marketplace',
@@ -581,9 +616,8 @@ function MarketplaceCustomerView({
           paymentMethod: normalizedMethod,
           countryCode: buyerCountryCode,
           orderCountry: selectedCountry.name,
-          orderCity: resolvedMktPartner.partnerCity,
-          customerLat: custFallbackCoords.lat,
-          customerLng: custFallbackCoords.lng,
+          orderCity: explicitMktCity,
+          hasExplicitLocation: false,
           fulfillmentType: rawOrder.fulfillmentType === 'pickup' ? 'pickup' : 'delivery',
           deliveryCharge: rawOrder.fulfillmentType === 'pickup' ? 0 : delivFee,
           distanceKm:
@@ -647,75 +681,24 @@ function MarketplaceCustomerView({
     onOrderConfirmed,
   ]);
 
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('sc-sync-translation'));
+  }, [language, isFrameLoaded]);
+
   return (
     <div className="h-[100dvh] w-full flex flex-col bg-[#f7f9fb] text-on-surface overflow-hidden relative">
-      <header className="sticky top-0 z-40 px-2.5 py-1.5 bg-emerald-50 border-b border-emerald-200 text-emerald-900 text-[11px] font-bold flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={handleMarketplaceTopBackButton}
-            aria-label="Back to Menu"
-            className="h-7 px-2.5 rounded-lg bg-[#050d25] hover:bg-slate-800 text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs transition-colors cursor-pointer shrink-0"
-          >
-            <span className="material-symbols-outlined text-[15px]">arrow_back</span>
-            <span>Back</span>
-          </button>
-          <span className="truncate hidden sm:inline">
-            {getCustomerOrdersCountryBanner(session.customer?.countryCode || selectedCountry.code)}
-          </span>
-        </div>
-        <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar shrink">
-          <button
-            type="button"
-            onClick={() => setShowMktOrdersDrawer(true)}
-            className="px-2 py-0.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-100 text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors"
-          >
-            <span className="material-symbols-outlined text-[13px] text-emerald-700">
-              delivery_dining
-            </span>
-            <span>Orders ({marketplaceOrders.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setIsProfileModalOpen(true)}
-            className="px-2 py-0.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors"
-          >
-            <span className="material-symbols-outlined text-[13px] text-indigo-600">
-              qr_code_2
-            </span>
-            <span>Profile &amp; QR</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMktChatOrderId(marketplaceOrders[0]?.id || null);
-              setMktGroupChatOpen(true);
-            }}
-            className="px-2 py-0.5 rounded-lg border border-orange-300 bg-orange-50 text-orange-800 hover:bg-orange-100 text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors"
-          >
-            <span className="material-symbols-outlined text-[13px] text-[#FF6B35]">
-              forum
-            </span>
-            <span>Group Chat</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowLiveShopMap((v) => !v)}
-            className={`px-2 py-0.5 rounded-lg border text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-              showLiveShopMap
-                ? 'bg-slate-900 border-slate-900 text-white'
-                : 'bg-white border-emerald-300 text-emerald-800 hover:bg-emerald-100'
-            }`}
-          >
-            <span className="material-symbols-outlined text-[13px] text-[#FF6B35]">
-              location_on
-            </span>
-            <span>{showLiveShopMap ? 'Hide Map' : 'Live Map'}</span>
-          </button>
-          <span className="text-[10px] font-mono bg-white border border-emerald-200 px-1.5 py-0.5 rounded shrink-0">
-            {selectedCountry.flag} {selectedCountry.code}
-          </span>
-        </div>
+      <header className="sticky top-0 z-40 bg-white border-b border-slate-200 px-3 sm:px-4 h-14 flex items-center gap-2.5 shrink-0 shadow-2xs">
+        <SubAppMenuButton
+          currentServiceId="marketplace"
+          onGoHome={handleMarketplaceTopBackButton}
+          variant="dark"
+        />
+        <h1
+          className="text-sm sm:text-[15px] font-extrabold tracking-tight text-slate-900 uppercase whitespace-nowrap truncate"
+          style={{ fontFamily: 'Space Grotesk, sans-serif' }}
+        >
+          SMART CHOICE MARKETPLACE
+        </h1>
       </header>
 
       {showLiveShopMap && (() => {
@@ -806,6 +789,7 @@ function MarketplaceCustomerView({
                 },
                 '*'
               );
+              window.dispatchEvent(new CustomEvent('sc-sync-translation'));
             } catch {
               // ignore
             }
@@ -967,7 +951,7 @@ function MarketplaceCustomerView({
                 <span className="material-symbols-outlined text-[18px] text-[#FF6B35]">
                   forum
                 </span>
-                <span>Marketplace Order Group Chat (Customer · Seller · Delivery Boy)</span>
+                <span>Order Chat</span>
               </div>
               <button
                 type="button"
@@ -1014,8 +998,99 @@ function MarketplaceCustomerView({
         onClose={() => setIsProfileModalOpen(false)}
         serviceId={service.id}
         serviceTitle={service.title}
+        headerTitle="SMART CHOICE MARKETPLACE — Profile"
         session={session}
         onNotify={onOrderConfirmed}
+        profileTopSection={
+          <div className="space-y-3">
+            {/* 1. My Profile & QR Code */}
+            <section className="rounded-2xl bg-indigo-50 border border-indigo-200 p-3.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-12 h-12 rounded-xl bg-white border border-indigo-200 flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-[32px] text-slate-900">
+                    qr_code_2
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold text-indigo-950 truncate">
+                    My Profile &amp; QR Code
+                  </div>
+                  <div className="text-[11px] font-mono font-bold text-indigo-700 truncate">
+                    SC-{(session.customer?.id || activeCustomerName || 'MEMBER').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toUpperCase()}
+                  </div>
+                  <div className="text-[10px] text-indigo-900/75 truncate">
+                    {selectedCountry.flag} {selectedCountry.name} · Verified Member
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsProfileModalOpen(false);
+                  setMktChatOrderId(marketplaceOrders[0]?.id || null);
+                  setMktGroupChatOpen(true);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-white border border-indigo-200 text-indigo-900 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <span className="material-symbols-outlined text-[15px] text-[#FF6B35]">forum</span>
+                <span>Chat{mktUnreadChatCount > 0 ? ` (${mktUnreadChatCount})` : ''}</span>
+              </button>
+            </section>
+
+            {/* 2. My Orders (Moved from top bar into Profile) */}
+            <section className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="material-symbols-outlined text-[19px] text-emerald-700">
+                    shopping_bag
+                  </span>
+                  <h3 className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
+                    My Orders ({marketplaceOrders.length})
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsProfileModalOpen(false);
+                    setShowMktOrdersDrawer(true);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  View All Orders
+                </button>
+              </div>
+              {marketplaceOrders.length === 0 ? (
+                <p className="text-[11px] text-slate-500">
+                  No Marketplace orders placed yet in {selectedCountry.name}.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {marketplaceOrders.slice(0, 3).map((ord) => (
+                    <div
+                      key={ord.id}
+                      className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900 truncate">
+                          #{ord.id} · {ord.partnerName}
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate">{ord.summary}</div>
+                      </div>
+                      <span className="font-extrabold text-emerald-700 shrink-0 tabular-nums">
+                        {formatPrice(ord.amount)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* 3. My Referral Header (pairs directly with Referral card below) */}
+            <div className="px-1 text-[11px] font-extrabold uppercase tracking-wide text-amber-800">
+              My Referral — Invite &amp; Earn AED 20 &amp; My Wallet Balance
+            </div>
+          </div>
+        }
       />
       <ServiceInvoiceModal
         open={Boolean(invoiceBill)}

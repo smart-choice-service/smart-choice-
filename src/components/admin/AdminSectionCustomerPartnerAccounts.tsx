@@ -17,6 +17,7 @@ import {
   patchCustomerApprovalOnServer,
   patchPartnerApprovalOnServer,
 } from '../../utils/realtimeOrderSync';
+import { updateFirestoreUserStatusAsAdmin } from '../../firebase';
 import { removeCustomerAccountById, removePartnerAccountById } from '../../utils/adminServicesStore';
 import {
   type AdminProviderRecord,
@@ -35,8 +36,15 @@ import {
   normalizeDocPhotoUrl,
 } from '../../utils/partnerDocumentsFirebase';
 import { ResilientImage } from '../ResilientImage';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 import { AdminPaginationBar } from './AdminPaginationBar';
 import { PartnerDocumentsSection } from './PartnerDocumentsSection';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
+import { resolvePartnerIdAccountInfo } from '../../utils/partnerIdAccount';
 
 interface AdminSectionCustomerPartnerAccountsProps {
   panel: SuperAdminPanelState;
@@ -64,13 +72,19 @@ interface UnifiedAccountCard {
   countryCode: string;
   countryFlag: string;
   countryName: string;
+  countryCurrency: string;
+  dialCode: string;
   city: string;
   serviceId: string;
   serviceLabel: string;
+  partnerId?: string;
+  idAccountNumber?: string;
+  idNumber?: string;
   status: 'pending' | 'approved' | 'rejected' | 'blocked';
   rejectReason?: string;
   photoUrl: string;
   createdAt: string;
+  walletOrEarningSummary: string;
   rawCustomer?: CustomerAccount;
   rawOverride?: AdminUserOverride;
   rawProvider?: AdminProviderRecord;
@@ -235,6 +249,7 @@ export function AdminSectionCustomerPartnerAccounts({
 
   const [roleFilter, setRoleFilter] = useState<AccountRoleFilter>('all');
   const [statusFilter, setStatusFilter] = useState<AccountStatusFilter>('all');
+  const [countryFilter, setCountryFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedDocsKeys, setExpandedDocsKeys] = useState<Record<string, boolean>>({});
   const [expandedInlinePhotosKeys, setExpandedInlinePhotosKeys] = useState<Record<string, boolean>>({});
@@ -246,7 +261,7 @@ export function AdminSectionCustomerPartnerAccounts({
 
   useEffect(() => {
     setAccountPage(1);
-  }, [roleFilter, statusFilter, searchQuery]);
+  }, [roleFilter, statusFilter, countryFilter, searchQuery]);
 
   const unifiedAccounts = useMemo<UnifiedAccountCard[]>(() => {
     const cards: UnifiedAccountCard[] = [];
@@ -256,12 +271,17 @@ export function AdminSectionCustomerPartnerAccounts({
     customers.forEach((c) => {
       seenCustomerIds.add(c.id);
       const ov = panel.userOverrides[c.id];
+      const rawMobile = (ov?.contactOverride && ov.contactOverride.trim()) || c.mobile || '';
       const cc = resolveRecordCountryCode({
         countryCode: ov?.countryCode || c.countryCode,
         city: ov?.city || c.city,
-        mobile: ov?.contactOverride || c.mobile,
+        mobile: rawMobile,
       });
-      const countryMeta = findCountryByCode(cc);
+      const cMeta = resolveCountryMeta({
+        countryCode: cc,
+        city: ov?.city || c.city,
+        mobile: rawMobile,
+      });
       const rawStatus =
         ov?.accountStatus === 'blocked' || ov?.blocked
           ? 'blocked'
@@ -271,7 +291,8 @@ export function AdminSectionCustomerPartnerAccounts({
               ? 'pending'
               : 'approved';
       const email = (ov?.email && ov.email.trim()) || (c.email && c.email.trim()) || 'No Email';
-      const mobile = (ov?.contactOverride && ov.contactOverride.trim()) || c.mobile || '—';
+      const mobile = formatPhoneWithCountryCode(rawMobile, cMeta.code);
+      const walletBal = Number(ov?.walletBalance ?? 0);
 
       cards.push({
         uid: `customer:${c.id}`,
@@ -279,9 +300,11 @@ export function AdminSectionCustomerPartnerAccounts({
         name: c.name,
         mobile,
         email,
-        countryCode: cc,
-        countryFlag: countryMeta?.flag || '🌍',
-        countryName: countryMeta?.name || cc,
+        countryCode: cMeta.code,
+        countryFlag: cMeta.flag,
+        countryName: cMeta.name,
+        countryCurrency: cMeta.currency,
+        dialCode: cMeta.dialCode,
         city: ov?.city || c.city || '—',
         serviceId: 'customer',
         serviceLabel: 'Customer Account',
@@ -289,6 +312,7 @@ export function AdminSectionCustomerPartnerAccounts({
         rejectReason: ov?.rejectReason || c.rejectReason,
         photoUrl: ov?.photoUrl || c.photoUrl || '',
         createdAt: c.createdAt || '',
+        walletOrEarningSummary: `Wallet: ${formatAmountForCountry(walletBal, cMeta.code)}`,
         rawCustomer: c,
         rawOverride: ov,
         inlinePhotos: collectInlineCustomerPhotos(c, ov),
@@ -302,7 +326,11 @@ export function AdminSectionCustomerPartnerAccounts({
         city: ov.city,
         mobile: ov.contactOverride,
       });
-      const countryMeta = findCountryByCode(cc);
+      const cMeta = resolveCountryMeta({
+        countryCode: cc,
+        city: ov.city,
+        mobile: ov.contactOverride,
+      });
       const inferredName =
         ov.bankDetails?.accountTitle ||
         (ov.userId === 'demo-user-pk'
@@ -323,11 +351,13 @@ export function AdminSectionCustomerPartnerAccounts({
         uid: `customer:${ov.userId}`,
         role: 'customer',
         name: inferredName,
-        mobile: ov.contactOverride || '—',
+        mobile: formatPhoneWithCountryCode(ov.contactOverride, cMeta.code),
         email: ov.email || 'No Email',
-        countryCode: cc,
-        countryFlag: countryMeta?.flag || '🌍',
-        countryName: countryMeta?.name || cc,
+        countryCode: cMeta.code,
+        countryFlag: cMeta.flag,
+        countryName: cMeta.name,
+        countryCurrency: cMeta.currency,
+        dialCode: cMeta.dialCode,
         city: ov.city || '—',
         serviceId: 'customer',
         serviceLabel: 'Customer Account',
@@ -335,6 +365,7 @@ export function AdminSectionCustomerPartnerAccounts({
         rejectReason: ov.rejectReason,
         photoUrl: ov.photoUrl || '',
         createdAt: '2026-10-14',
+        walletOrEarningSummary: `Wallet: ${formatAmountForCountry(Number(ov.walletBalance ?? 0), cMeta.code)}`,
         rawOverride: ov,
         inlinePhotos: collectInlineCustomerPhotos(undefined, ov),
       });
@@ -376,20 +407,26 @@ export function AdminSectionCustomerPartnerAccounts({
     });
 
     [...mergedProviders, ...extras].forEach((prov) => {
-      const cc = resolveRecordCountryCode({
-        countryCode: prov.countryCode,
-        city: prov.city,
-        area: prov.area,
-        mobile: prov.contactNumber,
-      });
-      const countryMeta = findCountryByCode(cc);
       const acctMatch = partnerById.get(prov.id);
+      const rawMobile = prov.contactNumber || acctMatch?.mobile || '';
+      const cc = resolveRecordCountryCode({
+        countryCode: prov.countryCode || acctMatch?.countryCode || prov.registrationProfile?.countryCode,
+        city: prov.city || acctMatch?.partnerCity,
+        area: prov.area,
+        mobile: rawMobile,
+      });
+      const cMeta = resolveCountryMeta({
+        countryCode: cc,
+        city: prov.city || acctMatch?.partnerCity,
+        area: prov.area,
+        mobile: rawMobile,
+      });
       const email =
         (prov.email && prov.email.trim()) ||
         (acctMatch?.email && acctMatch.email.trim()) ||
         (prov.registrationProfile?.email && prov.registrationProfile.email.trim()) ||
         'No Email';
-      const mobile = prov.contactNumber || acctMatch?.mobile || '—';
+      const mobile = formatPhoneWithCountryCode(rawMobile, cMeta.code);
       const mappedStatus: UnifiedAccountCard['status'] =
         prov.status === 'approved'
           ? 'approved'
@@ -399,22 +436,42 @@ export function AdminSectionCustomerPartnerAccounts({
               ? 'rejected'
               : 'pending';
 
+      const partnerIdNumber = (
+        prov.registrationProfile?.idNumber ||
+        acctMatch?.registrationProfile?.idNumber ||
+        acctMatch?.vehicleDetails?.idNumber ||
+        ''
+      ).trim();
+      const idAcctInfo = resolvePartnerIdAccountInfo({
+        partnerId: prov.id,
+        idAccountNumber: prov.idAccountNumber || acctMatch?.idAccountNumber,
+        idNumber: partnerIdNumber,
+        serviceId: prov.originalServiceId || prov.serviceId,
+        countryCode: cMeta.code,
+      });
+
       cards.push({
         uid: `partner:${prov.id}`,
         role: 'partner',
         name: prov.name,
         mobile,
         email,
-        countryCode: cc,
-        countryFlag: countryMeta?.flag || '🌍',
-        countryName: countryMeta?.name || cc,
+        countryCode: cMeta.code,
+        countryFlag: cMeta.flag,
+        countryName: cMeta.name,
+        countryCurrency: cMeta.currency,
+        dialCode: cMeta.dialCode,
         city: prov.city || acctMatch?.partnerCity || '—',
         serviceId: prov.originalServiceId || prov.serviceId,
         serviceLabel: formatServiceTitle(prov.serviceId, prov.originalServiceId, prov.registrationProfile),
+        partnerId: prov.id,
+        idAccountNumber: idAcctInfo.idAccountNumber,
+        idNumber: partnerIdNumber || undefined,
         status: mappedStatus,
         rejectReason: prov.rejectReason,
         photoUrl: prov.photoFilePath || prov.photoUrl || acctMatch?.photoUrl || '',
         createdAt: prov.createdAt || acctMatch?.createdAt || '',
+        walletOrEarningSummary: `Earning: ${formatAmountForCountry(Number(prov.totalEarning ?? 0), cMeta.code)} · Pending: ${formatAmountForCountry(Number(prov.pendingPayout ?? 0), cMeta.code)}`,
         rawProvider: prov,
         inlinePhotos: collectInlinePartnerPhotos(prov),
       });
@@ -435,11 +492,33 @@ export function AdminSectionCustomerPartnerAccounts({
     };
   }, [unifiedAccounts]);
 
+  const countryOptions = useMemo(() => {
+    const map = new Map<string, { code: string; name: string; flag: string; count: number }>();
+    for (const acc of unifiedAccounts) {
+      const code = (acc.countryCode || 'AE').toUpperCase();
+      const prev = map.get(code);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        map.set(code, {
+          code,
+          name: acc.countryName || code,
+          flag: acc.countryFlag || '🌍',
+          count: 1,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [unifiedAccounts]);
+
   const filteredAccounts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return unifiedAccounts
       .filter((item) => {
         if (roleFilter !== 'all' && item.role !== roleFilter) return false;
+        if (countryFilter !== 'ALL' && (item.countryCode || '').toUpperCase() !== countryFilter) {
+          return false;
+        }
         if (statusFilter === 'pending' && item.status !== 'pending') return false;
         if (statusFilter === 'approved' && item.status !== 'approved') return false;
         if (
@@ -455,7 +534,13 @@ export function AdminSectionCustomerPartnerAccounts({
           item.mobile.toLowerCase().includes(q) ||
           item.email.toLowerCase().includes(q) ||
           item.serviceLabel.toLowerCase().includes(q) ||
-          item.city.toLowerCase().includes(q)
+          item.city.toLowerCase().includes(q) ||
+          item.countryCode.toLowerCase().includes(q) ||
+          item.countryName.toLowerCase().includes(q) ||
+          item.countryCurrency.toLowerCase().includes(q) ||
+          (item.idAccountNumber || '').toLowerCase().includes(q) ||
+          (item.partnerId || '').toLowerCase().includes(q) ||
+          (item.idNumber || '').toLowerCase().includes(q)
         );
       })
       .sort((a, b) => {
@@ -465,7 +550,7 @@ export function AdminSectionCustomerPartnerAccounts({
         if (diff !== 0) return diff;
         return (b.createdAt || '').localeCompare(a.createdAt || '');
       });
-  }, [unifiedAccounts, roleFilter, statusFilter, searchQuery]);
+  }, [unifiedAccounts, roleFilter, countryFilter, statusFilter, searchQuery]);
 
   const getEntityId = (card: UnifiedAccountCard) =>
     card.uid.replace(/^(customer|partner):/, '');
@@ -517,6 +602,7 @@ export function AdminSectionCustomerPartnerAccounts({
         customerId: entityId,
         approvalStatus: 'approved',
       });
+      void updateFirestoreUserStatusAsAdmin(entityId, 'approved');
       setRejectingKey(null);
       onNotify(`Customer "${card.name}" Accepted ✓`);
       return;
@@ -568,6 +654,7 @@ export function AdminSectionCustomerPartnerAccounts({
       partnerId: prov.id,
       approvalStatus: 'approved',
     });
+    void updateFirestoreUserStatusAsAdmin(prov.id, 'approved');
 
     setRejectingKey(null);
     onNotify(`Partner "${card.name}" Accepted ✓`);
@@ -622,6 +709,7 @@ export function AdminSectionCustomerPartnerAccounts({
         approvalStatus: mappedStatus,
         rejectionReason: reason,
       });
+      void updateFirestoreUserStatusAsAdmin(entityId, 'rejected');
       const sess = getAuthSession();
       if (sess.activeRole === 'customer' && sess.customer?.id === entityId) {
         clearAuthSession();
@@ -659,6 +747,7 @@ export function AdminSectionCustomerPartnerAccounts({
       approvalStatus: 'rejected',
       rejectReason: reason,
     });
+    void updateFirestoreUserStatusAsAdmin(prov.id, 'rejected');
 
     const sess = getAuthSession();
     if (
@@ -781,6 +870,20 @@ export function AdminSectionCustomerPartnerAccounts({
               <option value="approved">Accepted / Approved</option>
               <option value="rejected">Rejected / Blocked</option>
             </select>
+
+            <select
+              value={countryFilter}
+              onChange={(e) => setCountryFilter(e.target.value)}
+              aria-label="Filter by Country"
+              className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-white border border-slate-300 text-slate-800 focus:outline-none focus:border-orange-500"
+            >
+              <option value="ALL">All Countries ({counts.total})</option>
+              {countryOptions.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.flag} {c.name} ({c.count})
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="relative w-full sm:w-72">
@@ -791,7 +894,7 @@ export function AdminSectionCustomerPartnerAccounts({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search Name, Mobile Number, Email..."
+              placeholder="Search Name, ID Account, Partner ID, Mobile, Email..."
               className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 placeholder-slate-400 focus:outline-none focus:border-orange-500"
             />
           </div>
@@ -875,8 +978,22 @@ export function AdminSectionCustomerPartnerAccounts({
                         >
                           {statusLabel}
                         </span>
-                        <span className="text-[11px] font-semibold text-slate-500">
-                          {card.countryFlag} {card.city !== '—' ? card.city : card.countryName}
+                        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-extrabold text-slate-800">
+                          <CountryFlagBadge
+                            code={card.countryCode}
+                            flag={card.countryFlag}
+                            name={card.countryName}
+                            size={14}
+                          />
+                          <span>
+                            {card.countryCode} ({card.dialCode}) · {card.countryCurrency}
+                          </span>
+                          {card.city !== '—' && (
+                            <span className="text-slate-500 font-semibold">· {card.city}</span>
+                          )}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[10px] font-black text-emerald-900 tabular-nums">
+                          {card.walletOrEarningSummary}
                         </span>
                       </div>
 
@@ -906,6 +1023,22 @@ export function AdminSectionCustomerPartnerAccounts({
                           </span>
                         </div>
                       </div>
+
+                      {isPartner && card.idAccountNumber && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+                          <span className="px-2 py-0.5 rounded-md bg-slate-900 text-amber-300 font-mono font-black">
+                            ID Account: {card.idAccountNumber}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-800 font-mono font-bold">
+                            Partner ID: {card.partnerId || entityId}
+                          </span>
+                          {card.idNumber && (
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-800 font-mono font-bold">
+                              ID Card: {card.idNumber}
+                            </span>
+                          )}
+                        </div>
+                      )}
 
                       {card.rejectReason && (card.status === 'rejected' || card.status === 'blocked') && (
                         <div className="text-[11px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1 inline-block">

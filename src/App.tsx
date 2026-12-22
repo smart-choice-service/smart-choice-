@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdminSectionErrorBoundary } from './components/admin/AdminSectionErrorBoundary';
 import type {
   AuthModalStep,
@@ -10,12 +10,22 @@ import { HeaderLanguageSelector } from './components/HeaderLanguageSelector';
 import type { PortalServiceId } from './components/PartnerPortalModal';
 import { HeroMovingAdBackdrop } from './components/PromoAdBanner';
 import { ResilientImage } from './components/ResilientImage';
-import { OfflineAndUpdateBar, PWAInstallButton } from './components/PWAStatusBar';
+import {
+  AppUpdateNotificationCard,
+  OfflineAndUpdateBar,
+} from './components/PWAStatusBar';
+import { AutoLanguageTranslator } from './components/AutoLanguageTranslator';
+import { AppUpdateProvider } from './utils/appUpdateManager';
 
 const LOGIN_AUTORECOVER_STORAGE_KEY = 'sc_login_autorecover_target_v1';
 
 const AdminModal = lazy(() =>
   import('./components/AdminModal').then((m) => ({ default: m.AdminModal }))
+);
+const OwnerAdminDashboardPage = lazy(() =>
+  import('./components/admin/OwnerAdminDashboardPage').then((m) => ({
+    default: m.OwnerAdminDashboardPage,
+  }))
 );
 const AuthGateModal = lazy(() =>
   import('./components/AuthGateModal').then((m) => ({ default: m.AuthGateModal }))
@@ -51,6 +61,8 @@ import {
   ServiceItem,
   TAXI_SERVICE_ITEM,
 } from './data/servicesData';
+import { MART_PRODUCTS } from './data/martData';
+import { SPA_TREATMENTS } from './data/spaData';
 import {
   DEFAULT_SPLASH_IMAGE_URL,
   getSplashDurationSeconds,
@@ -62,6 +74,7 @@ import {
   getApprovedProvidersForService,
   hydrateAdminReferralAmountsFromServer,
   hydrateAutoVerifyDocumentsFromServer,
+  hydrateBalanceVisibilityFromServer,
   hydrateCompanyWhatsAppFromServer,
   isServiceEnabledForCountry,
   runSixHourAutoApproveSweepNow,
@@ -83,9 +96,9 @@ import {
 import { getHomeTranslation } from './utils/homeTranslations';
 import { getAppTranslations, translateDynamicMessage } from './utils/appTranslations';
 import { LANGUAGE_OPTIONS } from './utils/i18nAndCurrency';
-import { auth } from './firebase';
+import { auth, peekPendingGoogleRedirectContext, signOutFirebase } from './firebase';
 import {
-  acceptFinanceOrder,
+  acceptFinanceOrderTransaction,
   AppServiceId,
   BOOKINGS_SYNCED_EVENT,
   declineAndReassignServiceOrder,
@@ -110,6 +123,7 @@ import {
   syncPartnerOrderRingLoop,
   triggerPartnerPushNotification,
 } from './utils/notificationSound';
+import { initServiceWorkerPushBridge } from './utils/webPushClient';
 import {
   clearPartnerAlertedCache,
   doesPendingOrderMatchPartner,
@@ -118,11 +132,17 @@ import {
   hasPartnerOrderBeenAlerted,
   hydrateServiceOrdersFromServer,
   initRealtimeOrderSync,
+  isOrderAcceptedLocally,
+  isOrderAlertFresh,
+  isOrderAlertSnoozed,
+  isOrderPassedLocally,
+  isPendingOrderExpired,
   markPartnerOrderAlerted,
+  snoozeOrderAlertFor60s,
   subscribeIncomingServiceOrders,
   syncPartnerAccountToServer,
 } from './utils/realtimeOrderSync';
-import { setPartnerNotificationsEnabled } from './utils/partnerPortalStore';
+import { setPartnerNotificationsEnabled, usePartnerPortal } from './utils/partnerPortalStore';
 import {
   reconcileStoredHomeServiceProfile,
   reconcileSuperAppCustomerWallet,
@@ -269,7 +289,7 @@ function resolveInitialSelectedService(
     return null;
   }
 
-  if (session.activeRole === 'customer') {
+  if (session.activeRole === 'customer' || !session.activeRole) {
     const savedId = getSavedActiveServiceId();
     const svc = findSvc(savedId);
     if (svc && canAccessService(session, svc.id)) {
@@ -296,7 +316,9 @@ function AppContent() {
   const at = getAppTranslations(language);
   const { services: managedServices, taxiService, deliveryService } = useAdminPlatformData();
   const { panel: superAdminPanel } = useSuperAdminPanel();
+  const partnerPortal = usePartnerPortal();
   const deliveryStoreState = useDeliveryBoyStore();
+  const [homeSearchQuery, setHomeSearchQuery] = useState('');
   const visibleServices = managedServices.filter((s) =>
     isServiceEnabledForCountry(s, selectedCountry.code, superAdminPanel)
   );
@@ -355,7 +377,22 @@ function AppContent() {
     string | null | undefined
   >(undefined);
   const [pendingService, setPendingService] = useState<ServiceItem | null>(null);
-  const [showSplash, setShowSplash] = useState(true);
+  const [showSplash, setShowSplash] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      return window.sessionStorage.getItem('sc_splash_done_v1') !== '1';
+    } catch {
+      return true;
+    }
+  });
+  const [firestoreWriteError, setFirestoreWriteError] = useState<string | null>(null);
+  const [isOwnerAdminRoute, setIsOwnerAdminRoute] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const p = window.location.pathname.toLowerCase();
+    const h = window.location.hash.toLowerCase();
+    const q = new URLSearchParams(window.location.search).get('admin');
+    return p === '/admin' || p.startsWith('/admin/') || h.startsWith('#/admin') || q === '1';
+  });
   const { imageUrl: splashImageUrl } = useSplashConfig();
   const mapsConfig = useGoogleMapsClientConfig();
   const [expandedHomeCardMapId, setExpandedHomeCardMapId] = useState<string | null>(null);
@@ -366,12 +403,16 @@ function AppContent() {
   const managerTapCountRef = useRef(0);
   const managerTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const syncedPartnerSigRef = useRef<string>('');
+  const syncedPartnerSigRef = useRef<Map<string, string>>(new Map());
   const authSessionSigRef = useRef<string>('');
   const historyGuardActiveRef = useRef(false);
+  const partnerExitedToCardsRef = useRef(false);
+  const prevAuthRoleRef = useRef<AuthSession['activeRole']>(authSession.activeRole);
   const serviceHistoryRef = useRef<Array<ServiceItem | null>>([]);
   const selectedServiceRef = useRef<ServiceItem | null>(selectedService);
   selectedServiceRef.current = selectedService;
+  const languageRef = useRef(language);
+  languageRef.current = language;
   const incomingPartnerOrderIdRef = useRef<string | null>(incomingPartnerOrder?.id ?? null);
   incomingPartnerOrderIdRef.current = incomingPartnerOrder?.id ?? null;
   const managedServicesRef = useRef(managedServices);
@@ -383,6 +424,10 @@ function AppContent() {
 
   const setAndPersistSelectedService = useCallback(
     (svc: ServiceItem | null, opts?: { recordHistory?: boolean }) => {
+      if (svc) {
+        partnerExitedToCardsRef.current = false;
+        setExpandedHomeCardMapId(null);
+      }
       if (opts?.recordHistory !== false) {
         const prev = selectedServiceRef.current;
         if ((prev?.id ?? null) !== (svc?.id ?? null)) {
@@ -409,22 +454,35 @@ function AppContent() {
   useEffect(() => {
     let active = true;
     let initialFinished = false;
-    const splashStartedAt = Date.now();
-    let splashTimer = window.setTimeout(() => {
+    const finishSplash = () => {
       initialFinished = true;
       setShowSplash(false);
-    }, getSplashDurationSeconds() * 1000);
+      try {
+        window.sessionStorage.setItem('sc_splash_done_v1', '1');
+      } catch {
+        // ignore storage errors
+      }
+    };
+    const alreadyShown = (() => {
+      try {
+        return window.sessionStorage.getItem('sc_splash_done_v1') === '1';
+      } catch {
+        return false;
+      }
+    })();
+    const splashStartedAt = Date.now();
+    let splashTimer = window.setTimeout(
+      finishSplash,
+      alreadyShown ? 0 : getSplashDurationSeconds() * 1000
+    );
 
     void hydrateSplashConfigFromServer().then((cfg) => {
-      if (!active || initialFinished) return;
+      if (!active || initialFinished || alreadyShown) return;
       const elapsed = Date.now() - splashStartedAt;
       const targetMs = cfg.durationSeconds * 1000;
       const remainingMs = Math.max(0, targetMs - elapsed);
       window.clearTimeout(splashTimer);
-      splashTimer = window.setTimeout(() => {
-        initialFinished = true;
-        setShowSplash(false);
-      }, remainingMs);
+      splashTimer = window.setTimeout(finishSplash, remainingMs);
     });
 
     let previewTimer: number | null = null;
@@ -446,6 +504,44 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
+    if (!firestoreWriteError) return;
+    const timer = window.setTimeout(() => {
+      setFirestoreWriteError(null);
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [firestoreWriteError]);
+
+  useEffect(() => {
+    const syncRoute = () => {
+      const p = window.location.pathname.toLowerCase();
+      const h = window.location.hash.toLowerCase();
+      const q = new URLSearchParams(window.location.search).get('admin');
+      setIsOwnerAdminRoute(
+        p === '/admin' || p.startsWith('/admin/') || h.startsWith('#/admin') || q === '1'
+      );
+    };
+    const onWriteError = (ev: Event) => {
+      const msg = (ev as CustomEvent<{ message?: string }>).detail?.message;
+      if (msg) {
+        setFirestoreWriteError(msg);
+      }
+    };
+    const onWriteCleared = () => {
+      setFirestoreWriteError(null);
+    };
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('hashchange', syncRoute);
+    window.addEventListener('sc-firestore-write-error', onWriteError);
+    window.addEventListener('sc-firestore-write-cleared', onWriteCleared);
+    return () => {
+      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener('hashchange', syncRoute);
+      window.removeEventListener('sc-firestore-write-error', onWriteError);
+      window.removeEventListener('sc-firestore-write-cleared', onWriteCleared);
+    };
+  }, []);
+
+  useEffect(() => {
     try {
       const sp = new URLSearchParams(window.location.search);
       const urlRef = (sp.get('ref') || sp.get('referral') || '').trim().toUpperCase();
@@ -459,6 +555,7 @@ function AppContent() {
     reconcileStoredHomeServiceProfile();
     void hydrateCompanyWhatsAppFromServer();
     void hydrateAdminReferralAmountsFromServer();
+    void hydrateBalanceVisibilityFromServer();
     void hydrateAutoVerifyDocumentsFromServer().then(() =>
       runSixHourAutoApproveSweepNow({ forceIncludeRecent: false })
     );
@@ -474,6 +571,9 @@ function AppContent() {
     initRealtimeOrderSync();
     initDeliveryBoyFirestoreSync();
     const cleanupAudio = setupNotificationAudioUnlock();
+    const cleanupSwPushBridge = initServiceWorkerPushBridge(() => {
+      void hydrateServiceOrdersFromServer({ notifyNew: true });
+    });
     const getSessionSignature = (s: AuthSession) =>
       JSON.stringify({
         activeRole: s.activeRole,
@@ -509,9 +609,17 @@ function AppContent() {
         return;
       }
       authSessionSigRef.current = nextSig;
+      const prevRole = prevAuthRoleRef.current;
+      prevAuthRoleRef.current = liveSession.activeRole;
+      if (liveSession.activeRole !== 'partner' || prevRole !== 'partner') {
+        partnerExitedToCardsRef.current = false;
+      }
       setAuthSession(liveSession);
       setSelectedService((prevSvc) => {
         if (!liveSession.activeRole) {
+          if (prevRole === null && prevSvc && canAccessService(liveSession, prevSvc.id)) {
+            return prevSvc;
+          }
           saveActiveServiceId(null);
           return null;
         }
@@ -519,10 +627,14 @@ function AppContent() {
           if (prevSvc && canAccessService(liveSession, prevSvc.id)) {
             return prevSvc;
           }
+          if (partnerExitedToCardsRef.current && prevRole === 'partner') {
+            return null;
+          }
           const restored = resolveInitialSelectedService(
             liveSession,
             managedServicesRef.current,
-            taxiServiceRef.current
+            taxiServiceRef.current,
+            deliveryServiceRef.current
           );
           if (restored) {
             saveActiveServiceId(restored.id);
@@ -536,10 +648,24 @@ function AppContent() {
         return resolveInitialSelectedService(
           liveSession,
           managedServicesRef.current,
-          taxiServiceRef.current
+          taxiServiceRef.current,
+          deliveryServiceRef.current
         );
       });
     };
+    const openManagerPortal = () => {
+      try {
+        if (window.location.pathname === '/admin') {
+          window.history.pushState({}, '', '/');
+        }
+      } catch {
+        // ignore history restrictions
+      }
+      setIsOwnerAdminRoute(false);
+      setAdminPortalMode('manager');
+      setIsAdminOpen(true);
+    };
+    window.addEventListener('sc-open-manager-portal', openManagerPortal);
     window.addEventListener('sc-auth-session-updated', syncAuth);
     window.addEventListener('sc-customer-account-updated', syncAuth);
     window.addEventListener('sc-partner-account-updated', syncAuth);
@@ -547,6 +673,8 @@ function AppContent() {
     return () => {
       window.clearInterval(autoApproveTimer);
       cleanupAudio();
+      cleanupSwPushBridge();
+      window.removeEventListener('sc-open-manager-portal', openManagerPortal);
       window.removeEventListener('sc-auth-session-updated', syncAuth);
       window.removeEventListener('sc-customer-account-updated', syncAuth);
       window.removeEventListener('sc-partner-account-updated', syncAuth);
@@ -554,10 +682,11 @@ function AppContent() {
     };
   }, []);
 
-  // Keep Partner always anchored inside Partner Dashboard unless explicitly signed out or opening Partner Studio/Wallet
+  // Anchor Partner inside Partner Dashboard on fresh session/modal return unless Partner explicitly navigated back to Smart Choice Cards
   useEffect(() => {
     if (
       authSession.activeRole === 'partner' &&
+      !partnerExitedToCardsRef.current &&
       !selectedService &&
       !isAuthGateOpen &&
       !isAdminOpen &&
@@ -567,7 +696,8 @@ function AppContent() {
       const restored = resolveInitialSelectedService(
         authSession,
         managedServices,
-        taxiService
+        taxiService,
+        deliveryService
       );
       if (restored) {
         saveActiveServiceId(restored.id);
@@ -583,6 +713,7 @@ function AppContent() {
     isPartnerWalletOpen,
     managedServices,
     taxiService,
+    deliveryService,
   ]);
 
   const openLogoutConfirmPopup = useCallback(() => {
@@ -622,6 +753,22 @@ function AppContent() {
       setLogoutConfirmState({ open: false, allowSwitchService: false });
       return;
     }
+    if (ui.authGateOpen) {
+      setIsAuthGateOpen(false);
+      setPendingService(null);
+      return;
+    }
+
+    if (selectedServiceRef.current) {
+      if (ui.activeRole === 'partner') {
+        partnerExitedToCardsRef.current = true;
+      }
+      setExpandedHomeCardMapId(null);
+      serviceHistoryRef.current = [];
+      setAndPersistSelectedService(null, { recordHistory: false });
+      return;
+    }
+
     if (ui.customerProfileOpen) {
       setIsCustomerProfileOpen(false);
       return;
@@ -638,22 +785,8 @@ function AppContent() {
       setIsAdminOpen(false);
       return;
     }
-    if (ui.authGateOpen) {
-      setIsAuthGateOpen(false);
-      setPendingService(null);
-      return;
-    }
     if (ui.expandedMapId) {
       setExpandedHomeCardMapId(null);
-      return;
-    }
-
-    if (selectedServiceRef.current) {
-      if (ui.activeRole === 'partner') {
-        return;
-      }
-      serviceHistoryRef.current = [];
-      setAndPersistSelectedService(null, { recordHistory: false });
       return;
     }
 
@@ -708,35 +841,50 @@ function AppContent() {
   }, [authSession.activeRole, selectedService, handleCustomerBackNavigation]);
 
   useEffect(() => {
-    if (authSession.activeRole !== 'partner') {
-      syncedPartnerSigRef.current = '';
-      return;
-    }
-    const allPartners = getPartnerAccounts();
-    Object.values(authSession.partnersByService).forEach((p) => {
-      const storedAcc = allPartners.find((acc) => acc.id === p.id);
-      const snap = getPartnerApprovalSnapshot(p.id);
-      const actualStatus =
-        storedAcc?.approvalStatus === 'approved'
-          ? 'approved'
-          : snap?.status || storedAcc?.approvalStatus || 'pending';
-      const sig = `${p.id}:${p.serviceId}:${actualStatus}:${p.name}`;
-      if (syncedPartnerSigRef.current === sig) return;
-      syncedPartnerSigRef.current = sig;
-      syncPartnerAccountToServer({
-        id: p.id,
-        serviceId: p.serviceId,
-        name: p.name,
-        phone: p.mobile,
-        email: storedAcc?.email,
-        photoUrl: p.photoUrl,
-        countryCode: p.countryCode,
-        vehicleDetails: p.vehicleDetails,
-        registrationProfile: storedAcc?.registrationProfile,
-        approvalStatus: actualStatus,
-        isOnline: actualStatus === 'approved',
+    const syncCurrentPartners = () => {
+      const liveSession = getAuthSession();
+      if (liveSession.activeRole !== 'partner') {
+        syncedPartnerSigRef.current.clear();
+        return;
+      }
+      const allPartners = getPartnerAccounts();
+      Object.values(liveSession.partnersByService).forEach((p) => {
+        const storedAcc = allPartners.find((acc) => acc.id === p.id);
+        const snap = getPartnerApprovalSnapshot(p.id);
+        const actualStatus =
+          storedAcc?.approvalStatus === 'approved'
+            ? 'approved'
+            : snap?.status || storedAcc?.approvalStatus || 'approved';
+        const onlineNow =
+          actualStatus === 'approved' && isPartnerServiceOnlineNow(p.serviceId, p.id);
+        const sig = `${p.id}:${p.serviceId}:${actualStatus}:${onlineNow}:${p.name}`;
+        if (syncedPartnerSigRef.current.get(p.id) === sig) return;
+        syncedPartnerSigRef.current.set(p.id, sig);
+        syncPartnerAccountToServer({
+          id: p.id,
+          serviceId: p.serviceId,
+          name: p.name,
+          phone: p.mobile,
+          whatsappNumber: p.whatsappNumber || storedAcc?.whatsappNumber,
+          email: p.email || storedAcc?.email,
+          photoUrl: p.photoUrl,
+          countryCode: p.countryCode,
+          city: p.partnerCity || storedAcc?.partnerCity || storedAcc?.registrationProfile?.city,
+          vehicleDetails: p.vehicleDetails,
+          registrationProfile: storedAcc?.registrationProfile,
+          approvalStatus: actualStatus,
+          isOnline: onlineNow,
+        });
       });
-    });
+    };
+
+    syncCurrentPartners();
+    window.addEventListener('sc-partner-portal-updated', syncCurrentPartners);
+    window.addEventListener('sc-partner-account-updated', syncCurrentPartners);
+    return () => {
+      window.removeEventListener('sc-partner-portal-updated', syncCurrentPartners);
+      window.removeEventListener('sc-partner-account-updated', syncCurrentPartners);
+    };
   }, [authSession]);
 
   const openAuthGateClean = (opts: {
@@ -761,48 +909,91 @@ function AppContent() {
   useEffect(() => {
     try {
       const raw = window.sessionStorage.getItem(LOGIN_AUTORECOVER_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as Partial<LoginAutoRecoverTarget> & { consumed?: boolean };
-      if (
-        !parsed.consumed &&
-        typeof parsed.ts === 'number' &&
-        Date.now() - parsed.ts < 15000 &&
-        parsed.step
-      ) {
-        window.sessionStorage.setItem(
-          LOGIN_AUTORECOVER_STORAGE_KEY,
-          JSON.stringify({ ...parsed, consumed: true })
-        );
-        const svcIdClean = (parsed.serviceId || '').trim().toLowerCase();
-        const targetSvc = svcIdClean
-          ? svcIdClean === TAXI_SERVICE_ITEM.id
-            ? taxiServiceRef.current
-            : svcIdClean === DELIVERY_BOY_SERVICE_ITEM.id
-              ? deliveryServiceRef.current
-              : managedServicesRef.current.find((s) => s.id.toLowerCase() === svcIdClean) ??
-                BASE_SERVICE_ITEMS.find((s) => s.id.toLowerCase() === svcIdClean) ??
-                null
-          : null;
-        openAuthGateClean({
-          step: parsed.step,
-          pendingSvc: targetSvc,
-          customerMode: parsed.customerMode,
-          partnerMode: parsed.partnerMode,
-          partnerServiceId: parsed.serviceId ?? null,
-        });
-        setToastMessage('Login page refreshed — ready to type!');
-        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-        toastTimerRef.current = setTimeout(() => setToastMessage(null), 3500);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<LoginAutoRecoverTarget> & { consumed?: boolean };
+        if (
+          !parsed.consumed &&
+          typeof parsed.ts === 'number' &&
+          Date.now() - parsed.ts < 15000 &&
+          parsed.step
+        ) {
+          window.sessionStorage.setItem(
+            LOGIN_AUTORECOVER_STORAGE_KEY,
+            JSON.stringify({ ...parsed, consumed: true })
+          );
+          const svcIdClean = (parsed.serviceId || '').trim().toLowerCase();
+          const targetSvc = svcIdClean
+            ? svcIdClean === TAXI_SERVICE_ITEM.id
+              ? taxiServiceRef.current
+              : svcIdClean === DELIVERY_BOY_SERVICE_ITEM.id
+                ? deliveryServiceRef.current
+                : managedServicesRef.current.find((s) => s.id.toLowerCase() === svcIdClean) ??
+                  BASE_SERVICE_ITEMS.find((s) => s.id.toLowerCase() === svcIdClean) ??
+                  null
+            : null;
+          openAuthGateClean({
+            step: parsed.step,
+            pendingSvc: targetSvc,
+            customerMode: parsed.customerMode,
+            partnerMode: parsed.partnerMode,
+            partnerServiceId: parsed.serviceId ?? null,
+          });
+          setToastMessage(translateDynamicMessage('Login page refreshed — ready to type!', language));
+          if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = setTimeout(() => setToastMessage(null), 3500);
+        }
       }
     } catch {
       // ignore storage errors
+    }
+    try {
+      const pendingGoogle = peekPendingGoogleRedirectContext();
+      if (pendingGoogle) {
+        if (pendingGoogle.target === 'admin') {
+          setAdminPortalMode('admin');
+          setIsAdminOpen(true);
+        } else if (pendingGoogle.target === 'partner') {
+          const svcIdClean = (pendingGoogle.serviceId || '').trim().toLowerCase();
+          const targetSvc = svcIdClean
+            ? svcIdClean === TAXI_SERVICE_ITEM.id
+              ? taxiServiceRef.current
+              : svcIdClean === DELIVERY_BOY_SERVICE_ITEM.id
+                ? deliveryServiceRef.current
+                : managedServicesRef.current.find((s) => s.id.toLowerCase() === svcIdClean) ??
+                  BASE_SERVICE_ITEMS.find((s) => s.id.toLowerCase() === svcIdClean) ??
+                  null
+            : null;
+          openAuthGateClean({
+            step: 'partner-form',
+            pendingSvc: targetSvc,
+            partnerMode: 'login',
+            partnerServiceId: pendingGoogle.serviceId ?? null,
+          });
+        } else if (pendingGoogle.target === 'customer') {
+          openAuthGateClean({
+            step: 'customer-form',
+            customerMode: 'login',
+          });
+        }
+      }
+    } catch {
+      // ignore redirect context errors
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     const onAuthRequired = () => {
-      setToastMessage('Sign in with Google or Phone to sync live bookings across devices.');
+      const liveSess = getAuthSession();
+      if (liveSess.activeRole === 'customer' || liveSess.activeRole === 'partner') {
+        return;
+      }
+      setToastMessage(
+        translateDynamicMessage(
+          'Sign in with Google or Phone to sync live bookings across devices.',
+          languageRef.current
+        )
+      );
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       toastTimerRef.current = setTimeout(() => setToastMessage(null), 4000);
       openAuthGateClean({ step: 'choose-role', pendingSvc: null });
@@ -866,6 +1057,39 @@ function AppContent() {
     );
   };
 
+  useEffect(() => {
+    const onOpenService = (e: Event) => {
+      const detail = (e as CustomEvent<{ serviceId?: string }>).detail;
+      const targetId = detail?.serviceId?.trim().toLowerCase();
+      if (!targetId) return;
+      const found =
+        targetId === TAXI_SERVICE_ITEM.id
+          ? taxiServiceRef.current
+          : targetId === DELIVERY_BOY_SERVICE_ITEM.id
+            ? deliveryServiceRef.current
+            : managedServicesRef.current.find((s) => s.id.toLowerCase() === targetId) ??
+              BASE_SERVICE_ITEMS.find((s) => s.id.toLowerCase() === targetId) ??
+              null;
+      if (found) {
+        setAndPersistSelectedService(found);
+      }
+    };
+    const onGoCustomerHome = () => {
+      if (uiBackStateRef.current.activeRole === 'partner') {
+        partnerExitedToCardsRef.current = true;
+      }
+      setExpandedHomeCardMapId(null);
+      serviceHistoryRef.current = [];
+      setAndPersistSelectedService(null, { recordHistory: false });
+    };
+    window.addEventListener('sc-open-service', onOpenService);
+    window.addEventListener('sc-go-customer-home', onGoCustomerHome);
+    return () => {
+      window.removeEventListener('sc-open-service', onOpenService);
+      window.removeEventListener('sc-go-customer-home', onGoCustomerHome);
+    };
+  }, [setAndPersistSelectedService]);
+
   const handleServiceCardClick = (service: ServiceItem) => {
     if (service.id === DELIVERY_BOY_SERVICE_ITEM.id) {
       if (
@@ -909,11 +1133,14 @@ function AppContent() {
     stopPartnerOrderRingLoop();
     setIncomingPartnerOrder(null);
     setLogoutConfirmState({ open: false, allowSwitchService: false });
+    setExpandedHomeCardMapId(null);
+    partnerExitedToCardsRef.current = false;
     serviceHistoryRef.current = [];
     saveActiveServiceId(null);
     const empty = clearAuthSession();
     setAuthSession(empty);
     setSelectedService(null);
+    void signOutFirebase();
     showToast(at.signedOutToast);
   };
 
@@ -946,6 +1173,174 @@ function AppContent() {
     defaultPortalServiceId === 'taxi' ? 'drive' : defaultPortalServiceId;
   const activePartnerDisplayName =
     firstPartnerEntry?.[1]?.name || authSession.customer?.name || 'Smart Choice Partner';
+
+  const homeSearchResults = useMemo(() => {
+    const q = homeSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+
+    type SearchHit = {
+      key: string;
+      title: string;
+      subtitle: string;
+      badge: string;
+      priceAmount?: number;
+      photoUrl?: string;
+      iconName: string;
+      service: ServiceItem;
+    };
+
+    const hits: SearchHit[] = [];
+    const seen = new Set<string>();
+    const svcMap = new Map<string, ServiceItem>();
+    for (const svc of homeGridServices) {
+      svcMap.set(svc.id.toLowerCase(), svc);
+    }
+
+    const pushHit = (hit: SearchHit) => {
+      if (hits.length >= 12) return;
+      const dedupeKey = `${hit.service.id.toLowerCase()}::${hit.title.trim().toLowerCase()}`;
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+      hits.push(hit);
+    };
+
+    // 1. Matching top-level services
+    for (const svc of homeGridServices) {
+      const text = `${svc.title} ${svc.subtitle} ${svc.description} ${svc.highlights.join(' ')}`.toLowerCase();
+      if (text.includes(q)) {
+        pushHit({
+          key: `svc-${svc.id}`,
+          title: svc.title,
+          subtitle: svc.subtitle,
+          badge: 'Service',
+          photoUrl: svc.imageUrl,
+          iconName: svc.iconName,
+          service: svc,
+        });
+      }
+    }
+
+    // 2. Partner-added catalog items across visible services (filtered by current country & override status)
+    for (const [svcKey, items] of Object.entries(partnerPortal.catalogByService)) {
+      const targetSvc =
+        svcMap.get(svcKey.toLowerCase()) ||
+        (svcKey === 'drive' ? svcMap.get('taxi') : undefined);
+      if (!targetSvc || !Array.isArray(items)) continue;
+      for (const item of items) {
+        if (!item.available) continue;
+        if (item.countryCode && !isSameCountry(item.countryCode, selectedCountry.code)) continue;
+        const ov = superAdminPanel.itemOverrides[item.id];
+        if (ov && (ov.available === false || ov.approvalStatus === 'rejected')) continue;
+        const hay = `${item.name} ${item.category || ''} ${item.details || ''} ${item.sellerName || ''} ${targetSvc.title}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+        const finalPrice =
+          typeof ov?.priceAmount === 'number'
+            ? ov.priceAmount
+            : typeof ov?.price === 'number'
+              ? ov.price
+              : item.price;
+        pushHit({
+          key: `pt-${svcKey}-${item.id}`,
+          title: item.name,
+          subtitle: `${targetSvc.title}${item.category ? ` • ${item.category}` : ''}${item.sellerName ? ` • ${item.sellerName}` : ''}`,
+          badge: targetSvc.title,
+          priceAmount: finalPrice,
+          photoUrl: ov?.photoUrl || item.photos?.[0] || targetSvc.imageUrl,
+          iconName: targetSvc.iconName,
+          service: targetSvc,
+        });
+      }
+    }
+
+    // 3. Built-in service catalog items
+    for (const svc of homeGridServices) {
+      for (const item of svc.catalog || []) {
+        if (item.countryCode && !isSameCountry(item.countryCode, selectedCountry.code)) continue;
+        const ov = superAdminPanel.itemOverrides[item.id];
+        if (ov && (ov.available === false || ov.approvalStatus === 'rejected')) continue;
+        const hay = `${item.name} ${item.category} ${item.description} ${svc.title}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+        const finalPrice =
+          typeof ov?.priceAmount === 'number'
+            ? ov.priceAmount
+            : typeof ov?.price === 'number'
+              ? ov.price
+              : item.priceAmount;
+        pushHit({
+          key: `cat-${svc.id}-${item.id}`,
+          title: item.name,
+          subtitle: `${svc.title} • ${item.category}`,
+          badge: svc.title,
+          priceAmount: finalPrice,
+          photoUrl: ov?.photoUrl || item.imageUrl || svc.imageUrl,
+          iconName: item.iconName || svc.iconName,
+          service: svc,
+        });
+      }
+    }
+
+    // 4. Built-in Mart products
+    const martSvc = svcMap.get('mart');
+    if (martSvc) {
+      for (const prod of MART_PRODUCTS) {
+        const ov = superAdminPanel.itemOverrides[prod.id];
+        if (ov && (ov.available === false || ov.approvalStatus === 'rejected')) continue;
+        const hay = `${prod.name} ${prod.brand} ${prod.category} ${prod.description}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+        const finalPrice =
+          typeof ov?.priceAmount === 'number'
+            ? ov.priceAmount
+            : typeof ov?.price === 'number'
+              ? ov.price
+              : prod.priceAmount;
+        pushHit({
+          key: `mart-${prod.id}`,
+          title: prod.name,
+          subtitle: `${martSvc.title} • ${prod.category}`,
+          badge: martSvc.title,
+          priceAmount: finalPrice,
+          photoUrl: ov?.photoUrl || prod.imageUrl,
+          iconName: martSvc.iconName,
+          service: martSvc,
+        });
+      }
+    }
+
+    // 5. Built-in Spa treatments
+    const spaSvc = svcMap.get('spa');
+    if (spaSvc) {
+      for (const tr of SPA_TREATMENTS) {
+        const ov = superAdminPanel.itemOverrides[tr.id];
+        if (ov && (ov.available === false || ov.approvalStatus === 'rejected')) continue;
+        const hay = `${tr.name} ${tr.category} ${tr.wing} ${tr.description}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+        const finalPrice =
+          typeof ov?.priceAmount === 'number'
+            ? ov.priceAmount
+            : typeof ov?.price === 'number'
+              ? ov.price
+              : tr.priceAmount;
+        pushHit({
+          key: `spa-${tr.id}`,
+          title: tr.name,
+          subtitle: `${spaSvc.title} • ${tr.category}`,
+          badge: spaSvc.title,
+          priceAmount: finalPrice,
+          photoUrl: ov?.photoUrl || tr.imageUrl,
+          iconName: spaSvc.iconName,
+          service: spaSvc,
+        });
+      }
+    }
+
+    return hits;
+  }, [
+    homeSearchQuery,
+    homeGridServices,
+    partnerPortal.catalogByService,
+    selectedCountry.code,
+    superAdminPanel.itemOverrides,
+  ]);
 
   const financeState = useServiceFinance();
   const [ratingModalOrderId, setRatingModalOrderId] = useState<string | null>(null);
@@ -1057,12 +1452,28 @@ function AppContent() {
       partnerScopeKey: string,
       ord: ServiceFinanceOrderRecord
     ) => {
+      if (
+        ord.bookingStatus !== 'pending' ||
+        ord.flowStageIndex !== 0 ||
+        isPendingOrderExpired(ord) ||
+        !isOrderAlertFresh(ord)
+      ) {
+        return;
+      }
       const normSvc = normalizePartnerServiceKey(ord.rawServiceId || ord.serviceId);
       const partnersMap = getAuthSession().partnersByService || {};
       const matchedPartnerId =
         partnersMap[normSvc]?.id ||
         partnersMap[ord.rawServiceId || '']?.id ||
         partnersMap[ord.serviceId]?.id;
+      const partnerAliases = [matchedPartnerId, auth.currentUser?.uid];
+      if (
+        isOrderAcceptedLocally(ord.id) ||
+        isOrderAlertSnoozed(ord.id) ||
+        isOrderPassedLocally(ord.id, partnerAliases)
+      ) {
+        return;
+      }
       const finSvcKey = (normSvc === 'taxi' ? 'drive' : normSvc) as AppServiceId;
       setPartnerNotificationsEnabled(finSvcKey, matchedPartnerId, true);
       if (normSvc !== finSvcKey) {
@@ -1193,15 +1604,27 @@ function AppContent() {
         );
 
         const isPendingOrder =
-          ord.bookingStatus !== 'cancelled' &&
-          ord.bookingStatus !== 'completed' &&
-          ord.flowStageIndex === 0;
+          ord.bookingStatus === 'pending' &&
+          ord.flowStageIndex === 0 &&
+          !isPendingOrderExpired(ord);
+
+        const matchedAcc = matchedPartner
+          ? getPartnerAccounts().find(
+              (a) =>
+                a.id === matchedPartner.id ||
+                a.partnerUid === matchedPartner.id ||
+                a.aliases?.includes(matchedPartner.id)
+            )
+          : undefined;
+        const partnerAliases = [
+          matchedPartner?.id || '',
+          auth.currentUser?.uid || '',
+          matchedAcc?.partnerUid || '',
+          ...(matchedAcc?.aliases || []),
+        ].filter(Boolean);
 
         if (isPendingOrder) {
           const pCoords = getPartnerCoordinatesForKmCheck(matchedPartner, partnerCountryIso);
-          const matchedAcc = matchedPartner
-            ? getPartnerAccounts().find((a) => a.id === matchedPartner.id)
-            : undefined;
           const pVeh = extractPartnerVehicleType(matchedAcc || matchedPartner);
           const pSkills = matchedAcc?.registrationProfile?.homeServiceDetails?.skills || [];
           const pSpec =
@@ -1213,6 +1636,7 @@ function AppContent() {
               serviceIds: [matchedKey],
               partnerCountryCode: partnerCountryIso,
               partnerId: matchedPartner?.id,
+              partnerAliases,
               partnerVehicleType: pVeh,
               partnerSpecialty: pSpec,
               partnerSkills: pSkills,
@@ -1227,7 +1651,6 @@ function AppContent() {
             matchedPartner?.id
           );
           if (!onlineNow) return;
-          const partnerAliases = [matchedPartner?.id || '', auth.currentUser?.uid || ''].filter(Boolean);
           if (
             isSingleOrderRideServiceKey(effectiveOrdSvc || matchedKey) &&
             findActiveIncompleteRideOrder(
@@ -1240,6 +1663,7 @@ function AppContent() {
           ) {
             return;
           }
+          if (!isOrderAlertFresh(ord)) return;
           if (
             ev.type === 'created' ||
             !hasPartnerOrderBeenAlerted(partnerScopeKey, ord.id)
@@ -1310,7 +1734,18 @@ function AppContent() {
         partner.countryCode || selectedCountry.code,
         'AE'
       );
-      const partnerAliases = [partner.id, auth.currentUser?.uid || ''].filter(Boolean);
+      const pAcc = getPartnerAccounts().find(
+        (a) =>
+          a.id === partner.id ||
+          a.partnerUid === partner.id ||
+          a.aliases?.includes(partner.id)
+      );
+      const partnerAliases = [
+        partner.id,
+        auth.currentUser?.uid || '',
+        pAcc?.partnerUid || '',
+        ...(pAcc?.aliases || []),
+      ].filter(Boolean);
       const hasRideLock =
         isSingleOrderRideServiceKey(normPk) &&
         Boolean(
@@ -1325,7 +1760,6 @@ function AppContent() {
 
       const notifMode = getNotificationModeForService(normPk);
       const pCoords = getPartnerCoordinatesForKmCheck(partner, partnerCountryIso);
-      const pAcc = getPartnerAccounts().find((a) => a.id === partner.id);
       const pVeh = extractPartnerVehicleType(pAcc || partner);
       const pSkills = pAcc?.registrationProfile?.homeServiceDetails?.skills || [];
       const pSpec =
@@ -1334,10 +1768,16 @@ function AppContent() {
         '';
       for (const ord of financeState.orders) {
         if (
+          ord.bookingStatus === 'pending' &&
+          ord.flowStageIndex === 0 &&
+          !isOrderAcceptedLocally(ord.id) &&
+          !isOrderAlertSnoozed(ord.id) &&
+          !isOrderPassedLocally(ord.id, partnerAliases) &&
           doesPendingOrderMatchPartner(ord, {
             serviceIds: [normPk],
             partnerCountryCode: partnerCountryIso,
             partnerId: partner.id,
+            partnerAliases,
             partnerVehicleType: pVeh,
             partnerSpecialty: pSpec,
             partnerSkills: pSkills,
@@ -1361,49 +1801,103 @@ function AppContent() {
 
   useEffect(() => () => syncPartnerOrderRingLoop('app-global-partner', []), []);
 
+  // Keep active Partner account's online status & city/profile synced on server across all screens (even when idling on Home Menu)
+  useEffect(() => {
+    if (authSession.activeRole !== 'partner') return;
+    const pushPresenceHeartbeat = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const sess = getAuthSession();
+      if (sess.activeRole !== 'partner') return;
+      const entries = Object.entries(sess.partnersByService || {});
+      if (entries.length === 0) return;
+      const accounts = getPartnerAccounts();
+      for (const [svcKey, partner] of entries) {
+        if (!partner?.id || !partner?.name) continue;
+        const acc = accounts.find(
+          (a) =>
+            a.id === partner.id ||
+            a.partnerUid === partner.id ||
+            a.aliases?.includes(partner.id)
+        );
+        const snap = getPartnerApprovalSnapshot(partner.id);
+        const effectiveOnline = isPartnerServiceOnlineNow(svcKey, partner.id);
+        syncPartnerAccountToServer({
+          id: partner.id,
+          serviceId: svcKey,
+          name: partner.name,
+          phone: partner.mobile,
+          whatsappNumber: partner.whatsappNumber || acc?.whatsappNumber,
+          email: partner.email || acc?.email,
+          photoUrl: partner.photoUrl || acc?.photoUrl,
+          countryCode: partner.countryCode || acc?.countryCode || selectedCountry.code,
+          city: partner.partnerCity || acc?.partnerCity || acc?.registrationProfile?.city,
+          vehicleDetails: partner.vehicleDetails || acc?.vehicleDetails,
+          registrationProfile: acc?.registrationProfile,
+          approvalStatus: snap?.status || acc?.approvalStatus || 'approved',
+          isOnline: effectiveOnline,
+        });
+      }
+    };
+
+    pushPresenceHeartbeat();
+    const timer = window.setInterval(pushPresenceHeartbeat, 20_000);
+    window.addEventListener('online', pushPresenceHeartbeat);
+    window.addEventListener('sc-partner-portal-updated', pushPresenceHeartbeat);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', pushPresenceHeartbeat);
+      window.removeEventListener('sc-partner-portal-updated', pushPresenceHeartbeat);
+    };
+  }, [authSession.activeRole, authSession.partnersByService, selectedCountry.code]);
+
   useEffect(() => {
     if (authSession.activeRole !== 'partner' || !incomingPartnerOrder) return;
     const normSvc = normalizePartnerServiceKey(
       incomingPartnerOrder.rawServiceId || incomingPartnerOrder.serviceId
     );
-    const has30sTimer =
+    const has60sTimer =
       normSvc === 'homeservices' || normSvc === 'taxi' || normSvc === 'spa';
-    if (!has30sTimer) return;
+    if (!has60sTimer) return;
     if (activeSelectedService?.id === normSvc) return;
 
     const shouldAutoForward = normSvc === 'homeservices' || normSvc === 'taxi';
     const deadlineMs = incomingPartnerOrder.acceptDeadlineIso
-      ? Date.parse(incomingPartnerOrder.acceptDeadlineIso) || Date.now() + 30_000
-      : Date.now() + 30_000;
+      ? Date.parse(incomingPartnerOrder.acceptDeadlineIso) || Date.now() + 60_000
+      : Date.now() + 60_000;
     const offerKey = `${incomingPartnerOrder.id}:${incomingPartnerOrder.acceptDeadlineIso || deadlineMs}`;
 
     const updateTick = () => {
-      const rem = Math.max(0, Math.min(30, Math.ceil((deadlineMs - Date.now()) / 1000)));
+      const rem = Math.max(0, Math.min(60, Math.ceil((deadlineMs - Date.now()) / 1000)));
       setIncomingOrderCountdownSec(rem);
-      if (shouldAutoForward && rem <= 0 && !incomingOrderTimeoutRef.current.has(offerKey)) {
+      if (rem <= 0 && !incomingOrderTimeoutRef.current.has(offerKey)) {
         incomingOrderTimeoutRef.current.add(offerKey);
         const ord = incomingPartnerOrder;
         silencePartnerOrderRing(ord.id);
         stopPartnerOrderRingLoop();
-        const partnerForSvc =
-          authSession.partnersByService[ord.rawServiceId || ord.serviceId] ||
-          authSession.partnersByService[ord.serviceId] ||
-          firstPartnerEntry?.[1];
-        const partnerAliases = [
-          partnerForSvc?.id || '',
-          auth.currentUser?.uid || '',
-        ].filter(Boolean);
-        setIncomingPartnerOrder(null);
-        void declineAndReassignServiceOrder(ord.id, partnerForSvc?.id || '', {
-          partnerAliases,
-          reason: 'timeout',
-        }).then((r) => {
-          showToast(
-            r.reassigned && r.order?.partnerName
-              ? `30s timeout — Order #${ord.id} automatically sent to ${r.order.partnerName}.`
-              : `30s timeout — Order #${ord.id} automatically passed to next online partner.`
-          );
-        });
+        if (shouldAutoForward) {
+          const partnerForSvc =
+            authSession.partnersByService[ord.rawServiceId || ord.serviceId] ||
+            authSession.partnersByService[ord.serviceId] ||
+            firstPartnerEntry?.[1];
+          const partnerAliases = [
+            partnerForSvc?.id || '',
+            auth.currentUser?.uid || '',
+          ].filter(Boolean);
+          setIncomingPartnerOrder(null);
+          void declineAndReassignServiceOrder(ord.id, partnerForSvc?.id || '', {
+            partnerAliases,
+            reason: 'timeout',
+          }).then((r) => {
+            showToast(
+              r.reassigned && r.order?.partnerName
+                ? `60s timeout — Order #${ord.id} automatically sent to ${r.order.partnerName}.`
+                : `60s timeout — Order #${ord.id} automatically passed to next online partner.`
+            );
+          });
+        } else {
+          snoozeOrderAlertFor60s(ord.id);
+          setIncomingPartnerOrder(null);
+        }
       }
     };
 
@@ -1427,7 +1921,7 @@ function AppContent() {
   const isBannerSpaTimer = bannerNormSvc === 'spa';
   const isBannerUntilAction = bannerNormSvc === 'eats' || bannerNormSvc === 'mart';
   const isBannerThreeChimes = bannerNormSvc === 'marketplace';
-  const show30sCountdownOnGlobalBanner = isBannerAutoForward || isBannerSpaTimer;
+  const show60sCountdownOnGlobalBanner = isBannerAutoForward || isBannerSpaTimer;
 
   const suppressDuplicateHomeBanner =
     Boolean(incomingPartnerOrder) &&
@@ -1450,13 +1944,13 @@ function AppContent() {
             <div className="min-w-0">
               <div className="text-xs font-black text-amber-300 uppercase tracking-wide flex items-center gap-1.5 flex-wrap">
                 <span>{at.newOrderBodyPrefix} · #{incomingPartnerOrder.id}</span>
-                {show30sCountdownOnGlobalBanner && (
+                {show60sCountdownOnGlobalBanner && (
                   <span className="px-1.5 py-0.5 rounded bg-amber-400 text-black text-[10px] font-black tabular-nums">
                     {isBannerAutoForward
                       ? `${incomingOrderCountdownSec}s · Auto-Forward`
                       : incomingOrderCountdownSec > 0
-                        ? `30s Alert · ${incomingOrderCountdownSec}s`
-                        : '30s Alert Ended'}
+                        ? `60s Alert · ${incomingOrderCountdownSec}s`
+                        : '60s Alert Ended'}
                   </span>
                 )}
                 {isBannerUntilAction && (
@@ -1477,8 +1971,14 @@ function AppContent() {
           </div>
           <button
             type="button"
-            onClick={() => setIncomingPartnerOrder(null)}
-            aria-label="Dismiss order alert"
+            onClick={() => {
+              const ordId = incomingPartnerOrder.id;
+              silencePartnerOrderRing(ordId);
+              stopPartnerOrderRingLoop();
+              snoozeOrderAlertFor60s(ordId);
+              setIncomingPartnerOrder(null);
+            }}
+            aria-label="Dismiss order alert for now"
             className="text-slate-400 hover:text-white p-0.5 cursor-pointer"
           >
             <span className="material-symbols-outlined text-[18px]">close</span>
@@ -1517,31 +2017,32 @@ function AppContent() {
                 auth.currentUser?.uid || '',
               ].filter(Boolean);
               const ordSvcKey = normalizePartnerServiceKey(ord.rawServiceId || ord.serviceId);
-              const res = acceptFinanceOrder(
-                ord.id,
-                partnerForSvc?.name,
-                partnerAliases,
-                {
+              setIncomingPartnerOrder(null);
+              void acceptFinanceOrderTransaction({
+                orderId: ord.id,
+                partnerName: partnerForSvc?.name,
+                partnerId: partnerAliases,
+                partnerMeta: {
                   vehicleType: ord.vehicleType || partnerForSvc?.vehicleDetails?.vehicleType,
                   plateNumber: partnerForSvc?.vehicleDetails?.vehicleNumberPlate,
                   serviceId: ordSvcKey,
-                }
-              );
-              setIncomingPartnerOrder(null);
-              if (res.ok) {
-                if (ordSvcKey === 'taxi') {
-                  updateTaxiRideStatusAdmin(ord.id, 'assigned');
-                }
-                showToast(`Order #${ord.id} accepted!`);
-              } else if (res.error) {
-                showToast(res.error);
-              }
+                },
+              }).then((res) => {
+                  if (res.ok) {
+                    if (ordSvcKey === 'taxi') {
+                      updateTaxiRideStatusAdmin(ord.id, 'assigned');
+                    }
+                    showToast(`Order #${ord.id} confirmed!`);
+                  } else {
+                    showToast(res.error || `Order #${ord.id} could not be confirmed.`);
+                  }
+                });
             }}
             className="py-2 px-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-xs cursor-pointer"
           >
             {isBannerAutoForward
-              ? `Accept (${incomingOrderCountdownSec}s)`
-              : 'Accept'}
+              ? `Confirm Order (${incomingOrderCountdownSec}s)`
+              : 'Confirm Order'}
           </button>
           {(isBannerUntilAction || isBannerThreeChimes) && (
             <button
@@ -1598,8 +2099,9 @@ function AppContent() {
                 firstPartnerEntry?.[0] ||
                 defaultPortalServiceId) as PortalServiceId;
               setIncomingPartnerOrder(null);
+              partnerExitedToCardsRef.current = true;
               setPartnerPortalInitService(lockedSvcId);
-              setSelectedService(null);
+              setAndPersistSelectedService(null, { recordHistory: false });
               setIsPartnerPortalOpen(true);
             }}
             className="py-2 px-2 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-xs cursor-pointer"
@@ -1694,7 +2196,10 @@ function AppContent() {
               type="button"
               onClick={() => {
                 setLogoutConfirmState({ open: false, allowSwitchService: false });
-                setAndPersistSelectedService(null);
+                if (authSession.activeRole === 'partner') {
+                  partnerExitedToCardsRef.current = true;
+                }
+                setAndPersistSelectedService(null, { recordHistory: false });
               }}
               className="w-full min-h-[38px] py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-800 text-xs font-bold cursor-pointer"
             >
@@ -1766,6 +2271,61 @@ function AppContent() {
     </div>
   ) : null;
 
+  if (isOwnerAdminRoute) {
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-slate-950 text-white">
+            <div className="w-8 h-8 rounded-full border-2 border-[#FF6B35] border-t-transparent animate-spin" />
+            <span className="text-xs font-semibold text-slate-300">
+              Loading Owner Admin Dashboard...
+            </span>
+          </div>
+        }
+      >
+        <OwnerAdminDashboardPage
+          onBackToApp={() => {
+            try {
+              window.history.pushState({}, '', '/');
+            } catch {
+              // ignore history restrictions
+            }
+            setIsOwnerAdminRoute(false);
+          }}
+          onOpenLegacyAdmin={() => {
+            try {
+              window.history.pushState({}, '', '/');
+            } catch {
+              // ignore history restrictions
+            }
+            setIsOwnerAdminRoute(false);
+            setAdminPortalMode('admin');
+            setIsAdminOpen(true);
+          }}
+        />
+      </Suspense>
+    );
+  }
+
+  const firestoreErrorBanner = firestoreWriteError ? (
+    <div
+      role="alert"
+      className="fixed top-3 left-1/2 -translate-x-1/2 z-[140] w-[92vw] max-w-xl bg-rose-600 text-white px-4 py-3 rounded-xl shadow-2xl border border-rose-400 flex items-center justify-between gap-3 text-xs font-bold"
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="material-symbols-outlined text-base shrink-0">error</span>
+        <span className="break-words">{firestoreWriteError}</span>
+      </div>
+      <button
+        type="button"
+        onClick={() => setFirestoreWriteError(null)}
+        className="px-2 py-1 rounded bg-white/20 hover:bg-white/30 text-white text-[11px] shrink-0 cursor-pointer"
+      >
+        Dismiss
+      </button>
+    </div>
+  ) : null;
+
   if (showSplash) {
     return (
       <div className="fixed inset-0 z-[9999] w-full h-full bg-white overflow-hidden">
@@ -1785,15 +2345,25 @@ function AppContent() {
   }
 
   if (activeSelectedService) {
+    const hasInlinePartnerUpdateCard =
+      authSession.activeRole === 'partner' &&
+      Boolean(authSession.partnersByService?.[activeSelectedService.id]) &&
+      activeSelectedService.id !== 'drive' &&
+      activeSelectedService.id !== 'delivery';
+
     return (
       <>
-        <OfflineAndUpdateBar />
+        {firestoreErrorBanner}
+        <OfflineAndUpdateBar
+          audienceRole={authSession.activeRole}
+          showFloatingUpdate={!hasInlinePartnerUpdateCard}
+        />
         {mapsQuotaBanner}
         <Suspense
           fallback={
             <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-slate-950 text-white">
               <div className="w-8 h-8 rounded-full border-2 border-orange-500 border-t-transparent animate-spin" />
-              <span className="text-xs font-semibold text-slate-300">Loading service...</span>
+              <span className="text-xs font-semibold text-slate-300">{t.loadingService}</span>
             </div>
           }
         >
@@ -1837,6 +2407,7 @@ function AppContent() {
       className="min-h-screen flex flex-col selection:bg-primary-container selection:text-white"
       style={{ background: 'rgb(248, 250, 252)' }}
     >
+      {firestoreErrorBanner}
       {mapsQuotaBanner}
       <header
         dir="ltr"
@@ -1861,7 +2432,6 @@ function AppContent() {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <PWAInstallButton />
             <HeaderLanguageSelector
               language={language}
               titleLabel={t.chooseLanguage}
@@ -1928,7 +2498,7 @@ function AppContent() {
                 className="text-[5.5px] font-bold tracking-[0.04em] uppercase leading-none mt-0.5 text-black whitespace-nowrap"
                 style={{ fontFamily: 'Space Grotesk, sans-serif' }}
               >
-                SERVICE
+                {t.service247Badge}
               </span>
             </div>
 
@@ -2019,10 +2589,12 @@ function AppContent() {
                 <span>
                   {authSession.activeRole === 'partner'
                     ? getShowingOrdersForCountryBanner(
-                        firstPartnerEntry?.[1]?.countryCode || selectedCountry.code
+                        firstPartnerEntry?.[1]?.countryCode || selectedCountry.code,
+                        language
                       )
                     : getCustomerOrdersCountryBanner(
-                        authSession.customer?.countryCode || selectedCountry.code
+                        authSession.customer?.countryCode || selectedCountry.code,
+                        language
                       )}
                 </span>
               </span>
@@ -2032,10 +2604,16 @@ function AppContent() {
             </div>
           </section>
 
+          {/* In-Card App Update Notification for Customer & Partner */}
+          <AppUpdateNotificationCard
+            audienceRole={authSession.activeRole}
+            tone="light"
+          />
+
           {/* 2-Column (Mobile) / 3-Column (Tablet & Desktop) Service Cards Grid */}
           <section
             id="serviceCardGrid"
-            className="grid grid-cols-2 md:grid-cols-3 gap-2.5 sm:gap-4 w-full"
+            className="grid grid-cols-2 md:grid-cols-4 gap-2.5 sm:gap-4 w-full"
           >
             {homeGridServices.map((service) => {
               const baseService =
@@ -2300,7 +2878,7 @@ function AppContent() {
                           onClick={() => handleServiceCardClick(service)}
                           className="w-full py-2 rounded-xl bg-[#ff6b35] hover:bg-[#ea580c] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
                         >
-                          <span>Open {displayTitle}</span>
+                          <span>{t.openPrefix} {displayTitle}</span>
                           <span className="material-symbols-outlined text-[15px]">arrow_forward</span>
                         </button>
                       </div>
@@ -2368,7 +2946,7 @@ function AppContent() {
                         getSavedPartnerBinding()?.partnerService;
                       const targetSvc = resolveServiceById(activePartnerSvcId);
                       if (targetSvc) {
-                        setSelectedService(targetSvc);
+                        setAndPersistSelectedService(targetSvc);
                         showToast(`${targetSvc.title} Partner - Welcome Back`);
                         return;
                       }
@@ -2436,8 +3014,8 @@ function AppContent() {
                 )}
                 <span className="text-slate-700 font-medium truncate">
                   {authSession.activeRole === 'customer' && authSession.customer
-                    ? `Customer: ${authSession.customer.name}`
-                    : `Partner: ${activePartnerTitles.join(', ')}`}
+                    ? `${t.customerLabel}: ${authSession.customer.name}`
+                    : `${t.partnerLabel}: ${activePartnerTitles.join(', ')}`}
                 </span>
                 <button
                   type="button"
@@ -2462,7 +3040,7 @@ function AppContent() {
                     <span className="material-symbols-outlined text-[14px] text-amber-400">
                       qr_code_2
                     </span>
-                    <span>Profile &amp; Referral QR</span>
+                    <span>{t.profileReferralQr}</span>
                   </button>
                 )}
                 {authSession.activeRole === 'partner' && (
@@ -2473,7 +3051,7 @@ function AppContent() {
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
                     >
                       <span className="material-symbols-outlined text-[14px]">storefront</span>
-                      <span>Partner Studio</span>
+                      <span>{t.partnerStudio}</span>
                     </button>
                     <button
                       type="button"
@@ -2483,7 +3061,7 @@ function AppContent() {
                       <span className="material-symbols-outlined text-[14px]">
                         account_balance_wallet
                       </span>
-                      <span>Partner Wallet</span>
+                      <span>{t.partnerWallet}</span>
                     </button>
                   </>
                 )}
@@ -2507,13 +3085,13 @@ function AppContent() {
       {isAdminOpen && (
         <AdminSectionErrorBoundary
           resetKey="open"
-          sectionTitle="Admin Portal"
+          sectionTitle={adminPortalMode === 'manager' ? 'Manager Portal' : 'Admin Portal'}
           onRetry={() => setIsAdminOpen(true)}
         >
           <Suspense
             fallback={
               <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center text-white text-xs font-semibold">
-                Loading Admin Portal...
+                {adminPortalMode === 'manager' ? t.loadingManagerPortal : t.loadingAdminPortal}
               </div>
             }
           >
@@ -2587,7 +3165,7 @@ function AppContent() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 pointer-events-none px-4 py-2.5 rounded-xl bg-surface-container-lowest/95 border border-primary-container/40 text-white text-xs font-semibold shadow-xl backdrop-blur-md flex items-center gap-2 max-w-[90vw]"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[120] pointer-events-none px-4 py-2.5 rounded-xl bg-surface-container-lowest/95 border border-primary-container/40 text-white text-xs font-semibold shadow-xl backdrop-blur-md flex items-center gap-2 max-w-[90vw]"
         >
           <span className="material-symbols-outlined text-[16px] text-primary">
             check_circle
@@ -2595,7 +3173,10 @@ function AppContent() {
           <span className="truncate">{toastMessage}</span>
         </div>
       )}
-      <OfflineAndUpdateBar />
+      <OfflineAndUpdateBar
+        audienceRole={authSession.activeRole}
+        showFloatingUpdate={false}
+      />
     </div>
   );
 }
@@ -2603,7 +3184,10 @@ function AppContent() {
 export default function App() {
   return (
     <CurrencyProvider>
-      <AppContent />
+      <AppUpdateProvider>
+        <AutoLanguageTranslator />
+        <AppContent />
+      </AppUpdateProvider>
     </CurrencyProvider>
   );
 }

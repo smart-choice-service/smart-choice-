@@ -506,6 +506,26 @@ export const AdminSectionPaymentSettings: React.FC<AdminSectionPaymentSettingsPr
               <strong className="text-emerald-300">Cash on Delivery / Cash Payment</strong> stays active
               in both countries; no live keys, API calls, or checkout changes are active.
             </p>
+            {onJumpToSection && (
+              <div className="flex flex-wrap items-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => onJumpToSection('company-accounts')}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-extrabold cursor-pointer inline-flex items-center gap-1.5 shadow-sm"
+                >
+                  <span className="material-symbols-outlined text-[16px]">account_balance</span>
+                  <span>Manage Company Bank Accounts (Add / Edit / Delete)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onJumpToSection('wallet-topups')}
+                  className="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold cursor-pointer inline-flex items-center gap-1.5 shadow-sm"
+                >
+                  <span className="material-symbols-outlined text-[16px]">account_balance_wallet</span>
+                  <span>Wallet Top-up Requests (Approve / Reject)</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

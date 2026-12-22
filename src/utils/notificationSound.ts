@@ -206,13 +206,22 @@ export function setupNotificationAudioUnlock(): () => void {
   getBellAudioElement();
   if (audioUnlocked && sharedAudioCtx?.state === 'running') return () => {};
 
+  let unlock: () => void = () => {};
+
+  const cleanup = () => {
+    window.removeEventListener('pointerdown', unlock, true);
+    window.removeEventListener('click', unlock, true);
+    window.removeEventListener('touchend', unlock, true);
+    window.removeEventListener('keydown', unlock, true);
+  };
+
   const checkFullyUnlocked = () => {
     if (sharedAudioCtx?.state === 'running' && audioUnlocked) {
       cleanup();
     }
   };
 
-  const unlock = () => {
+  unlock = () => {
     let ctxOk = false;
     try {
       const ctx = getSharedAudioContext();
@@ -274,13 +283,6 @@ export function setupNotificationAudioUnlock(): () => void {
     } catch {
       // ignore unlock errors
     }
-  };
-
-  const cleanup = () => {
-    window.removeEventListener('pointerdown', unlock, true);
-    window.removeEventListener('click', unlock, true);
-    window.removeEventListener('touchend', unlock, true);
-    window.removeEventListener('keydown', unlock, true);
   };
 
   window.addEventListener('pointerdown', unlock, { capture: true, passive: true });
@@ -754,27 +756,24 @@ export function startDeliveryOfferRingLoop(options: {
   };
 
   ringOnce();
-  deliveryOfferIntervalId = window.setInterval(ringOnce, 1800);
-  const safeDuration = Math.max(
-    1000,
-    Math.min(MAX_ORDER_RING_DURATION_MS, Number(options.durationMs ?? MAX_ORDER_RING_DURATION_MS))
-  );
-  deliveryOfferTimeoutId = window.setTimeout(() => {
-    if (baseOfferKey) silencedDeliveryOfferKeys.add(baseOfferKey);
-    silencedDeliveryOfferKeys.add(loopKey);
-    stopDeliveryOfferRingLoop();
-  }, safeDuration);
+  deliveryOfferIntervalId = window.setInterval(ringOnce, 2200);
+  // Keep repeating until partner explicitly accepts, rejects, passes, or goes offline
+  if (options.durationMs && options.durationMs > 0) {
+    deliveryOfferTimeoutId = window.setTimeout(() => {
+      if (baseOfferKey) silencedDeliveryOfferKeys.add(baseOfferKey);
+      silencedDeliveryOfferKeys.add(loopKey);
+      stopDeliveryOfferRingLoop();
+    }, options.durationMs);
+  }
 }
 
 export type PartnerOrderNotificationMode = '30s' | 'until-action' | 'three-chimes';
 
 export function getNotificationModeForService(
-  serviceId?: string | null
+  _serviceId?: string | null
 ): PartnerOrderNotificationMode {
-  const clean = String(serviceId || '').trim().toLowerCase();
-  if (clean === 'eats' || clean === 'mart') return 'until-action';
-  if (clean === 'marketplace') return 'three-chimes';
-  return '30s';
+  // All apps loop incoming order ringtone continuously until Partner accepts, rejects, passes, mutes, or goes offline.
+  return 'until-action';
 }
 
 export interface PartnerRingEntry {
@@ -931,7 +930,7 @@ export function startPartnerOrderRingLoop(options?: {
 }): void {
   if (typeof window === 'undefined') return;
   const nextKey = options?.orderKey || 'pending';
-  const mode: PartnerOrderNotificationMode = options?.mode || '30s';
+  const mode: PartnerOrderNotificationMode = options?.mode || 'until-action';
   const incomingIds = (options?.orderIds || [])
     .map((id) => String(id || '').trim())
     .filter((id) => Boolean(id) && !silencedPartnerOrderIds.has(id));
@@ -996,7 +995,7 @@ export function startPartnerOrderRingLoop(options?: {
   if (!options?.skipInitialTick) {
     ringPartner();
   }
-  partnerOrderIntervalId = window.setInterval(ringPartner, 2000);
+  partnerOrderIntervalId = window.setInterval(ringPartner, 2200);
   if (partnerOrderTimeoutId !== null) {
     window.clearTimeout(partnerOrderTimeoutId);
     partnerOrderTimeoutId = null;
@@ -1090,12 +1089,11 @@ export function syncPartnerOrderRingLoop(
     return;
   }
 
-  const hasUntilAction = loopEntries.some((e) => e.mode === 'until-action');
-  const effectiveMode: PartnerOrderNotificationMode = hasUntilAction ? 'until-action' : '30s';
+  const effectiveMode: PartnerOrderNotificationMode = 'until-action';
 
-  // For 'until-action' (Eats/Mart), ring whenever un-silenced orders exist & loop isn't currently active
+  // Always repeat until partner explicitly accepts / rejects / passes / mutes / goes offline
   const idsNeedingRing = loopEntries
-    .filter((e) => e.mode === 'until-action' || !ringStartedPartnerOrderIds.has(e.id))
+    .filter((e) => !silencedPartnerOrderIds.has(e.id))
     .map((e) => e.id);
 
   if (idsNeedingRing.length === 0) {

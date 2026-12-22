@@ -156,6 +156,44 @@
   font-variation-settings: "FILL" 0, "wght" 400, "GRAD" 0, "opsz" 20;
 }
 
+.spa-light-scope {
+  --color-background: #ffffff;
+  --color-surface: #ffffff;
+  --color-surface-dim: #f8fafc;
+  --color-surface-bright: #ffffff;
+  --color-surface-container-lowest: #ffffff;
+  --color-surface-container-low: #f8fafc;
+  --color-surface-container: #f1f5f9;
+  --color-surface-container-high: #f8fafc;
+  --color-surface-container-highest: #e2e8f0;
+  --color-surface-variant: #f1f5f9;
+  --color-on-background: #0f172a;
+  --color-on-surface: #0f172a;
+  --color-on-surface-variant: #475569;
+  --color-tertiary: #475569;
+  --color-tertiary-container: #e2e8f0;
+  --color-on-tertiary: #0f172a;
+  --color-on-tertiary-container: #0f172a;
+  --color-outline: #94a3b8;
+  --color-outline-variant: #cbd5e1;
+  --color-primary: #c2410c;
+  --color-on-primary: #ffffff;
+  --color-primary-container: #ff6b35;
+  --color-on-primary-container: #ffffff;
+  --color-secondary: #b45309;
+  --color-on-secondary: #ffffff;
+  --color-secondary-container: #fef3c7;
+  --color-on-secondary-container: #78350f;
+  --color-error: #b91c1c;
+  --color-on-error: #ffffff;
+  --color-error-container: #fee2e2;
+  --color-on-error-container: #991b1b;
+  --color-inverse-surface: #0f172a;
+  --color-inverse-on-surface: #f8fafc;
+  background-color: #ffffff;
+  color: #0f172a;
+}
+
 .material-symbols-outlined {
   display: inline-block;
   width: 1em;
@@ -381,6 +419,7 @@ button[class*="bg-yellow-400"]:not(:disabled).sc-btn-pressed {
 .leaflet-container {
   font-family: "Plus Jakarta Sans", sans-serif;
   z-index: 0;
+  isolation: isolate;
   background-color: #e6eff6;
 }
 

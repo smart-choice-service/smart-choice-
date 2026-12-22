@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ConfirmationResult } from 'firebase/auth';
 import { CountryItem, DEFAULT_COUNTRY } from '../../data/countriesData';
-import { clearRecaptchaVerifier, confirmFirebasePhoneOtp, sendFirebasePhoneOtp } from '../../firebase';
+import {
+  clearRecaptchaVerifier,
+  confirmFirebasePhoneOtp,
+  consumePendingGoogleRedirectResult,
+  ensureAdminFirebaseEmailSession,
+  sendFirebasePhoneOtp,
+  signInWithGooglePopup,
+} from '../../firebase';
 import {
   ADMIN_ROLE_OPTIONS,
   AdminRole,
@@ -30,6 +37,7 @@ export function AdminAuthGate({
   onLoginSuccess: (staff: AdminStaffAccount) => void;
 }) {
   const [authMode, setAuthMode] = useState<AuthViewMode>('login');
+  const [managerLoginMode, setManagerLoginMode] = useState<boolean>(isManagerPortal);
   const [loginMethod, setLoginMethod] = useState<LoginMethodMode>('email_password');
   const [liveLoginTime, setLiveLoginTime] = useState<string>(() => formatCurrentLoginClock());
   const [authBusy, setAuthBusy] = useState(false);
@@ -76,6 +84,7 @@ export function AdminAuthGate({
   const [regStatusInfo, setRegStatusInfo] = useState<{ passcodeRequired: boolean; claimed: boolean } | null>(null);
 
   const [statusMsg, setStatusMsg] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(null);
+  const [googleAdminBusy, setGoogleAdminBusy] = useState(false);
   const [formResetNonce, setFormResetNonce] = useState(1);
   const userRef = useRef<HTMLInputElement | null>(null);
   const starTapCountRef = useRef(0);
@@ -95,6 +104,7 @@ export function AdminAuthGate({
 
   useEffect(() => {
     setLiveLoginTime(formatCurrentLoginClock());
+    setManagerLoginMode(isManagerPortal);
     if (isManagerPortal) {
       setAuthMode('login');
       setLoginMethod('email_password');
@@ -189,16 +199,90 @@ export function AdminAuthGate({
     onLoginSuccess(staff);
   };
 
+  const completeGoogleAdminTokenLogin = async (idToken: string) => {
+    const resp = await fetch('/api/admin-portal/login-google', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ firebaseIdToken: idToken }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok || !data.staff) {
+      setStatusMsg({
+        text: data.error || 'This Google account is not authorized as an Admin.',
+        type: 'error',
+      });
+      return;
+    }
+    completeAdminLogin(data.staff as AdminStaffAccount, data.adminToken);
+  };
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const redir = await consumePendingGoogleRedirectResult();
+      if (!active || !redir.pending || redir.context?.target !== 'admin') return;
+      if (!redir.ok || !redir.idToken) {
+        if (redir.error) {
+          setStatusMsg({ text: redir.error, type: 'error' });
+        }
+        return;
+      }
+      setGoogleAdminBusy(true);
+      try {
+        await completeGoogleAdminTokenLogin(redir.idToken);
+      } catch {
+        if (active) {
+          setStatusMsg({
+            text: 'Server error during Google Admin sign-in. Please try again.',
+            type: 'error',
+          });
+        }
+      } finally {
+        if (active) setGoogleAdminBusy(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleAdminGoogleLogin = async () => {
+    if (googleAdminBusy || authBusy) return;
+    setGoogleAdminBusy(true);
+    setStatusMsg(null);
+    try {
+      const fbRes = await signInWithGooglePopup({ target: 'admin' });
+      if (fbRes.redirected) return;
+      if (!fbRes.ok || !fbRes.idToken) {
+        setStatusMsg({
+          text: fbRes.error || 'Google sign-in was cancelled or failed.',
+          type: 'error',
+        });
+        return;
+      }
+      await completeGoogleAdminTokenLogin(fbRes.idToken);
+    } catch {
+      setStatusMsg({
+        text: 'Server error during Google Admin sign-in. Please try again.',
+        type: 'error',
+      });
+    } finally {
+      setGoogleAdminBusy(false);
+    }
+  };
+
   const handleLoginEmailPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (authBusy) return;
     const cleanEmail = loginEmail.trim().toLowerCase();
     const cleanPass = loginPassword.trim();
     const cleanPin = loginPinCode.trim();
-    if (isManagerPortal) {
+    if (managerLoginMode) {
       if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
         setStatusMsg({
-          text: 'Please enter a valid Gmail address.',
+          text: 'Please enter a valid Manager Email address.',
           type: 'error',
         });
         return;
@@ -214,7 +298,7 @@ export function AdminAuthGate({
       setStatusMsg({ text: 'Please enter Password.', type: 'error' });
       return;
     }
-    if (!isManagerPortal && !/^\d{4,8}$/.test(cleanPin)) {
+    if (!managerLoginMode && !/^\d{4,8}$/.test(cleanPin)) {
       setStatusMsg({ text: 'Please enter your PIN Code (4-8 digits).', type: 'error' });
       return;
     }
@@ -230,7 +314,7 @@ export function AdminAuthGate({
         headers: { 'Content-Type': 'application/json' },
         ...(controller ? { signal: controller.signal } : {}),
         body: JSON.stringify(
-          isManagerPortal
+          managerLoginMode
             ? { email: cleanEmail, password: cleanPass, portalMode: 'manager' }
             : { email: cleanEmail, password: cleanPass, pinCode: cleanPin }
         ),
@@ -240,12 +324,15 @@ export function AdminAuthGate({
         setStatusMsg({
           text:
             data.error ||
-            (isManagerPortal
-              ? 'Login failed. Please verify your Gmail and Password.'
+            (managerLoginMode
+              ? 'Login failed. Please verify your Manager Email and Password.'
               : 'Login failed. Please verify your Email, Password, and PIN Code.'),
           type: 'error',
         });
         return;
+      }
+      if (cleanEmail.includes('@')) {
+        void ensureAdminFirebaseEmailSession(cleanEmail, cleanPass);
       }
       completeAdminLogin(data.staff as AdminStaffAccount, data.adminToken);
     } catch (err) {
@@ -649,22 +736,28 @@ export function AdminAuthGate({
       <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-lg my-auto max-h-[94vh] overflow-y-auto p-5 sm:p-6 shadow-2xl relative text-slate-900">
         <div className="flex items-start justify-between pb-3 border-b border-slate-200 gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-orange-500 text-white flex items-center justify-center shadow-sm shrink-0">
-              <span className="material-symbols-outlined text-[22px]">admin_panel_settings</span>
+            <div
+              className={`w-10 h-10 rounded-xl text-white flex items-center justify-center shadow-sm shrink-0 ${
+                managerLoginMode ? 'bg-indigo-600' : 'bg-orange-500'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[22px]">
+                {managerLoginMode ? 'manage_accounts' : 'admin_panel_settings'}
+              </span>
             </div>
             <div>
               <h3 id="adminModalTitle" className="text-base font-bold text-slate-950 tracking-tight">
-                {isManagerPortal ? 'Manager Login' : 'Admin Account Security Portal'}
+                {managerLoginMode ? 'Company Manager Login' : 'Admin Account Security Portal'}
               </h3>
-              {!isManagerPortal && (
-                <p className="text-[11px] font-medium text-slate-600">
-                  Super Admin · Bike · Pickup · Recovery · SPA · Eats · Mart Admin
-                </p>
-              )}
+              <p className="text-[11px] font-medium text-slate-600">
+                {managerLoginMode
+                  ? 'Sign in with your Manager Email & Password'
+                  : 'Super Admin · Bike · Pickup · Recovery · SPA · Eats · Mart Admin'}
+              </p>
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {!isManagerPortal && (
+            {!managerLoginMode && (
               <button
                 type="button"
                 onClick={() => {
@@ -710,41 +803,45 @@ export function AdminAuthGate({
           </div>
         </div>
 
-        {!isManagerPortal && (
-          <>
-            <div className="mt-3 rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="inline-flex items-center gap-1.5 text-slate-800 font-bold">
-                <span className="material-symbols-outlined text-[16px] text-emerald-600">schedule</span>
-                <span>Login Time</span>
-              </span>
-              <span className="font-mono font-bold text-emerald-700">{liveLoginTime}</span>
-            </div>
+        <div className="mt-3 rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 text-slate-800 font-bold">
+            <span className="material-symbols-outlined text-[16px] text-emerald-600">schedule</span>
+            <span>Login Time</span>
+          </span>
+          <span className="font-mono font-bold text-emerald-700">{liveLoginTime}</span>
+        </div>
 
-            <div className="mt-3 grid grid-cols-2 gap-2 bg-[#F5F7FA] p-1.5 rounded-xl border border-slate-200">
-              <button
-                type="button"
-                onClick={() => switchAuthMode('login')}
-                className={`py-2 px-3 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
-                  authMode === 'login'
-                    ? 'bg-blue-600 text-white shadow-sm'
-                    : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
-                }`}
-              >
-                Admin Login
-              </button>
-              <button
-                type="button"
-                onClick={() => switchAuthMode('reset')}
-                className={`py-2 px-3 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
-                  authMode === 'reset'
-                    ? 'bg-red-600 text-white shadow-sm'
-                    : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
-                }`}
-              >
-                Forgot PIN / Reset PIN
-              </button>
-            </div>
-          </>
+        {!isManagerPortal && (
+          <div className="mt-3 grid grid-cols-2 gap-1.5 bg-[#F5F7FA] p-1.5 rounded-xl border border-slate-200">
+            <button
+              type="button"
+              onClick={() => {
+                setManagerLoginMode(false);
+                switchAuthMode('login');
+              }}
+              className={`py-2 px-2 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                !managerLoginMode && authMode === 'login'
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
+              }`}
+            >
+              Admin Login
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setManagerLoginMode(false);
+                switchAuthMode('reset');
+              }}
+              className={`py-2 px-2 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                !managerLoginMode && authMode === 'reset'
+                  ? 'bg-red-600 text-white shadow-sm'
+                  : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
+              }`}
+            >
+              Forgot PIN
+            </button>
+          </div>
         )}
 
         {statusMsg && (
@@ -759,7 +856,7 @@ export function AdminAuthGate({
           >
             <div>{statusMsg.text}</div>
             {statusMsg.type === 'error' &&
-              !isManagerPortal &&
+              !managerLoginMode &&
               authMode === 'login' &&
               statusMsg.text.toLowerCase().includes('register first') && (
                 <button
@@ -773,21 +870,24 @@ export function AdminAuthGate({
           </div>
         )}
 
-        {isManagerPortal ? (
+        {managerLoginMode ? (
           <form
             key={`manager-login-${formResetNonce}`}
             autoComplete="off"
             className="mt-4 space-y-3"
             onSubmit={handleLoginEmailPasswordSubmit}
           >
+            <div className="rounded-xl bg-indigo-50 border border-indigo-200 px-3.5 py-2.5 text-[11px] font-semibold text-indigo-950">
+              Enter your Manager <strong>Email</strong> &amp; <strong>Password</strong> to open your workspace.
+            </div>
             <div className="space-y-1">
               <label className="block text-xs font-bold text-slate-900" htmlFor="adminLoginEmail">
-                Gmail *
+                Manager Email *
               </label>
               <input
                 ref={userRef}
                 id="adminLoginEmail"
-                name={`manager_login_gmail_${formResetNonce}`}
+                name={`manager_login_email_${formResetNonce}`}
                 type="email"
                 autoComplete="off"
                 aria-autocomplete="none"
@@ -797,8 +897,8 @@ export function AdminAuthGate({
                 data-form-type="other"
                 value={loginEmail}
                 onChange={(e) => setLoginEmail(e.target.value)}
-                placeholder="Enter Gmail"
-                className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500"
+                placeholder="manager@company.com"
+                className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
               />
             </div>
 
@@ -819,13 +919,13 @@ export function AdminAuthGate({
                   data-form-type="other"
                   value={loginPassword}
                   onChange={(e) => setLoginPassword(e.target.value)}
-                  placeholder="Enter Password"
-                  className={`w-full bg-white border border-slate-300 rounded-xl px-3 py-2.5 pr-12 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 ${!showLoginPassword ? 'sc-secret-mask' : ''}`}
+                  placeholder="Enter Manager Password"
+                  className={`w-full bg-white border border-slate-300 rounded-xl px-3 py-2.5 pr-12 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-500 ${!showLoginPassword ? 'sc-secret-mask' : ''}`}
                 />
                 <button
                   type="button"
                   onClick={() => setShowLoginPassword((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-blue-600 hover:text-blue-800 cursor-pointer"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
                 >
                   {showLoginPassword ? 'Hide' : 'Show'}
                 </button>
@@ -840,7 +940,7 @@ export function AdminAuthGate({
               disabled={authBusy}
               loadingLabel="Signing In..."
             >
-              {authBusy ? 'Signing In...' : 'Sign In'}
+              {authBusy ? 'Signing In...' : 'Sign In as Manager'}
             </ActionButton>
           </form>
         ) : (
@@ -1084,25 +1184,38 @@ export function AdminAuthGate({
                   </form>
                 )}
 
-                <div className="pt-2 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <ActionButton
-                    variant="reject"
-                    size="sm"
-                    fullWidth
-                    onClick={() => switchAuthMode('reset')}
-                    flashSuccess={false}
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <button
+                    type="button"
+                    disabled={googleAdminBusy || authBusy}
+                    onClick={() => void handleAdminGoogleLogin()}
+                    className="w-full py-2 px-3 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-900 text-xs font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors disabled:opacity-60 shadow-xs"
                   >
-                    Forgot PIN / Reset PIN
-                  </ActionButton>
-                  <ActionButton
-                    variant="edit"
-                    size="sm"
-                    fullWidth
-                    onClick={() => switchAuthMode('register')}
-                    flashSuccess={false}
-                  >
-                    Register Admin →
-                  </ActionButton>
+                    <span className="material-symbols-outlined text-[16px] text-blue-600">cloud_sync</span>
+                    <span>
+                      {googleAdminBusy ? 'Connecting Google Admin...' : 'Sign in with Google (Cloud Sync)'}
+                    </span>
+                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <ActionButton
+                      variant="reject"
+                      size="sm"
+                      fullWidth
+                      onClick={() => switchAuthMode('reset')}
+                      flashSuccess={false}
+                    >
+                      Forgot PIN / Reset PIN
+                    </ActionButton>
+                    <ActionButton
+                      variant="edit"
+                      size="sm"
+                      fullWidth
+                      onClick={() => switchAuthMode('register')}
+                      flashSuccess={false}
+                    >
+                      Register Admin →
+                    </ActionButton>
+                  </div>
                 </div>
               </div>
             )}

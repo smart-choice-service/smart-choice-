@@ -58,6 +58,7 @@ export function Sidebar({
     },
     { id: 'partners', label: 'Smart Partners', icon: 'verified_user' },
     { id: 'payouts', label: 'Financials & Payouts', icon: 'payments' },
+    { id: 'manage-home-services', label: 'Manage Home Services', icon: 'home_repair_service' },
     { id: 'hs-commission', label: 'Service Commission (Admin)', icon: 'percent' },
     {
       id: 'others-requests',

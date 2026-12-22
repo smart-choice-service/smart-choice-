@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useGlobalCurrency } from '../../context/CurrencyContext';
 import { ALL_COUNTRIES, findCountryByCode, getCurrencyMeta } from '../../data/countriesData';
 import {
   type AdminProviderRecord,
@@ -9,6 +8,11 @@ import {
   type SuperAdminPanelState,
   updateSuperAdminState,
 } from '../../utils/adminPanelStore';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import {
   type PartnerAccount,
   type PartnerRegistrationProfile,
@@ -40,6 +44,8 @@ import {
   type FullSizePhotoPayload,
   PartnerDocumentsSection,
 } from './PartnerDocumentsSection';
+import { resolvePartnerIdAccountInfo } from '../../utils/partnerIdAccount';
+import { PartnerIdAccountCard } from '../PartnerIdAccountCard';
 
 export type PartnerServiceCategoryKey =
   | 'eats'
@@ -450,7 +456,6 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
   onBack,
   onNotify,
 }) => {
-  const { formatPrice } = useGlobalCurrency();
   const { apiKey, quotaExceeded } = useGoogleMapsClientConfig();
 
   const serviceKey = classifyPartnerServiceKey(partner);
@@ -461,14 +466,17 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
   }, [partner.id]);
   const rp = hydratedRp ?? partner.registrationProfile ?? partnerAccount?.registrationProfile;
 
-  const partnerCountryCode = (
-    partner.countryCode ||
-    rp?.countryCode ||
-    partnerAccount?.countryCode ||
-    'AE'
-  ).toUpperCase();
+  const resolvedMeta = resolveCountryMeta({
+    countryCode: partner.countryCode || rp?.countryCode || partnerAccount?.countryCode,
+    currency: partnerAccount?.currency,
+    mobile: partner.contactNumber || partnerAccount?.mobile,
+    city: partner.city || rp?.city,
+    area: partner.area || rp?.area,
+  });
+  const partnerCountryCode = resolvedMeta.code;
   const countryMeta = findCountryByCode(partnerCountryCode);
-  const currencyMeta = getCurrencyMeta(countryMeta?.currency || partnerAccount?.currency || 'AED');
+  const currencyMeta = getCurrencyMeta(resolvedMeta.currency);
+  const formatPartnerMoney = (amt: number) => formatAmountForCountry(amt, resolvedMeta.currency);
 
   // Lightbox state for gallery photos & avatar
   const [lightbox, setLightbox] = useState<FullSizePhotoPayload | null>(null);
@@ -1242,6 +1250,7 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
       email: cleanEmail,
       mobile: cleanMobile,
       countryCode: cleanCountryIso,
+      currency: (nextCountry?.currency || currencyMeta.code).toUpperCase(),
       partnerCountry: cleanCountryName,
       partnerCity: cleanCity,
       ...(editPlateNumber.trim() || editVehicleModel.trim() || cleanId
@@ -1331,6 +1340,18 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
             <span className="text-slate-950 font-extrabold">{serviceLabel}</span>
             <span className="mx-1.5 text-slate-400">/</span>
             <span className="font-mono text-slate-700">{partner.id}</span>
+            <span className="mx-1.5 text-slate-400">·</span>
+            <span className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 font-mono font-black">
+              {
+                resolvePartnerIdAccountInfo({
+                  partnerId: partner.id,
+                  idAccountNumber: partner.idAccountNumber || partnerAccount?.idAccountNumber,
+                  idNumber: rp?.idNumber || partnerAccount?.vehicleDetails?.idNumber,
+                  serviceId: serviceKey,
+                  countryCode: partnerCountryCode,
+                }).idAccountNumber
+              }
+            </span>
           </div>
         </div>
 
@@ -1405,11 +1426,14 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
                   <CountryFlagBadge
                     code={partnerCountryCode}
-                    flag={countryMeta?.flag || ''}
-                    name={countryMeta?.name || partnerCountryCode}
+                    flag={resolvedMeta.flag}
+                    name={resolvedMeta.name}
                     size={16}
                   />
-                  <span>{countryMeta?.name || partnerCountryCode}</span>
+                  <span>{resolvedMeta.name}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-black text-slate-800">
+                    {resolvedMeta.code} ({resolvedMeta.dialCode}) · {resolvedMeta.currency}
+                  </span>
                 </span>
                 <span>·</span>
                 <span>{partner.city || rp?.city || 'City N/A'}</span>
@@ -1421,7 +1445,10 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
                 )}
                 <span>·</span>
                 <span className="font-mono tabular-nums text-slate-800">
-                  {partner.contactNumber || partnerAccount?.mobile || 'No Mobile'}
+                  {formatPhoneWithCountryCode(
+                    partner.contactNumber || partnerAccount?.mobile,
+                    partnerCountryCode
+                  )}
                 </span>
                 <span>·</span>
                 <span className="tabular-nums">
@@ -2098,7 +2125,7 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
                         </span>
                       </td>
                       <td className="px-3 py-2 text-right font-bold text-slate-900 tabular-nums">
-                        {formatPrice(ord.amount)}
+                        {formatPartnerMoney(ord.amount)}
                       </td>
                     </tr>
                   ))}
@@ -2130,19 +2157,19 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
               <div className="text-[11px] font-bold text-slate-600 uppercase">Total Earnings</div>
               <div className="text-xl font-extrabold text-slate-950 tabular-nums mt-1">
-                {formatPrice(paymentStats.totalEarnings)}
+                {formatPartnerMoney(paymentStats.totalEarnings)}
               </div>
             </div>
             <div className="rounded-xl bg-amber-50 border border-amber-200 p-3">
               <div className="text-[11px] font-bold text-amber-900 uppercase">Pending Payment</div>
               <div className="text-xl font-extrabold text-amber-950 tabular-nums mt-1">
-                {formatPrice(paymentStats.pendingPayment)}
+                {formatPartnerMoney(paymentStats.pendingPayment)}
               </div>
             </div>
             <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3">
               <div className="text-[11px] font-bold text-emerald-800 uppercase">Paid Amount</div>
               <div className="text-xl font-extrabold text-emerald-950 tabular-nums mt-1">
-                {formatPrice(paymentStats.paidAmount)}
+                {formatPartnerMoney(paymentStats.paidAmount)}
               </div>
             </div>
           </div>
@@ -2173,7 +2200,7 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
                           </div>
                         </td>
                         <td className="px-3 py-2 text-right font-extrabold text-emerald-700 tabular-nums">
-                          {formatPrice(h.paidAmount)}
+                          {formatPartnerMoney(h.paidAmount)}
                         </td>
                         <td className="px-3 py-2 text-right font-bold text-slate-800">
                           {h.status}
@@ -2199,7 +2226,7 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
         countryName={countryMeta?.name || partnerCountryCode}
         cityName={partner.city || rp?.city || '—'}
         summary={companyCommissionSummary}
-        formatMoney={formatPrice}
+        formatMoney={formatPartnerMoney}
         onMarkAsPaid={(row) => {
           markCompanyCommissionPaid({
             orderId: row.orderId,
@@ -2207,7 +2234,7 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
             paidBy: activeStaff?.name || 'Super Admin',
           });
           onNotify(
-            `Order #${row.orderId} Company Commission (${formatPrice(row.companyCommission)}) marked as Paid.`
+            `Order #${row.orderId} Company Commission (${formatPartnerMoney(row.companyCommission)}) marked as Paid.`
           );
         }}
       />
@@ -2396,7 +2423,37 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
                 <dt className="text-slate-500 font-semibold">Partner ID</dt>
                 <dd className="font-mono text-slate-800 break-all">{partner.id}</dd>
               </div>
+              <div>
+                <dt className="text-slate-500 font-semibold">Partner ID Account</dt>
+                <dd className="font-mono font-black text-amber-800 break-all">
+                  {
+                    resolvePartnerIdAccountInfo({
+                      partnerId: partner.id,
+                      idAccountNumber: partner.idAccountNumber || partnerAccount?.idAccountNumber,
+                      idNumber: rp?.idNumber || partnerAccount?.vehicleDetails?.idNumber,
+                      serviceId: serviceKey,
+                      countryCode: partnerCountryCode,
+                    }).idAccountNumber
+                  }
+                </dd>
+              </div>
             </dl>
+            <div className="pt-1">
+              <PartnerIdAccountCard
+                compact
+                account={{
+                  partnerId: partner.id,
+                  idAccountNumber: partner.idAccountNumber || partnerAccount?.idAccountNumber,
+                  idNumber: rp?.idNumber || partnerAccount?.vehicleDetails?.idNumber,
+                  serviceId: serviceKey,
+                  countryCode: partnerCountryCode,
+                  partnerName: partner.name,
+                  mobile: partner.contactNumber || partnerAccount?.mobile,
+                  email: partner.email || rp?.email || partnerAccount?.email,
+                }}
+                onNotify={onNotify}
+              />
+            </div>
           </div>
 
           {/* Shop / Vehicle Details tailored by Service Type */}
@@ -2585,7 +2642,7 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
                     <dt className="text-slate-500 font-semibold">Visit Charge</dt>
                     <dd className="font-bold text-slate-900 tabular-nums">
                       {rp?.homeServiceDetails?.visitCharge !== undefined
-                        ? formatPrice(rp.homeServiceDetails.visitCharge)
+                        ? formatPartnerMoney(rp.homeServiceDetails.visitCharge)
                         : '—'}
                     </dd>
                   </div>
@@ -2593,7 +2650,7 @@ export const AdminPartnerDetailsPage: React.FC<AdminPartnerDetailsPageProps> = (
                     <dt className="text-slate-500 font-semibold">Per Hour Charge</dt>
                     <dd className="font-bold text-slate-900 tabular-nums">
                       {rp?.homeServiceDetails?.perHourCharge !== undefined
-                        ? formatPrice(rp.homeServiceDetails.perHourCharge)
+                        ? formatPartnerMoney(rp.homeServiceDetails.perHourCharge)
                         : '—'}
                     </dd>
                   </div>

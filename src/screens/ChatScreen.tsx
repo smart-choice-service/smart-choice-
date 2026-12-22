@@ -730,14 +730,18 @@ export const ChatScreen: React.FC = () => {
   const handleSendText = async (customText?: string) => {
     const val = (customText ?? inputText).trim();
     if (!val) return;
-    if (!customText) setInputText('');
-    await sendChatMessage({
+    const saved = await sendChatMessage({
       orderId: currentThreadId,
       senderRole,
       senderName,
       msgType: 'text',
       text: val,
     });
+    if (saved) {
+      if (!customText) setInputText('');
+    } else {
+      showToast('Message Failed', 'Could not send message. Please check your connection.', 'error');
+    }
   };
 
   const handleImagePicked = (file?: File) => {
@@ -745,7 +749,7 @@ export const ChatScreen: React.FC = () => {
     const reader = new FileReader();
     reader.onload = async () => {
       if (typeof reader.result === 'string') {
-        await sendChatMessage({
+        const saved = await sendChatMessage({
           orderId: currentThreadId,
           senderRole,
           senderName,
@@ -753,7 +757,11 @@ export const ChatScreen: React.FC = () => {
           text: file.name || 'Shared photo',
           mediaData: reader.result,
         });
-        showToast('Photo Sent', 'Image saved in chat.', 'success');
+        if (saved) {
+          showToast('Photo Sent', 'Image saved in chat.', 'success');
+        } else {
+          showToast('Photo Failed', 'Could not send photo. Please try again.', 'error');
+        }
       }
     };
     reader.readAsDataURL(file);
@@ -761,7 +769,7 @@ export const ChatScreen: React.FC = () => {
 
   const handleShareLocation = async (kind: 'live' | 'order') => {
     if (kind === 'order' && !isSupportThread) {
-      await sendChatMessage({
+      const saved = await sendChatMessage({
         orderId: currentThreadId,
         senderRole,
         senderName,
@@ -771,22 +779,28 @@ export const ChatScreen: React.FC = () => {
         lng: currentThreadOrder.pickupLng,
         address: currentThreadOrder.pickup,
       });
-      showToast('Order Location Shared', 'Pickup & route pin posted to chat.', 'success');
+      if (saved) {
+        showToast('Order Location Shared', 'Pickup & route pin posted to chat.', 'success');
+      } else {
+        showToast('Location Failed', 'Could not share location pin.', 'error');
+      }
       return;
     }
 
     const sendCoords = async (lat: number, lng: number, label: string) => {
-      await sendChatMessage({
+      const saved = await sendChatMessage({
         orderId: currentThreadId,
         senderRole,
         senderName,
         msgType: 'location',
-        text: 'Live GPS Location Pin',
+        text: 'Live Location',
         lat,
         lng,
         address: label,
       });
-      showToast('Live GPS Pin Shared', 'Real coordinates posted in chat.', 'success');
+      if (!saved) {
+        showToast('Location Failed', 'Could not share location pin.', 'error');
+      }
     };
 
     const fallbackCoords = isSupportThread
@@ -1353,9 +1367,7 @@ export const ChatScreen: React.FC = () => {
                   </span>
                 </div>
                 <p className="font-body text-[10px] text-slate-300 truncate">
-                  {isSupportThread
-                    ? 'SMART DRIVE Official Help Desk • Masked Privacy Chat'
-                    : `Order #${currentThreadOrder.id} • Masked Privacy Chat`}
+                  {`Order #${currentThreadOrder.id}`}
                 </p>
               </div>
             </div>
@@ -1387,59 +1399,46 @@ export const ChatScreen: React.FC = () => {
 
       {/* CHAT THREAD */}
       <main className="flex-1 p-4 space-y-3 max-w-md mx-auto w-full flex flex-col justify-between">
-        <div className="bg-navy/5 border border-navy/15 rounded-xl p-2 text-center text-[11px] text-slate-700 flex items-center justify-center gap-1.5">
-          <span className="material-symbols-outlined text-orange text-sm">shield</span>
-          <span className="font-semibold">100% In-App Private Chat - No Phone Numbers Shared</span>
-        </div>
-
-        {(() => {
-          const targetProfile = role === 'driver' ? activeDriver : activeCustomer;
-          if (targetProfile.approvalStatus !== 'rejected' || !targetProfile.rejectionReason) return null;
-          return (
-            <div className="bg-red-50 border-2 border-red-300 rounded-xl p-3 text-xs text-red-950 space-y-1 shadow-xs">
-              <div className="flex items-center gap-1.5 font-headline font-bold text-red-700 text-[11px] uppercase">
-                <span className="material-symbols-outlined text-sm">report</span>
-                <span>Admin Message • Rejection Reason</span>
-              </div>
-              <p className="font-semibold leading-snug">{targetProfile.rejectionReason}</p>
-            </div>
-          );
-        })()}
-
-        <div ref={scrollRef} className="space-y-3 flex-1 overflow-y-auto py-2 max-h-[62vh]">
+        <div ref={scrollRef} className="space-y-3 flex-1 overflow-y-auto py-2 max-h-[68vh]">
           {orderMessages.map((msg) => {
             const isMine = msg.senderRole === senderRole;
             if (msg.msgType === 'location' && msg.lat && msg.lng) {
+              const mapsUrl = `https://www.google.com/maps?q=${encodeURIComponent(`${msg.lat},${msg.lng}`)}`;
               return (
                 <div key={msg.id} className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}>
-                  <div
-                    className={`p-3 rounded-2xl shadow-sm max-w-[82%] space-y-1.5 ${
+                  <a
+                    href={mapsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`block w-52 rounded-2xl overflow-hidden border shadow-sm hover:opacity-95 ${
                       isMine
-                        ? 'bg-navy text-white rounded-tr-none'
-                        : 'bg-white border border-slate-200 text-navy rounded-tl-none'
+                        ? 'bg-navy border-navy text-white rounded-tr-none'
+                        : 'bg-white border-slate-200 text-navy rounded-tl-none'
                     }`}
                   >
-                    <div className="flex items-center gap-1.5 text-[10px] font-bold text-orange">
-                      <span className="material-symbols-outlined text-sm">location_on</span>
-                      <span>{msg.senderName} • Live Location</span>
+                    <div className="relative h-20 w-full bg-[#e8eef3] overflow-hidden">
+                      <svg viewBox="0 0 208 80" className="w-full h-full" aria-hidden="true">
+                        <rect width="208" height="80" fill="#e5edf5" />
+                        <rect x="14" y="10" width="46" height="24" rx="4" fill="#cde6d0" />
+                        <rect x="142" y="44" width="54" height="26" rx="4" fill="#cde6d0" />
+                        <path d="M0 40 H208" stroke="#ffffff" strokeWidth="6" />
+                        <path d="M68 0 V80" stroke="#ffffff" strokeWidth="5" />
+                        <path d="M132 0 V80" stroke="#ffffff" strokeWidth="4" />
+                        <path d="M0 64 L208 18" stroke="#fde68a" strokeWidth="3" />
+                      </svg>
+                      <span className="absolute inset-0 flex items-center justify-center">
+                        <span className="material-symbols-outlined text-[24px] text-red-600 drop-shadow-xs">
+                          location_on
+                        </span>
+                      </span>
                     </div>
-                    <p className="text-xs font-semibold leading-snug">
-                      {msg.address || msg.text || 'Shared Live Location'}
-                    </p>
-                    <span className="text-[10px] font-mono opacity-80 block">
-                      {msg.lat.toFixed(5)}, {msg.lng.toFixed(5)}
-                    </span>
-                    <div className="flex items-center justify-between gap-3 pt-1 border-t border-white/15 text-[10px]">
-                      <span className="opacity-70">{msg.time}</span>
-                      <button
-                        type="button"
-                        onClick={() => navigate('map')}
-                        className="text-orange font-bold underline cursor-pointer"
-                      >
-                        View on Map
-                      </button>
+                    <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                      <span className={`font-extrabold underline truncate ${isMine ? 'text-white' : 'text-emerald-700'}`}>
+                        Open in Google Maps
+                      </span>
+                      <span className="text-[10px] opacity-75 shrink-0">{msg.time}</span>
                     </div>
-                  </div>
+                  </a>
                 </div>
               );
             }
@@ -1448,14 +1447,13 @@ export const ChatScreen: React.FC = () => {
               return (
                 <div key={msg.id} className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}>
                   <div
-                    className={`p-2 rounded-2xl shadow-sm max-w-[78%] space-y-1 ${
+                    className={`p-1.5 rounded-2xl shadow-sm max-w-[78%] space-y-1 ${
                       isMine ? 'bg-navy text-white' : 'bg-white border border-slate-200 text-navy'
                     }`}
                   >
-                    <span className="text-[10px] font-bold text-orange block px-1">{msg.senderName}</span>
                     <img
                       src={msg.mediaData}
-                      alt={msg.text}
+                      alt="Chat Photo"
                       className="rounded-xl max-h-56 w-full object-cover"
                     />
                     <span className="text-[9px] opacity-70 block text-right px-1">{msg.time}</span>
@@ -1471,7 +1469,7 @@ export const ChatScreen: React.FC = () => {
                 <VoiceMessageBubble
                   key={msg.id}
                   msgId={msg.id}
-                  senderName={msg.senderName}
+                  senderName=""
                   mediaData={savedAudio}
                   durationSec={savedDur}
                   time={msg.time}
@@ -1494,7 +1492,6 @@ export const ChatScreen: React.FC = () => {
                       : 'bg-white border border-slate-200 text-navy rounded-tl-none'
                   }`}
                 >
-                  <span className="text-[10px] font-bold text-orange block">{msg.senderName}</span>
                   <p className="text-xs leading-snug">{msg.text}</p>
                   <span className="text-[9px] opacity-70 block text-right">{msg.time} ✓✓</span>
                 </div>
@@ -1580,6 +1577,16 @@ export const ChatScreen: React.FC = () => {
             </>
           ) : (
             <>
+              <button
+                type="button"
+                onClick={() => galleryInputRef.current?.click()}
+                className="w-9 h-9 rounded-xl bg-slate-100 hover:bg-orange/10 border border-slate-200 text-orange flex items-center justify-center shrink-0 cursor-pointer"
+                title="Attach Photo"
+                aria-label="Attach Photo"
+              >
+                <span className="material-symbols-outlined text-base">photo_camera</span>
+              </button>
+
               <input
                 type="text"
                 value={inputText}
@@ -1587,59 +1594,47 @@ export const ChatScreen: React.FC = () => {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') handleSendText();
                 }}
-                placeholder={`Message ${partnerName}...`}
-                className="flex-1 bg-transparent px-3 py-1.5 text-xs text-navy outline-none"
+                placeholder="Type a message..."
+                className="flex-1 min-w-0 bg-transparent px-2 py-1.5 text-xs text-navy outline-none"
               />
-
-              {inputText.trim().length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => handleSendText()}
-                  className="w-9 h-9 rounded-xl bg-orange hover:bg-orange-dark text-white flex items-center justify-center shrink-0 shadow cursor-pointer"
-                  aria-label="Send message"
-                >
-                  <span className="material-symbols-outlined text-base">send</span>
-                </button>
-              )}
 
               <button
                 type="button"
                 onClick={handleMicTap}
                 disabled={micRequesting}
-                className={`px-2.5 h-9 rounded-xl text-white flex items-center justify-center gap-1 shrink-0 shadow cursor-pointer select-none transition-colors ${
+                className={`w-9 h-9 rounded-xl text-white flex items-center justify-center shrink-0 shadow cursor-pointer select-none transition-colors ${
                   isRecording
                     ? 'bg-red-600 animate-pulse'
-                    : 'bg-emerald-600 hover:bg-emerald-700 active:scale-95'
+                    : 'bg-rose-600 hover:bg-rose-500 active:scale-95'
                 }`}
-                title="Tap to Record Voice Message"
+                title="Record voice message"
                 aria-label="Record voice message"
               >
                 <span className="material-symbols-outlined text-base">mic</span>
-                <span className="text-[10px] font-bold">Mic</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSendText()}
+                className="px-3 h-9 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-1 shrink-0 shadow cursor-pointer text-xs font-bold"
+                aria-label="Send message"
+              >
+                <span>Send</span>
+                <span className="material-symbols-outlined text-sm">send</span>
               </button>
             </>
           )}
         </div>
 
-        {/* CHAT ACTIONS: PHOTOS (GALLERY) & LOCATION SEND */}
-        <div className="flex items-center gap-2 text-xs font-bold text-navy">
-          <button
-            type="button"
-            onClick={() => galleryInputRef.current?.click()}
-            className="flex-1 py-2 px-3 rounded-xl bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-800 flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
-          >
-            <span className="material-symbols-outlined text-base">photo_library</span>
-            <span>Photos</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleShareLocation('live')}
-            className="flex-1 py-2 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
-          >
-            <span className="material-symbols-outlined text-base">my_location</span>
-            <span>Location Send</span>
-          </button>
-        </div>
+        {/* ONE Send Live Location Button */}
+        <button
+          type="button"
+          onClick={() => handleShareLocation('live')}
+          className="w-full py-2.5 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+        >
+          <span className="material-symbols-outlined text-base">my_location</span>
+          <span>Send Live Location</span>
+        </button>
       </main>
 
       {/* IN-APP AUDIO CALL MODAL (STARTS WITH DIAL / CALL BUTTON) */}

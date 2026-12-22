@@ -11,13 +11,15 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: [
           'favicon.ico',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'push-sw.js',
+          'assets/iphone_bell.wav',
         ],
         manifest: {
           id: '/',
@@ -38,19 +40,19 @@ export default defineConfig(() => {
           categories: ['shopping', 'food', 'travel', 'lifestyle'],
           icons: [
             {
-              src: 'pwa-192x192.png',
+              src: '/pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: 'pwa-512x512.png',
+              src: '/pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: 'pwa-maskable-512x512.png',
+              src: '/pwa-maskable-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -58,6 +60,8 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          importScripts: ['/push-sw.js'],
+          cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
           globIgnores: ['**/assets/aistudio/**', '**/uploads/**'],
           navigateFallback: '/index.html',
@@ -117,8 +121,7 @@ export default defineConfig(() => {
               return 'vendor-pdf';
             }
             if (id.includes('leaflet')) return 'vendor-maps';
-            if (id.includes('react-dom') || id.includes('/react/')) return 'vendor-react';
-            return 'vendor-misc';
+            return undefined;
           },
         },
       },

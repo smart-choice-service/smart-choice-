@@ -1,4 +1,9 @@
 import type { UserProfile } from '../components/homeservice/types';
+import {
+  auth,
+  saveOrderOrRequestToFirestore,
+  updateOrderStatusInFirestore,
+} from '../firebase';
 
 export const HS_CUSTOMER_WALLET_HISTORY_KEY = 'sc_hs_wallet_history_v1';
 export const HS_PARTNER_WALLET_HISTORY_KEY = 'sc_hs_partner_wallet_history_v1';
@@ -86,17 +91,8 @@ const DEFAULT_HS_PARTNER_HISTORY = (profile: UserProfile): HomeServiceWalletEntr
   },
 ];
 
-const DEFAULT_SUPERAPP_BALANCE = 500;
-const DEFAULT_SUPERAPP_TXS: SuperAppWalletTx[] = [
-  {
-    id: 'tx-welcome',
-    title: 'Smart Choice Welcome Credit',
-    type: 'credit',
-    category: 'bonus',
-    amount: 500,
-    date: 'Member Bonus',
-  },
-];
+const DEFAULT_SUPERAPP_BALANCE = 0;
+const DEFAULT_SUPERAPP_TXS: SuperAppWalletTx[] = [];
 
 function isErroneousPaymentCreditTitle(title: string): boolean {
   const lower = (title || '').toLowerCase();
@@ -280,16 +276,41 @@ export function reconcileStoredHomeServiceProfile(): void {
   }
 }
 
-export function getSuperAppWalletState(): { balance: number; txs: SuperAppWalletTx[] } {
+export function normalizeWalletScope(raw?: string): string {
+  const clean = String(raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!clean || clean === 'all' || clean === 'superapp' || clean === 'wallet' || clean === 'global') {
+    return '';
+  }
+  if (clean === 'smart_eats' || clean === 'food' || clean === 'restaurant' || clean === 'eats') return 'eats';
+  if (clean === 'smart_mart' || clean === 'grocery' || clean === 'mart') return 'mart';
+  if (clean === 'smart_drive' || clean === 'smartdrive' || clean === 'drive' || clean === 'courier') return 'drive';
+  if (clean === 'city_taxi' || clean === 'taxi_service' || clean === 'ride' || clean === 'taxi') return 'taxi';
+  if (clean === 'spa_center' || clean === 'wellness' || clean === 'salon' || clean === 'spa') return 'spa';
+  if (clean === 'home_service' || clean === 'home_services' || clean === 'homeservice' || clean === 'homeservices') return 'homeservices';
+  if (clean === 'market' || clean === 'shop' || clean === 'marketplace') return 'marketplace';
+  return clean;
+}
+
+export function walletBalanceStorageKey(serviceScope?: string): string {
+  const norm = normalizeWalletScope(serviceScope);
+  return norm ? `${SUPERAPP_WALLET_BALANCE_KEY}_${norm}` : SUPERAPP_WALLET_BALANCE_KEY;
+}
+
+export function walletTxStorageKey(serviceScope?: string): string {
+  const norm = normalizeWalletScope(serviceScope);
+  return norm ? `${SUPERAPP_WALLET_TX_KEY}_${norm}` : SUPERAPP_WALLET_TX_KEY;
+}
+
+export function getSuperAppWalletState(serviceScope?: string): { balance: number; txs: SuperAppWalletTx[] } {
   let balance = DEFAULT_SUPERAPP_BALANCE;
   let txs: SuperAppWalletTx[] = DEFAULT_SUPERAPP_TXS;
   try {
-    const rawBal = window.localStorage.getItem(SUPERAPP_WALLET_BALANCE_KEY);
+    const rawBal = window.localStorage.getItem(walletBalanceStorageKey(serviceScope));
     if (rawBal !== null) {
       const num = Number(rawBal);
       if (Number.isFinite(num)) balance = num;
     }
-    const rawTx = window.localStorage.getItem(SUPERAPP_WALLET_TX_KEY);
+    const rawTx = window.localStorage.getItem(walletTxStorageKey(serviceScope));
     if (rawTx) {
       const parsed = JSON.parse(rawTx) as SuperAppWalletTx[];
       if (Array.isArray(parsed) && parsed.length > 0) txs = parsed;
@@ -300,13 +321,20 @@ export function getSuperAppWalletState(): { balance: number; txs: SuperAppWallet
   return { balance, txs };
 }
 
-export function saveSuperAppWalletState(balance: number, txs: SuperAppWalletTx[]): void {
+export function saveSuperAppWalletState(
+  balance: number,
+  txs: SuperAppWalletTx[],
+  serviceScope?: string
+): void {
   const safeBal = Math.max(0, Number((Number.isFinite(balance) ? balance : 0).toFixed(2)));
+  const norm = normalizeWalletScope(serviceScope);
   try {
-    window.localStorage.setItem(SUPERAPP_WALLET_BALANCE_KEY, String(safeBal));
-    window.localStorage.setItem(SUPERAPP_WALLET_TX_KEY, JSON.stringify(txs));
+    window.localStorage.setItem(walletBalanceStorageKey(norm), String(safeBal));
+    window.localStorage.setItem(walletTxStorageKey(norm), JSON.stringify(txs));
     window.dispatchEvent(
-      new CustomEvent(SUPERAPP_WALLET_UPDATED_EVENT, { detail: { balance: safeBal, txs } })
+      new CustomEvent(SUPERAPP_WALLET_UPDATED_EVENT, {
+        detail: { balance: safeBal, txs, serviceScope: norm },
+      })
     );
   } catch {
     // ignore
@@ -314,16 +342,16 @@ export function saveSuperAppWalletState(balance: number, txs: SuperAppWalletTx[]
 }
 
 /**
- * Reconciles Super App / Mart / SPA / Eats / Marketplace Customer Wallet (`sc_wallet_balance_v1` & `sc_wallet_tx_v1`)
- * without deleting old history.
+ * Reconciles Super App / Mart / SPA / Eats / Marketplace / Taxi Customer Wallet
+ * scoped independently per app (`sc_wallet_balance_v1_<scope>`).
  */
-export function reconcileSuperAppCustomerWallet(): {
+export function reconcileSuperAppCustomerWallet(serviceScope?: string): {
   balance: number;
   txs: SuperAppWalletTx[];
   repaired: boolean;
 } {
   try {
-    const { balance, txs } = getSuperAppWalletState();
+    const { balance, txs } = getSuperAppWalletState(serviceScope);
     let wrongCreditSum = 0;
     let repaired = false;
 
@@ -347,12 +375,14 @@ export function reconcileSuperAppCustomerWallet(): {
         : balance;
 
     if (repaired) {
-      saveSuperAppWalletState(nextBal, fixedTxs);
+      saveSuperAppWalletState(nextBal, fixedTxs, serviceScope);
     }
-    window.localStorage.setItem(SUPERAPP_WALLET_RECONCILED_KEY, '1');
+    if (!normalizeWalletScope(serviceScope)) {
+      window.localStorage.setItem(SUPERAPP_WALLET_RECONCILED_KEY, '1');
+    }
     return { balance: nextBal, txs: repaired ? fixedTxs : txs, repaired };
   } catch {
-    const state = getSuperAppWalletState();
+    const state = getSuperAppWalletState(serviceScope);
     return { ...state, repaired: false };
   }
 }
@@ -369,10 +399,12 @@ export function processSuperAppCustomerPayment(params: {
   amount: number;
   paymentMethod: string;
   providerName?: string;
+  serviceScope?: string;
 }):
   | { ok: true; mode: 'wallet_debit' | 'external_neutral' | 'cash'; balance: number; txs: SuperAppWalletTx[] }
   | { ok: false; error: string; balance: number; txs: SuperAppWalletTx[] } {
-  const rec = reconcileSuperAppCustomerWallet();
+  const effectiveScope = params.serviceScope ?? params.serviceLabel;
+  const rec = reconcileSuperAppCustomerWallet(effectiveScope);
   const amt = Number(params.amount);
   const pmLower = (params.paymentMethod || '').toLowerCase();
   const isWallet = /\bwallet\b/i.test(pmLower);
@@ -404,7 +436,7 @@ export function processSuperAppCustomerPayment(params: {
       },
       ...rec.txs,
     ];
-    saveSuperAppWalletState(nextBal, nextTxs);
+    saveSuperAppWalletState(nextBal, nextTxs, effectiveScope);
     return { ok: true, mode: 'wallet_debit', balance: nextBal, txs: nextTxs };
   }
 
@@ -423,7 +455,7 @@ export function processSuperAppCustomerPayment(params: {
     },
     ...rec.txs,
   ];
-  saveSuperAppWalletState(rec.balance, nextTxs);
+  saveSuperAppWalletState(rec.balance, nextTxs, effectiveScope);
   return { ok: true, mode: 'external_neutral', balance: rec.balance, txs: nextTxs };
 }
 
@@ -438,11 +470,21 @@ export function creditSuperAppWalletAllowed(params: {
   category: 'bonus' | 'credit_return' | 'refund' | 'add_funds';
   amount: number;
   subtitle?: string;
-}): { ok: boolean; balance: number; txs: SuperAppWalletTx[] } {
-  const rec = reconcileSuperAppCustomerWallet();
+  verifiedGatewayRef?: string;
+  serviceScope?: string;
+}): { ok: boolean; balance: number; txs: SuperAppWalletTx[]; error?: string } {
+  const rec = reconcileSuperAppCustomerWallet(params.serviceScope);
   const amt = Number(params.amount);
   if (!Number.isFinite(amt) || amt <= 0) {
     return { ok: false, balance: rec.balance, txs: rec.txs };
+  }
+  if (params.category === 'add_funds' && !params.verifiedGatewayRef?.trim()) {
+    return {
+      ok: false,
+      balance: rec.balance,
+      txs: rec.txs,
+      error: 'Payment must be verified by payment gateway before adding funds.',
+    };
   }
 
   const titleMap = {
@@ -465,7 +507,7 @@ export function creditSuperAppWalletAllowed(params: {
     },
     ...rec.txs,
   ];
-  saveSuperAppWalletState(nextBal, nextTxs);
+  saveSuperAppWalletState(nextBal, nextTxs, params.serviceScope);
   return { ok: true, balance: nextBal, txs: nextTxs };
 }
 
@@ -473,8 +515,9 @@ export function debitSuperAppWalletWithdraw(params: {
   amount: number;
   title: string;
   date?: string;
+  serviceScope?: string;
 }): { ok: boolean; error?: string; balance: number; txs: SuperAppWalletTx[] } {
-  const rec = reconcileSuperAppCustomerWallet();
+  const rec = reconcileSuperAppCustomerWallet(params.serviceScope);
   const amt = Number(params.amount);
   if (!Number.isFinite(amt) || amt <= 0) {
     return { ok: false, error: 'Enter a valid withdrawal amount.', balance: rec.balance, txs: rec.txs };
@@ -500,7 +543,7 @@ export function debitSuperAppWalletWithdraw(params: {
     },
     ...rec.txs,
   ];
-  saveSuperAppWalletState(nextBal, nextTxs);
+  saveSuperAppWalletState(nextBal, nextTxs, params.serviceScope);
   return { ok: true, balance: nextBal, txs: nextTxs };
 }
 
@@ -696,12 +739,75 @@ export function submitSuperAppCustomerWithdraw(params: {
   const existing = getSuperAppCustomerWithdraws();
   saveSuperAppCustomerWithdraws([record, ...existing].slice(0, 100));
 
+  void saveOrderOrRequestToFirestore({
+    orderId: record.id,
+    userRole: 'customer',
+    orderType: 'withdrawal',
+    userName: record.customerName || 'Smart Choice Customer',
+    userMobile: (record.customerMobile || auth.currentUser?.phoneNumber || '').trim(),
+    userEmail: auth.currentUser?.email || undefined,
+    amount: record.amount,
+    status: 'Pending',
+    time: record.date,
+    serviceId: record.serviceId || 'wallet',
+    rawServiceId: record.serviceId || 'wallet',
+    serviceName: `${record.method} · ${record.provider}`,
+    summary: `Customer Withdraw · ${record.provider} (${record.accountRef})`,
+    countryCode: record.countryCode || 'AE',
+    paymentMethod: record.method,
+    withdrawScope: 'customer_wallet',
+    destinationType: record.method,
+    providerName: record.provider,
+    accountDetail: record.accountRef,
+    paidAmount: 0,
+    remainingAmount: record.amount,
+    createdAtIso: record.createdAtIso,
+    updatedAtIso: record.updatedAtIso,
+  });
+
   return {
     ok: true,
     record,
     balance: nextBalance,
     txs: nextTxs,
   };
+}
+
+export function mergeFirestoreCustomerWithdraws(
+  remoteRecords: SuperAppCustomerWithdrawRecord[]
+): number {
+  if (typeof window === 'undefined' || !Array.isArray(remoteRecords) || remoteRecords.length === 0) {
+    return 0;
+  }
+  const existing = getSuperAppCustomerWithdraws();
+  const byId = new Map<string, SuperAppCustomerWithdrawRecord>();
+  for (const item of existing) {
+    if (item?.id) byId.set(item.id, item);
+  }
+  let mergedCount = 0;
+  for (const rec of remoteRecords) {
+    if (!rec?.id) continue;
+    const prev = byId.get(rec.id);
+    const nextItem: SuperAppCustomerWithdrawRecord = prev
+      ? { ...prev, ...rec, status: normalizeCustomerWithdrawStatus(rec.status || prev.status) }
+      : { ...rec, status: normalizeCustomerWithdrawStatus(rec.status) };
+    if (
+      !prev ||
+      prev.status !== nextItem.status ||
+      prev.amount !== nextItem.amount ||
+      prev.adminNote !== nextItem.adminNote
+    ) {
+      mergedCount += 1;
+    }
+    byId.set(rec.id, nextItem);
+  }
+  if (mergedCount > 0) {
+    const sorted = Array.from(byId.values()).sort((a, b) =>
+      String(b.createdAtIso || '').localeCompare(String(a.createdAtIso || ''))
+    );
+    saveSuperAppCustomerWithdraws(sorted.slice(0, 150));
+  }
+  return mergedCount;
 }
 
 export function adminUpdateSuperAppCustomerWithdraw(params: {
@@ -733,6 +839,7 @@ export function adminUpdateSuperAppCustomerWithdraw(params: {
         category: 'refund',
         amount: target.amount,
         subtitle: `Withdraw #${target.id} Rejected · Refunded`,
+        serviceScope: target.serviceId,
       });
     }
   }
@@ -750,6 +857,12 @@ export function adminUpdateSuperAppCustomerWithdraw(params: {
   );
   saveSuperAppCustomerWithdraws(updated);
 
+  void updateOrderStatusInFirestore(params.id, {
+    status: params.nextStatus,
+    ...(params.adminNote ? { adminNote: params.adminNote } : {}),
+    updatedAtIso: nowIso,
+  });
+
   return {
     ok: true,
     message:
@@ -765,3 +878,310 @@ export function getCombinedCustomerBalance(baseBalance: number, bonusBalance = 0
   return Math.round((safeBase + safeBonus) * 100) / 100;
 }
 
+
+export const CUSTOMER_TOPUP_TXS_KEY = 'sc_customer_topup_txs_v1';
+export const PARTNER_TOPUP_TXS_KEY = 'sc_partner_topup_txs_v1';
+export const WALLET_TOPUP_TXS_UPDATED_EVENT = 'sc-wallet-topup-txs-updated';
+
+export type WalletTopUpMethod =
+  | 'Card Payment'
+  | 'Apple Pay / Google Pay'
+  | 'Bank Transfer';
+
+export type WalletTopUpStatus = 'Pending' | 'Approved' | 'Rejected' | 'Success' | 'Failed';
+
+export interface WalletTopUpTx {
+  id: string;
+  ownerRole: 'customer' | 'partner';
+  ownerId?: string;
+  customerName?: string;
+  customerPhone?: string;
+  countryCode?: string;
+  serviceId?: string;
+  serviceTitle?: string;
+  amount: number;
+  currency: string;
+  method: WalletTopUpMethod;
+  bankName?: string;
+  accountTitle?: string;
+  accountNumber?: string;
+  iban?: string;
+  proofImageUrl?: string;
+  status: WalletTopUpStatus;
+  statusDetail: string;
+  date: string;
+  createdAtIso: string;
+  paymentRef?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
+}
+
+function topUpKeyForRole(ownerRole: 'customer' | 'partner'): string {
+  return ownerRole === 'partner' ? PARTNER_TOPUP_TXS_KEY : CUSTOMER_TOPUP_TXS_KEY;
+}
+
+export function getWalletTopUpTxs(ownerRole: 'customer' | 'partner'): WalletTopUpTx[] {
+  try {
+    const raw = window.localStorage.getItem(topUpKeyForRole(ownerRole));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as WalletTopUpTx[];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((t) => t && t.ownerRole === ownerRole);
+  } catch {
+    return [];
+  }
+}
+
+function saveWalletTopUpTxs(ownerRole: 'customer' | 'partner', txs: WalletTopUpTx[]): void {
+  try {
+    window.localStorage.setItem(topUpKeyForRole(ownerRole), JSON.stringify(txs.slice(0, 60)));
+    window.dispatchEvent(
+      new CustomEvent(WALLET_TOPUP_TXS_UPDATED_EVENT, { detail: { ownerRole } })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+/**
+ * Records a PENDING wallet top-up transaction ONLY.
+ * NEVER increases wallet balance — balance changes only after real payment verification.
+ */
+export function createPendingWalletTopUp(params: {
+  ownerRole: 'customer' | 'partner';
+  ownerId?: string;
+  customerName?: string;
+  customerPhone?: string;
+  countryCode?: string;
+  serviceId?: string;
+  serviceTitle?: string;
+  amount: number;
+  currency: string;
+  method: WalletTopUpMethod;
+  bankName?: string;
+  accountTitle?: string;
+  accountNumber?: string;
+  iban?: string;
+  proofImageUrl?: string;
+  paymentRef?: string;
+}): { ok: boolean; tx?: WalletTopUpTx; error?: string } {
+  const amt = Math.round(Number(params.amount) * 100) / 100;
+  if (!Number.isFinite(amt) || amt <= 0) {
+    return { ok: false, error: 'Enter a valid amount greater than 0.' };
+  }
+  const now = new Date();
+  const dateLabel = `${now.toLocaleDateString([], {
+    month: 'short',
+    day: 'numeric',
+  })} · ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  const tx: WalletTopUpTx = {
+    id: `${params.ownerRole === 'partner' ? 'PTOP' : 'CTOP'}-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 5)
+      .toUpperCase()}`,
+    ownerRole: params.ownerRole,
+    ownerId: params.ownerId,
+    customerName: params.customerName,
+    customerPhone: params.customerPhone,
+    countryCode: params.countryCode,
+    serviceId: params.serviceId,
+    serviceTitle: params.serviceTitle,
+    amount: amt,
+    currency: params.currency || 'AED',
+    method: params.method,
+    bankName: params.bankName?.trim() || undefined,
+    accountTitle: params.accountTitle?.trim() || undefined,
+    accountNumber: params.accountNumber?.trim() || undefined,
+    iban: params.iban?.trim() || undefined,
+    proofImageUrl: params.proofImageUrl || undefined,
+    status: 'Pending',
+    statusDetail: 'Pending - Waiting for Company Confirmation',
+    date: dateLabel,
+    createdAtIso: now.toISOString(),
+    paymentRef: params.paymentRef?.trim() || undefined,
+  };
+  const existing = getWalletTopUpTxs(params.ownerRole);
+  saveWalletTopUpTxs(params.ownerRole, [tx, ...existing]);
+  return { ok: true, tx };
+}
+
+/**
+ * Marks a top-up attempt as FAILED / Cancelled. Balance remains completely unchanged.
+ */
+export function markWalletTopUpFailed(params: {
+  ownerRole: 'customer' | 'partner';
+  txId: string;
+  reason?: string;
+}): WalletTopUpTx[] {
+  const existing = getWalletTopUpTxs(params.ownerRole);
+  const next = existing.map((tx) =>
+    tx.id === params.txId && tx.status === 'Pending'
+      ? {
+          ...tx,
+          status: 'Failed' as const,
+          statusDetail: params.reason || 'Payment Failed - Cancelled',
+        }
+      : tx
+  );
+  saveWalletTopUpTxs(params.ownerRole, next);
+  return next;
+}
+
+/**
+ * Strictly records a FAILED attempt immediately when user cancels during payment popup.
+ * Balance remains unchanged.
+ */
+export function createFailedWalletTopUp(params: {
+  ownerRole: 'customer' | 'partner';
+  ownerId?: string;
+  serviceId?: string;
+  serviceTitle?: string;
+  amount: number;
+  currency: string;
+  method: WalletTopUpMethod;
+  reason?: string;
+}): WalletTopUpTx | null {
+  const amt = Math.round(Number(params.amount) * 100) / 100;
+  if (!Number.isFinite(amt) || amt <= 0) return null;
+  const now = new Date();
+  const dateLabel = `${now.toLocaleDateString([], {
+    month: 'short',
+    day: 'numeric',
+  })} · ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  const tx: WalletTopUpTx = {
+    id: `${params.ownerRole === 'partner' ? 'PTOP' : 'CTOP'}-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 5)
+      .toUpperCase()}`,
+    ownerRole: params.ownerRole,
+    ownerId: params.ownerId,
+    serviceId: params.serviceId,
+    serviceTitle: params.serviceTitle,
+    amount: amt,
+    currency: params.currency || 'AED',
+    method: params.method,
+    status: 'Failed',
+    statusDetail: params.reason || 'Payment Failed - Cancelled',
+    date: dateLabel,
+    createdAtIso: now.toISOString(),
+  };
+  const existing = getWalletTopUpTxs(params.ownerRole);
+  saveWalletTopUpTxs(params.ownerRole, [tx, ...existing]);
+  return tx;
+}
+
+export function getAllWalletTopUpTxsForAdmin(): WalletTopUpTx[] {
+  const combined = [...getWalletTopUpTxs('customer'), ...getWalletTopUpTxs('partner')];
+  return combined.sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
+}
+
+/**
+ * Admin-only approval: credits exact Customer OR Partner wallet ONLY after
+ * Company receives payment and Admin verifies proof/reference.
+ */
+export function adminApproveWalletTopUp(params: {
+  ownerRole: 'customer' | 'partner';
+  txId: string;
+  adminName?: string;
+}): { ok: boolean; error?: string; tx?: WalletTopUpTx } {
+  const existing = getWalletTopUpTxs(params.ownerRole);
+  const target = existing.find((t) => t.id === params.txId);
+  if (!target) return { ok: false, error: 'Top-up request not found.' };
+  if (target.status !== 'Pending') {
+    return { ok: false, error: `Request is already ${target.status}.` };
+  }
+
+  const nowIso = new Date().toISOString();
+  const approvedTx: WalletTopUpTx = {
+    ...target,
+    status: 'Approved',
+    statusDetail: 'Payment Approved',
+    reviewedBy: params.adminName || 'Admin',
+    reviewedAt: nowIso,
+  };
+  const nextList = existing.map((t) => (t.id === params.txId ? approvedTx : t));
+  saveWalletTopUpTxs(params.ownerRole, nextList);
+
+  const label = target.bankName
+    ? `${target.bankName} · Approved`
+    : `${target.method} · Approved`;
+  const verifiedRef = target.paymentRef || `ADMIN-${target.id}`;
+
+  if (target.ownerRole === 'customer') {
+    creditSuperAppWalletAllowed({
+      category: 'add_funds',
+      amount: target.amount,
+      subtitle: label,
+      verifiedGatewayRef: verifiedRef,
+      serviceScope: target.serviceId,
+    });
+    if (target.serviceId === 'homeservices') {
+      creditHomeServiceCustomerAllowed({
+        amountAed: target.amount,
+        category: 'add_funds',
+        subtitle: `${label}${target.paymentRef ? ` · Ref ${target.paymentRef}` : ''}`,
+        customerName: target.customerName,
+      });
+    }
+  } else {
+    // Strictly Partner Wallet ONLY — NEVER touch Customer balance
+    try {
+      const rawProf = window.localStorage.getItem('sc_admin_v4_profile');
+      if (rawProf) {
+        const profile = JSON.parse(rawProf) as UserProfile;
+        if (profile.role === 'Partner') {
+          const nextBal = Number((Number(profile.walletBalanceAed ?? 0) + target.amount).toFixed(2));
+          const updatedProfile: UserProfile = { ...profile, walletBalanceAed: nextBal };
+          window.localStorage.setItem('sc_admin_v4_profile', JSON.stringify(updatedProfile));
+          appendHomeServiceWalletEntry(
+            {
+              id: `PWAL-${Date.now()}`,
+              title: 'Partner Top-Up Approved',
+              subtitle: label,
+              amountAed: target.amount,
+              kind: 'credit',
+              category: 'add_funds',
+              timeLabel: 'Just now',
+              roleScope: 'Partner',
+            },
+            updatedProfile,
+            'Partner'
+          );
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  return { ok: true, tx: approvedTx };
+}
+
+/**
+ * Admin-only rejection: balance stays completely unchanged.
+ */
+export function adminRejectWalletTopUp(params: {
+  ownerRole: 'customer' | 'partner';
+  txId: string;
+  adminName?: string;
+  reason?: string;
+}): { ok: boolean; error?: string; tx?: WalletTopUpTx } {
+  const existing = getWalletTopUpTxs(params.ownerRole);
+  const target = existing.find((t) => t.id === params.txId);
+  if (!target) return { ok: false, error: 'Top-up request not found.' };
+  if (target.status !== 'Pending') {
+    return { ok: false, error: `Request is already ${target.status}.` };
+  }
+
+  const nowIso = new Date().toISOString();
+  const rejectedTx: WalletTopUpTx = {
+    ...target,
+    status: 'Rejected',
+    statusDetail: params.reason?.trim() || 'Payment Rejected',
+    reviewedBy: params.adminName || 'Admin',
+    reviewedAt: nowIso,
+  };
+  const nextList = existing.map((t) => (t.id === params.txId ? rejectedTx : t));
+  saveWalletTopUpTxs(params.ownerRole, nextList);
+  return { ok: true, tx: rejectedTx };
+}

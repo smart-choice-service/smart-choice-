@@ -24,6 +24,7 @@ service cloud.firestore {
 
     function isVerifiedUser() {
       return isSignedIn() && (
+        request.auth.token.firebase.sign_in_provider == 'phone' ||
         (request.auth.token.phone_number is string && request.auth.token.phone_number.size() > 0) ||
         request.auth.token.email_verified == true ||
         request.auth.token.firebase.sign_in_provider == 'password'
@@ -45,9 +46,13 @@ service cloud.firestore {
     }
 
     function isRegisteredPartner() {
-      return isVerifiedUser()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'driver';
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/partners/$(request.auth.uid)) ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['driver', 'partner']
+        )
+      );
     }
 
     function isValidDocumentsMap(docs) {
@@ -77,17 +82,13 @@ service cloud.firestore {
         && (!('selfiePhoto' in docs) || (docs.selfiePhoto is string && docs.selfiePhoto.size() <= 2048));
     }
 
-    function isValidUserAuthProfile(data) {
+    function isValidUserAuthProfileFields(data) {
       return data.keys().hasAll(['uid', 'role', 'updatedAt'])
-        && data.keys().hasOnly([
-          'uid', 'fullName', 'name', 'email', 'mobileNumber', 'phoneNumber',
-          'country', 'countryCode', 'currency', 'role', 'status',
-          'profileCompleted', 'photoUrl', 'documents', 'createdAt', 'updatedAt'
-        ])
         && data.uid is string
         && isValidId(data.uid)
         && data.role is string
-        && data.role in ['customer', 'driver', 'admin']
+        && data.role in ['customer', 'partner', 'driver', 'admin']
+        && (!('serviceId' in data) || (data.serviceId is string && data.serviceId.size() <= 32))
         && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 120))
         && (!('name' in data) || (data.name is string && data.name.size() <= 120))
         && (!('email' in data) || (data.email is string && data.email.size() <= 160))
@@ -100,8 +101,20 @@ service cloud.firestore {
         && (!('profileCompleted' in data) || data.profileCompleted is bool)
         && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 2048))
         && (!('documents' in data) || isValidDocumentsMap(data.documents))
-        && (!('createdAt' in data) || data.createdAt is timestamp)
+        && (!('isOnline' in data) || data.isOnline is bool)
+        && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp || (data.lastLoginAt is string && data.lastLoginAt.size() <= 48))
+        && (!('createdAt' in data) || data.createdAt is timestamp || (data.createdAt is string && data.createdAt.size() <= 48))
         && data.updatedAt is timestamp;
+    }
+
+    function isValidUserAuthProfile(data) {
+      return isValidUserAuthProfileFields(data)
+        && data.keys().hasOnly([
+          'uid', 'fullName', 'name', 'email', 'mobileNumber', 'phoneNumber',
+          'country', 'countryCode', 'currency', 'role', 'serviceId', 'status',
+          'profileCompleted', 'photoUrl', 'documents', 'isOnline', 'lastLoginAt',
+          'createdAt', 'updatedAt'
+        ]);
     }
 
     function isValidBooking(data) {
@@ -112,7 +125,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'bookingId', 'customerId', 'customerName', 'partnerId',
-          'partnerUid', 'partnerName', 'serviceId', 'rawServiceId',
+          'partnerUid', 'partnerName', 'providerId', 'providerName',
+          'serviceId', 'rawServiceId',
           'serviceName', 'summary', 'amount', 'countryCode', 'status',
           'address', 'date', 'time', 'payment', 'flowStageIndex',
           'flowStageLabel', 'collectedPaymentType', 'paymentClearStatus',
@@ -125,6 +139,7 @@ service cloud.firestore {
           'fulfillmentType', 'deliveryCharge', 'distanceKm',
           'assignedRiderId', 'assignedRiderName', 'assignedRiderMobile',
           'assignedRiderVehicleType', 'assignedRiderPlateNumber', 'deliveryDispatchStatus',
+          'acceptedBy', 'assignedAt', 'passedBy', 'passedAt',
           'createdAt', 'updatedAt'
         ])
         && data.bookingId is string
@@ -135,8 +150,11 @@ service cloud.firestore {
         && data.customerName.size() >= 1 && data.customerName.size() <= 80
         && data.partnerId is string
         && isValidId(data.partnerId)
+        && data.partnerId != 'Ahmed123456789'
         && (!('partnerUid' in data) || (data.partnerUid is string && isValidId(data.partnerUid)))
         && (!('partnerName' in data) || (data.partnerName is string && data.partnerName.size() <= 80))
+        && (!('providerId' in data) || (data.providerId is string && isValidId(data.providerId) && data.providerId != 'Ahmed123456789'))
+        && (!('providerName' in data) || (data.providerName is string && data.providerName.size() <= 80))
         && (!('serviceId' in data) || (data.serviceId is string && data.serviceId in ['mart', 'eats', 'marketplace', 'drive', 'homeservices', 'spa', 'taxi', 'delivery']))
         && (!('rawServiceId' in data) || (data.rawServiceId is string && data.rawServiceId.size() <= 32))
         && data.serviceName is string
@@ -145,7 +163,7 @@ service cloud.firestore {
         && (!('amount' in data) || ((data.amount is int || data.amount is float) && data.amount >= 0 && data.amount <= 1000000))
         && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() >= 2 && data.countryCode.size() <= 8))
         && data.status is string
-        && data.status in ['pending', 'accepted', 'in_progress', 'completed', 'cancelled']
+        && data.status in ['pending', 'accepted', 'on-the-way', 'in_progress', 'completed', 'cancelled']
         && data.address is string
         && data.address.size() >= 1 && data.address.size() <= 200
         && data.date is string
@@ -184,20 +202,22 @@ service cloud.firestore {
         && (!('assignedRiderVehicleType' in data) || (data.assignedRiderVehicleType is string && data.assignedRiderVehicleType.size() <= 40))
         && (!('assignedRiderPlateNumber' in data) || (data.assignedRiderPlateNumber is string && data.assignedRiderPlateNumber.size() <= 32))
         && (!('deliveryDispatchStatus' in data) || (data.deliveryDispatchStatus is string && data.deliveryDispatchStatus.size() <= 40))
+        && (!('acceptedBy' in data) || (data.acceptedBy is string && data.acceptedBy.size() <= 128))
+        && (!('assignedAt' in data) || data.assignedAt is timestamp || (data.assignedAt is string && data.assignedAt.size() <= 48))
+        && (!('passedBy' in data) || (
+          data.passedBy is list && data.passedBy.size() <= 100
+          && (data.passedBy.size() == 0 || (data.passedBy[0] is string && data.passedBy[0].size() <= 128))
+        ))
+        && (!('passedAt' in data) || data.passedAt is timestamp || (data.passedAt is string && data.passedAt.size() <= 48))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isValidPartnerDirectoryEntry(data) {
+    function isValidPartnerDirectoryEntryFields(data) {
       return data.keys().hasAll([
           'id', 'partnerUid', 'serviceId', 'name',
           'countryCode', 'isOnline', 'approvalStatus',
-          'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'id', 'partnerUid', 'serviceId', 'name', 'businessName',
-          'countryCode', 'city', 'area', 'specialty', 'vehicleType',
-          'isOnline', 'approvalStatus', 'createdAt', 'updatedAt'
+          'updatedAt'
         ])
         && data.id is string
         && isValidId(data.id)
@@ -214,11 +234,21 @@ service cloud.firestore {
         && (!('area' in data) || (data.area is string && data.area.size() <= 120))
         && (!('specialty' in data) || (data.specialty is string && data.specialty.size() <= 100))
         && (!('vehicleType' in data) || (data.vehicleType is string && data.vehicleType.size() <= 48))
+        && (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 32))
         && data.isOnline is bool
         && data.approvalStatus is string
         && data.approvalStatus in ['pending', 'approved', 'rejected', 'cancelled', 'more_docs_requested', 'blocked', 'suspended']
-        && data.createdAt is timestamp
+        && (!('createdAt' in data) || data.createdAt is timestamp || (data.createdAt is string && data.createdAt.size() <= 48))
         && data.updatedAt is timestamp;
+    }
+
+    function isValidPartnerDirectoryEntry(data) {
+      return isValidPartnerDirectoryEntryFields(data)
+        && data.keys().hasOnly([
+          'id', 'partnerUid', 'serviceId', 'name', 'businessName',
+          'countryCode', 'city', 'area', 'specialty', 'vehicleType',
+          'whatsappNumber', 'isOnline', 'approvalStatus', 'createdAt', 'updatedAt'
+        ]);
     }
 
     function isValidServiceOrder(data) {
@@ -700,6 +730,180 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCloudOrder(data) {
+      return data.keys().hasAll([
+          'orderId', 'userUid', 'userRole', 'orderType', 'userName',
+          'userMobile', 'amount', 'status', 'time', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'userUid', 'userRole', 'orderType', 'userName',
+          'userMobile', 'userEmail', 'amount', 'status', 'time',
+          'serviceId', 'rawServiceId', 'serviceName', 'summary',
+          'countryCode', 'orderCountry', 'orderCity', 'customerAddress',
+          'paymentMethod', 'collectedPaymentType', 'paymentClearStatus',
+          'flowStageIndex', 'flowStageLabel', 'partnerId', 'partnerUid',
+          'partnerName', 'providerId', 'vehicleType', 'vehicleLabel', 'plateNumber',
+          'category', 'fulfillmentType', 'deliveryCharge', 'distanceKm',
+          'customerLat', 'customerLng',
+          'commissionPct', 'payoutStatus', 'withdrawScope', 'destinationType',
+          'providerName', 'accountDetail', 'referralCode', 'paidAmount',
+          'remainingAmount', 'adminNote', 'cancelledBy', 'cancelReason',
+          'acceptedBy', 'assignedAt', 'passedBy', 'passedAt',
+          'createdAtIso', 'updatedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.orderId is string && isValidId(data.orderId)
+        && data.userUid is string && isValidId(data.userUid)
+        && data.userRole is string && data.userRole in ['customer', 'partner', 'driver', 'admin']
+        && data.orderType is string && data.orderType in ['order', 'request', 'withdrawal']
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 120
+        && data.userMobile is string && data.userMobile.size() <= 32
+        && (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 160))
+        && (data.amount is int || data.amount is float) && data.amount >= 0 && data.amount <= 10000000
+        && data.status is string
+        && data.status in [
+          'pending', 'accepted', 'on-the-way', 'in_progress', 'completed', 'cancelled',
+          'Pending', 'Accepted', 'Approved', 'Paid', 'Partially Paid', 'Paid to Bank', 'Rejected'
+        ]
+        && data.time is string && data.time.size() >= 1 && data.time.size() <= 64
+        && (!('serviceId' in data) || (data.serviceId is string && data.serviceId.size() <= 32))
+        && (!('rawServiceId' in data) || (data.rawServiceId is string && data.rawServiceId.size() <= 32))
+        && (!('serviceName' in data) || (data.serviceName is string && data.serviceName.size() <= 120))
+        && (!('summary' in data) || (data.summary is string && data.summary.size() <= 240))
+        && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 8))
+        && (!('orderCountry' in data) || (data.orderCountry is string && data.orderCountry.size() <= 80))
+        && (!('orderCity' in data) || (data.orderCity is string && data.orderCity.size() <= 64))
+        && (!('customerAddress' in data) || (data.customerAddress is string && data.customerAddress.size() <= 240))
+        && (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 48))
+        && (!('collectedPaymentType' in data) || (data.collectedPaymentType is string && data.collectedPaymentType in ['CASH', 'CARD', 'ONLINE']))
+        && (!('paymentClearStatus' in data) || (data.paymentClearStatus is string && data.paymentClearStatus in ['Pending', 'Pending Cash Settlement', 'On Hold', 'Clear', 'Refunded']))
+        && (!('flowStageIndex' in data) || (data.flowStageIndex is int && data.flowStageIndex >= 0 && data.flowStageIndex <= 10))
+        && (!('flowStageLabel' in data) || (data.flowStageLabel is string && data.flowStageLabel.size() <= 64))
+        && (!('partnerId' in data) || (data.partnerId is string && data.partnerId.size() <= 128 && data.partnerId != 'Ahmed123456789'))
+        && (!('partnerUid' in data) || (data.partnerUid is string && data.partnerUid.size() <= 128))
+        && (!('partnerName' in data) || (data.partnerName is string && data.partnerName.size() <= 120))
+        && (!('providerId' in data) || (data.providerId is string && data.providerId.size() <= 128 && data.providerId != 'Ahmed123456789'))
+        && (!('vehicleType' in data) || (data.vehicleType is string && data.vehicleType.size() <= 48))
+        && (!('vehicleLabel' in data) || (data.vehicleLabel is string && data.vehicleLabel.size() <= 64))
+        && (!('plateNumber' in data) || (data.plateNumber is string && data.plateNumber.size() <= 32))
+        && (!('category' in data) || (data.category is string && data.category.size() <= 80))
+        && (!('fulfillmentType' in data) || (data.fulfillmentType is string && data.fulfillmentType.size() <= 32))
+        && (!('deliveryCharge' in data) || ((data.deliveryCharge is int || data.deliveryCharge is float) && data.deliveryCharge >= 0 && data.deliveryCharge <= 50000))
+        && (!('distanceKm' in data) || ((data.distanceKm is int || data.distanceKm is float) && data.distanceKm >= 0 && data.distanceKm <= 5000))
+        && (!('customerLat' in data) || ((data.customerLat is int || data.customerLat is float) && data.customerLat >= -90 && data.customerLat <= 90))
+        && (!('customerLng' in data) || ((data.customerLng is int || data.customerLng is float) && data.customerLng >= -180 && data.customerLng <= 180))
+        && (!('commissionPct' in data) || ((data.commissionPct is int || data.commissionPct is float) && data.commissionPct >= 0 && data.commissionPct <= 100))
+        && (!('payoutStatus' in data) || (data.payoutStatus is string && data.payoutStatus.size() <= 48))
+        && (!('withdrawScope' in data) || (data.withdrawScope is string && data.withdrawScope in ['customer_wallet', 'taxi_referral', 'partner_payout', 'smartdrive_withdraw', 'smartdrive_mobile_send']))
+        && (!('destinationType' in data) || (data.destinationType is string && data.destinationType.size() <= 32))
+        && (!('providerName' in data) || (data.providerName is string && data.providerName.size() <= 64))
+        && (!('accountDetail' in data) || (data.accountDetail is string && data.accountDetail.size() <= 160))
+        && (!('referralCode' in data) || (data.referralCode is string && data.referralCode.size() <= 32))
+        && (!('paidAmount' in data) || ((data.paidAmount is int || data.paidAmount is float) && data.paidAmount >= 0 && data.paidAmount <= 10000000))
+        && (!('remainingAmount' in data) || ((data.remainingAmount is int || data.remainingAmount is float) && data.remainingAmount >= 0 && data.remainingAmount <= 10000000))
+        && (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 240))
+        && (!('cancelledBy' in data) || (data.cancelledBy is string && data.cancelledBy in ['customer', 'partner', 'admin']))
+        && (!('cancelReason' in data) || (data.cancelReason is string && data.cancelReason.size() <= 160))
+        && (!('acceptedBy' in data) || (data.acceptedBy is string && data.acceptedBy.size() <= 128))
+        && (!('assignedAt' in data) || data.assignedAt is timestamp || (data.assignedAt is string && data.assignedAt.size() <= 48))
+        && (!('passedBy' in data) || (
+          data.passedBy is list && data.passedBy.size() <= 100
+          && (data.passedBy.size() == 0 || (data.passedBy[0] is string && data.passedBy[0].size() <= 128))
+        ))
+        && (!('passedAt' in data) || data.passedAt is timestamp || (data.passedAt is string && data.passedAt.size() <= 48))
+        && (!('createdAtIso' in data) || (data.createdAtIso is string && data.createdAtIso.size() <= 48))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 48))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidServiceConfig(data) {
+      return data.keys().hasAll(['maxServiceRadiusKm', 'updatedAt'])
+        && data.keys().hasOnly([
+          'maxServiceRadiusKm', 'serviceRadiusKm', 'updatedAtIso', 'updatedBy', 'updatedAt'
+        ])
+        && (data.maxServiceRadiusKm is int || data.maxServiceRadiusKm is float)
+        && data.maxServiceRadiusKm >= 1 && data.maxServiceRadiusKm <= 5000
+        && (!('serviceRadiusKm' in data) || (
+          data.serviceRadiusKm is map
+          && data.serviceRadiusKm.size() <= 16
+          && data.serviceRadiusKm.keys().hasOnly(['mart', 'eats', 'marketplace', 'drive', 'homeservices', 'spa', 'taxi', 'delivery'])
+          && (!('mart' in data.serviceRadiusKm) || ((data.serviceRadiusKm.mart is int || data.serviceRadiusKm.mart is float) && data.serviceRadiusKm.mart >= 1 && data.serviceRadiusKm.mart <= 5000))
+          && (!('eats' in data.serviceRadiusKm) || ((data.serviceRadiusKm.eats is int || data.serviceRadiusKm.eats is float) && data.serviceRadiusKm.eats >= 1 && data.serviceRadiusKm.eats <= 5000))
+          && (!('marketplace' in data.serviceRadiusKm) || ((data.serviceRadiusKm.marketplace is int || data.serviceRadiusKm.marketplace is float) && data.serviceRadiusKm.marketplace >= 1 && data.serviceRadiusKm.marketplace <= 5000))
+          && (!('drive' in data.serviceRadiusKm) || ((data.serviceRadiusKm.drive is int || data.serviceRadiusKm.drive is float) && data.serviceRadiusKm.drive >= 1 && data.serviceRadiusKm.drive <= 5000))
+          && (!('homeservices' in data.serviceRadiusKm) || ((data.serviceRadiusKm.homeservices is int || data.serviceRadiusKm.homeservices is float) && data.serviceRadiusKm.homeservices >= 1 && data.serviceRadiusKm.homeservices <= 5000))
+          && (!('spa' in data.serviceRadiusKm) || ((data.serviceRadiusKm.spa is int || data.serviceRadiusKm.spa is float) && data.serviceRadiusKm.spa >= 1 && data.serviceRadiusKm.spa <= 5000))
+          && (!('taxi' in data.serviceRadiusKm) || ((data.serviceRadiusKm.taxi is int || data.serviceRadiusKm.taxi is float) && data.serviceRadiusKm.taxi >= 1 && data.serviceRadiusKm.taxi <= 5000))
+          && (!('delivery' in data.serviceRadiusKm) || ((data.serviceRadiusKm.delivery is int || data.serviceRadiusKm.delivery is float) && data.serviceRadiusKm.delivery >= 1 && data.serviceRadiusKm.delivery <= 5000))
+        ))
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 48))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 120))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentRecord(data) {
+      return data.keys().hasAll([
+          'id', 'orderId', 'customerName', 'partnerName',
+          'totalAmount', 'partnerShare', 'adminShare',
+          'paymentMethod', 'paymentStatus', 'date',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'orderId', 'customerName', 'partnerName', 'partnerId',
+          'totalAmount', 'partnerShare', 'adminShare',
+          'paymentMethod', 'paymentStatus', 'date',
+          'currency', 'serviceId', 'createdByUid',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && data.orderId is string && isValidId(data.orderId)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && data.partnerName is string && data.partnerName.size() >= 1 && data.partnerName.size() <= 120
+        && (!('partnerId' in data) || (data.partnerId is string && data.partnerId.size() <= 128))
+        && (data.totalAmount is int || data.totalAmount is float) && data.totalAmount >= 0 && data.totalAmount <= 10000000
+        && (data.partnerShare is int || data.partnerShare is float) && data.partnerShare >= 0 && data.partnerShare <= 10000000
+        && (data.adminShare is int || data.adminShare is float) && data.adminShare >= 0 && data.adminShare <= 10000000
+        && data.paymentMethod is string && data.paymentMethod in ['Cash', 'Card', 'Online']
+        && data.paymentStatus is string && data.paymentStatus in ['paid', 'pending']
+        && data.date is string && data.date.size() >= 1 && data.date.size() <= 48
+        && (!('currency' in data) || (data.currency is string && data.currency.size() <= 16))
+        && (!('serviceId' in data) || (data.serviceId is string && data.serviceId.size() <= 32))
+        && (!('createdByUid' in data) || (data.createdByUid is string && isValidId(data.createdByUid)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHomeServiceCatalogItem(data) {
+      return data.keys().hasAll([
+          'id', 'orderIndex', 'name', 'bookingKey', 'serviceCategory',
+          'priceAed', 'commissionPct', 'details', 'imageUrl',
+          'isHidden', 'isDeleted', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'orderIndex', 'name', 'bookingKey', 'serviceCategory',
+          'priceAed', 'priceUnitLabel', 'commissionPct', 'details', 'imageUrl',
+          'isHidden', 'isDeleted', 'isDefault', 'isCustom',
+          'updatedAtIso', 'updatedBy', 'updatedAt'
+        ])
+        && data.id is string && isValidId(data.id)
+        && (data.orderIndex is int || data.orderIndex is float) && data.orderIndex >= 0 && data.orderIndex <= 10000
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.bookingKey is string && isValidId(data.bookingKey)
+        && data.serviceCategory is string && data.serviceCategory.size() >= 1 && data.serviceCategory.size() <= 120
+        && (data.priceAed is int || data.priceAed is float) && data.priceAed >= 0 && data.priceAed <= 1000000
+        && (!('priceUnitLabel' in data) || (data.priceUnitLabel is string && data.priceUnitLabel.size() <= 80))
+        && (data.commissionPct is int || data.commissionPct is float) && data.commissionPct >= 0 && data.commissionPct <= 100
+        && data.details is string && data.details.size() <= 1000
+        && data.imageUrl is string && data.imageUrl.size() <= 250000
+        && data.isHidden is bool
+        && data.isDeleted is bool
+        && (!('isDefault' in data) || data.isDefault is bool)
+        && (!('isCustom' in data) || data.isCustom is bool)
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 64))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 120))
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
@@ -710,35 +914,36 @@ service cloud.firestore {
         && incoming().uid == request.auth.uid
         && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
         && incoming().updatedAt == request.time
-        && (incoming().role in ['customer', 'driver'] || isAdmin())
+        && (incoming().role in ['customer', 'partner', 'driver'] || isAdmin())
         && (
           !('status' in incoming()) ||
-          incoming().status == 'pending' ||
-          (incoming().role == 'customer' && incoming().status == 'approved') ||
+          incoming().status in ['pending', 'approved'] ||
           isAdmin()
         );
       allow update: if isSignedIn()
         && isValidId(userId)
         && (isOwner(userId) || isAdmin())
-        && isValidUserAuthProfile(incoming())
+        && isValidUserAuthProfileFields(incoming())
         && incoming().uid == userId
         && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
           (
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'fullName', 'name', 'email', 'mobileNumber', 'phoneNumber',
-              'country', 'countryCode', 'currency', 'role', 'status',
-              'profileCompleted', 'photoUrl', 'documents', 'createdAt', 'updatedAt'
+            isOwner(userId)
+            && (!('role' in existing()) || existing().role != 'admin')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'uid', 'fullName', 'name', 'email', 'mobileNumber', 'phoneNumber',
+              'country', 'countryCode', 'currency', 'role', 'serviceId', 'status',
+              'profileCompleted', 'photoUrl', 'documents', 'isOnline', 'lastLoginAt',
+              'createdAt', 'updatedAt'
             ])
-            && incoming().role in ['customer', 'driver']
+            && incoming().role in ['customer', 'partner', 'driver']
             && (
               !('status' in incoming()) ||
               incoming().status == 'pending' ||
               (('status' in existing()) && incoming().status == existing().status) ||
               (
-                incoming().role == 'customer' &&
                 incoming().status == 'approved' &&
                 (!('status' in existing()) || !(existing().status in ['blocked', 'rejected']))
               )
@@ -748,23 +953,134 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(userId);
     }
 
+    match /orders/{orderId} {
+      allow get: if isSignedIn()
+        && isValidId(orderId)
+        && (
+          existing().userUid == request.auth.uid ||
+          existing().partnerUid == request.auth.uid ||
+          existing().partnerId == request.auth.uid ||
+          existing().providerId == request.auth.uid ||
+          existing().acceptedBy == request.auth.uid ||
+          (existing().status in ['pending', 'Pending'] && existing().orderType in ['order', 'request'] && isRegisteredPartner()) ||
+          isAdmin()
+        );
+      allow list: if isSignedIn()
+        && (
+          resource.data.userUid == request.auth.uid ||
+          resource.data.partnerUid == request.auth.uid ||
+          resource.data.partnerId == request.auth.uid ||
+          resource.data.providerId == request.auth.uid ||
+          resource.data.acceptedBy == request.auth.uid ||
+          (resource.data.status in ['pending', 'Pending'] && resource.data.orderType in ['order', 'request'] && isRegisteredPartner()) ||
+          isAdmin()
+        );
+      allow create: if isSignedIn()
+        && isValidId(orderId)
+        && isValidCloudOrder(incoming())
+        && incoming().orderId == orderId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            incoming().userUid == request.auth.uid &&
+            incoming().status in ['pending', 'Pending']
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(orderId)
+        && isValidCloudOrder(incoming())
+        && incoming().orderId == existing().orderId
+        && incoming().userUid == existing().userUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().status == 'completed' &&
+            incoming().status == 'completed' &&
+            (existing().partnerUid == request.auth.uid || existing().providerId == request.auth.uid || existing().partnerId == request.auth.uid || existing().acceptedBy == request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'collectedPaymentType', 'paymentClearStatus', 'payoutStatus',
+              'updatedAtIso', 'updatedAt'
+            ])
+          ) ||
+          (
+            !(existing().status in ['completed', 'cancelled', 'Paid', 'Paid to Bank', 'Rejected']) &&
+            (
+              (
+                existing().userUid == request.auth.uid &&
+                incoming().status == 'cancelled' &&
+                incoming().cancelledBy == 'customer' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'flowStageIndex', 'flowStageLabel',
+                  'cancelledBy', 'cancelReason', 'updatedAtIso', 'updatedAt'
+                ])
+              ) ||
+              (
+                (isRegisteredPartner() || existing().partnerUid == request.auth.uid || existing().providerId == request.auth.uid || existing().partnerId == request.auth.uid) &&
+                existing().status in ['pending', 'Pending'] &&
+                existing().orderType in ['order', 'request'] &&
+                incoming().status in ['accepted', 'on-the-way', 'in_progress'] &&
+                incoming().partnerUid == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'flowStageIndex', 'flowStageLabel',
+                  'collectedPaymentType', 'paymentClearStatus',
+                  'partnerId', 'partnerUid', 'partnerName',
+                  'providerId', 'acceptedBy', 'assignedAt',
+                  'payoutStatus', 'commissionPct',
+                  'updatedAtIso', 'updatedAt'
+                ])
+              ) ||
+              (
+                (isRegisteredPartner() || existing().partnerUid == request.auth.uid || existing().providerId == request.auth.uid || existing().partnerId == request.auth.uid) &&
+                existing().status in ['pending', 'Pending'] &&
+                existing().orderType in ['order', 'request'] &&
+                incoming().status == existing().status &&
+                ('passedBy' in incoming()) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'passedBy', 'passedAt', 'updatedAtIso', 'updatedAt'
+                ])
+              ) ||
+              (
+                (existing().partnerUid == request.auth.uid || existing().providerId == request.auth.uid || existing().partnerId == request.auth.uid || existing().acceptedBy == request.auth.uid) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'flowStageIndex', 'flowStageLabel',
+                  'collectedPaymentType', 'paymentClearStatus',
+                  'partnerId', 'partnerUid', 'partnerName', 'providerId',
+                  'acceptedBy', 'assignedAt',
+                  'payoutStatus', 'commissionPct',
+                  'cancelledBy', 'cancelReason', 'updatedAtIso', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
     match /bookings/{bookingId} {
-      allow get: if isVerifiedUser()
+      allow get: if isSignedIn()
         && isValidId(bookingId)
         && (
           existing().customerId == request.auth.uid ||
+          existing().providerId == request.auth.uid ||
           existing().partnerId == request.auth.uid ||
           existing().partnerUid == request.auth.uid ||
+          (existing().status == 'pending' && isRegisteredPartner()) ||
           isAdmin()
         );
-      allow list: if isVerifiedUser()
+      allow list: if isSignedIn()
         && (
           resource.data.customerId == request.auth.uid ||
+          resource.data.providerId == request.auth.uid ||
           resource.data.partnerId == request.auth.uid ||
           resource.data.partnerUid == request.auth.uid ||
+          (resource.data.status == 'pending' && isRegisteredPartner()) ||
           isAdmin()
         );
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(bookingId)
         && isValidBooking(incoming())
         && incoming().bookingId == bookingId
@@ -772,7 +1088,7 @@ service cloud.firestore {
         && incoming().status == 'pending'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(bookingId)
         && isValidBooking(incoming())
         && incoming().bookingId == existing().bookingId
@@ -789,6 +1105,12 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['customerRating', 'customerReview', 'ratedAtIso', 'updatedAt'])
           ) ||
           (
+            existing().status == 'completed' &&
+            incoming().status == 'completed' &&
+            (existing().providerId == request.auth.uid || existing().partnerId == request.auth.uid || existing().partnerUid == request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['collectedPaymentType', 'paymentClearStatus', 'collectedByPartnerName', 'paymentCollectedAtIso', 'updatedAt'])
+          ) ||
+          (
             !(existing().status in ['completed', 'cancelled']) &&
             (
               // Action: Customer cancels own pending/active booking
@@ -798,23 +1120,38 @@ service cloud.firestore {
                 incoming().cancelledBy == 'customer' &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['status', 'flowStageIndex', 'flowStageLabel', 'cancelledBy', 'cancelReason', 'updatedAt'])
               ) ||
-              // Action: Assigned Partner accepts pending booking
+              // Action: Registered or assigned Partner accepts pending booking
               (
-                (existing().partnerId == request.auth.uid || existing().partnerUid == request.auth.uid) &&
+                (existing().providerId == request.auth.uid || existing().partnerId == request.auth.uid || existing().partnerUid == request.auth.uid || isRegisteredPartner()) &&
                 existing().status == 'pending' &&
                 incoming().status == 'accepted' &&
+                incoming().partnerId == request.auth.uid &&
+                incoming().partnerUid == request.auth.uid &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'status', 'flowStageIndex', 'flowStageLabel',
+                  'collectedPaymentType', 'paymentClearStatus',
+                  'collectedByPartnerName', 'paymentCollectedAtIso',
                   'partnerId', 'partnerUid', 'partnerName',
+                  'providerId', 'acceptedBy', 'assignedAt',
                   'assignedRiderId', 'assignedRiderName', 'assignedRiderMobile',
                   'assignedRiderVehicleType', 'assignedRiderPlateNumber', 'deliveryDispatchStatus',
                   'updatedAt'
                 ])
               ) ||
+              // Action: Registered or assigned Partner permanently passes pending booking
+              (
+                (existing().providerId == request.auth.uid || existing().partnerId == request.auth.uid || existing().partnerUid == request.auth.uid || isRegisteredPartner()) &&
+                existing().status == 'pending' &&
+                incoming().status == 'pending' &&
+                ('passedBy' in incoming()) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'passedBy', 'passedAt', 'updatedAt'
+                ])
+              ) ||
               // Action: Assigned Partner advances or completes/cancels booking
               (
-                (existing().partnerId == request.auth.uid || existing().partnerUid == request.auth.uid) &&
-                incoming().status in ['in_progress', 'completed', 'cancelled'] &&
+                (existing().providerId == request.auth.uid || existing().partnerId == request.auth.uid || existing().partnerUid == request.auth.uid) &&
+                incoming().status in ['on-the-way', 'in_progress', 'completed', 'cancelled'] &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'status', 'flowStageIndex', 'flowStageLabel',
                   'collectedPaymentType', 'paymentClearStatus',
@@ -830,56 +1167,121 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(bookingId);
     }
 
-    match /partners/{partnerId} {
-      allow get: if isVerifiedUser()
-        && isValidId(partnerId)
+    match /payments/{paymentId} {
+      allow get: if isSignedIn()
+        && isValidId(paymentId)
         && (
-          existing().approvalStatus == 'approved' ||
-          existing().partnerUid == request.auth.uid ||
-          isAdmin()
+          isAdmin() ||
+          ('partnerId' in existing() && existing().partnerId == request.auth.uid) ||
+          ('createdByUid' in existing() && existing().createdByUid == request.auth.uid)
         );
-      allow list: if isVerifiedUser()
+      allow list: if isSignedIn()
         && (
-          resource.data.approvalStatus == 'approved' ||
-          resource.data.partnerUid == request.auth.uid ||
-          isAdmin()
+          isAdmin() ||
+          ('partnerId' in resource.data && resource.data.partnerId == request.auth.uid) ||
+          ('createdByUid' in resource.data && resource.data.createdByUid == request.auth.uid)
         );
-      allow create: if isVerifiedUser()
-        && isValidId(partnerId)
-        && isValidPartnerDirectoryEntry(incoming())
-        && incoming().id == partnerId
-        && incoming().partnerUid == request.auth.uid
+      allow create: if isSignedIn()
+        && isValidId(paymentId)
+        && isValidPaymentRecord(incoming())
+        && incoming().id == paymentId
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (incoming().approvalStatus == 'approved' || isAdmin());
-      allow update: if isVerifiedUser()
-        && isValidId(partnerId)
-        && isValidPartnerDirectoryEntry(incoming())
+        && (
+          isAdmin() ||
+          (('createdByUid' in incoming()) && incoming().createdByUid == request.auth.uid) ||
+          (('partnerId' in incoming()) && incoming().partnerId == request.auth.uid)
+        );
+      allow update: if isSignedIn()
+        && isValidId(paymentId)
+        && isValidPaymentRecord(incoming())
         && incoming().id == existing().id
-        && incoming().partnerUid == existing().partnerUid
+        && incoming().orderId == existing().orderId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
           (
-            existing().partnerUid == request.auth.uid &&
+            ('partnerId' in existing()) &&
+            existing().partnerId == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'serviceId', 'name', 'businessName', 'countryCode',
-              'city', 'area', 'specialty', 'vehicleType', 'isOnline', 'updatedAt'
+              'paymentMethod', 'paymentStatus', 'partnerShare', 'adminShare',
+              'totalAmount', 'partnerName', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(paymentId);
+    }
+
+    match /partners/{partnerId} {
+      allow get: if isSignedIn()
+        && isValidId(partnerId)
+        && (
+          isOwner(partnerId) ||
+          (
+            resource != null &&
+            (
+              existing().approvalStatus == 'approved' ||
+              existing().partnerUid == request.auth.uid
+            )
+          ) ||
+          isAdmin()
+        );
+      allow list: if isSignedIn()
+        && (
+          resource.data.approvalStatus == 'approved' ||
+          resource.data.partnerUid == request.auth.uid ||
+          isAdmin()
+        );
+      allow create: if isSignedIn()
+        && isValidId(partnerId)
+        && (isOwner(partnerId) || isAdmin())
+        && isValidPartnerDirectoryEntry(incoming())
+        && incoming().id == partnerId
+        && (incoming().partnerUid == request.auth.uid || isAdmin())
+        && ('createdAt' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().approvalStatus in ['pending', 'approved'] || isAdmin());
+      allow update: if isSignedIn()
+        && isValidId(partnerId)
+        && (isOwner(partnerId) || isAdmin())
+        && isValidPartnerDirectoryEntryFields(incoming())
+        && incoming().id == partnerId
+        && (incoming().partnerUid == request.auth.uid || isAdmin())
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(partnerId) &&
+            (!('partnerUid' in existing()) || existing().partnerUid == request.auth.uid || existing().partnerUid == '') &&
+            (
+              ('approvalStatus' in existing()) && existing().approvalStatus in ['rejected', 'blocked', 'suspended']
+                ? incoming().approvalStatus == existing().approvalStatus
+                : (
+                  incoming().approvalStatus in ['pending', 'approved'] ||
+                  (('approvalStatus' in existing()) && incoming().approvalStatus == existing().approvalStatus)
+                )
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'id', 'partnerUid', 'serviceId', 'name', 'businessName', 'countryCode',
+              'city', 'area', 'specialty', 'vehicleType', 'whatsappNumber',
+              'isOnline', 'approvalStatus', 'createdAt', 'updatedAt'
             ])
           )
         );
       allow delete: if isAdmin() && isValidId(partnerId);
 
       match /documents/{docKey} {
-        allow get: if isVerifiedUser()
+        allow get: if isSignedIn()
           && isValidId(partnerId)
           && isValidId(docKey)
-          && (existing().partnerUid == request.auth.uid || isAdmin());
-        allow list: if isVerifiedUser()
+          && (isOwner(partnerId) || (resource != null && existing().partnerUid == request.auth.uid) || isAdmin());
+        allow list: if isSignedIn()
           && isValidId(partnerId)
           && (resource.data.partnerUid == request.auth.uid || isAdmin());
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidId(partnerId)
           && isValidId(docKey)
           && isValidPartnerDocument(incoming())
@@ -889,7 +1291,7 @@ service cloud.firestore {
           && incoming().status == 'pending'
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isVerifiedUser()
+        allow update: if isSignedIn()
           && isValidId(partnerId)
           && isValidId(docKey)
           && isValidPartnerDocument(incoming())
@@ -914,7 +1316,7 @@ service cloud.firestore {
     }
 
     match /service_orders/{orderId} {
-      allow get: if isVerifiedUser()
+      allow get: if isSignedIn()
         && isValidId(orderId)
         && (
           existing().customerUid == request.auth.uid ||
@@ -922,13 +1324,14 @@ service cloud.firestore {
           (existing().bookingStatus == 'pending' && isRegisteredPartner()) ||
           isAdmin()
         );
-      allow list: if isVerifiedUser()
+      allow list: if isSignedIn()
         && (
           resource.data.customerUid == request.auth.uid ||
           resource.data.partnerUid == request.auth.uid ||
+          (resource.data.bookingStatus == 'pending' && isRegisteredPartner()) ||
           isAdmin()
         );
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(orderId)
         && isValidServiceOrder(incoming())
         && incoming().id == orderId
@@ -937,7 +1340,7 @@ service cloud.firestore {
         && incoming().flowStageIndex == 0
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(orderId)
         && isValidServiceOrder(incoming())
         && incoming().id == existing().id
@@ -982,20 +1385,20 @@ service cloud.firestore {
     }
 
     match /partner_registrations/{partnerId} {
-      allow get: if isVerifiedUser()
+      allow get: if isSignedIn()
         && isValidId(partnerId)
-        && (existing().partnerUid == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser()
+        && (isOwner(partnerId) || (resource != null && existing().partnerUid == request.auth.uid) || isAdmin());
+      allow list: if isSignedIn()
         && (resource.data.partnerUid == request.auth.uid || isAdmin());
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(partnerId)
         && isValidPartnerRegistration(incoming())
         && incoming().id == partnerId
         && incoming().partnerUid == request.auth.uid
-        && incoming().approvalStatus == 'pending'
+        && incoming().approvalStatus in ['pending', 'approved']
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(partnerId)
         && isValidPartnerRegistration(incoming())
         && incoming().id == existing().id
@@ -1022,7 +1425,7 @@ service cloud.firestore {
     match /delivery_riders/{riderId} {
       allow get: if isVerifiedUser()
         && isValidId(riderId)
-        && (existing().riderUid == request.auth.uid || existing().approvalStatus == 'approved' || isAdmin());
+        && (isOwner(riderId) || (resource != null && (existing().riderUid == request.auth.uid || existing().approvalStatus == 'approved')) || isAdmin());
       allow list: if isVerifiedUser()
         && (resource.data.riderUid == request.auth.uid || resource.data.approvalStatus == 'approved' || isAdmin());
       allow create: if isVerifiedUser()
@@ -1035,12 +1438,7 @@ service cloud.firestore {
             incoming().riderUid == request.auth.uid &&
             (
               !('approvalStatus' in incoming()) ||
-              incoming().approvalStatus == 'pending' ||
-              (
-                incoming().approvalStatus == 'approved' &&
-                exists(/databases/$(database)/documents/partners/$(riderId)) &&
-                get(/databases/$(database)/documents/partners/$(riderId)).data.approvalStatus == 'approved'
-              )
+              incoming().approvalStatus in ['pending', 'approved']
             )
           )
         );
@@ -1073,7 +1471,7 @@ service cloud.firestore {
     match /delivery_wallets/{riderId} {
       allow get: if isVerifiedUser()
         && isValidId(riderId)
-        && (existing().riderUid == request.auth.uid || isAdmin());
+        && (isOwner(riderId) || (resource != null && existing().riderUid == request.auth.uid) || isAdmin());
       allow list: if isVerifiedUser()
         && (resource.data.riderUid == request.auth.uid || isAdmin());
       allow create: if isVerifiedUser()
@@ -1403,6 +1801,31 @@ service cloud.firestore {
           )
         );
       allow delete: if isAdmin() && isValidId(batchId);
+    }
+
+    match /{path=**}/documents/{docKey} {
+      allow get, list, delete: if isAdmin() && isValidId(docKey);
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (settingId == 'serviceConfig' || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(settingId)
+        && isValidServiceConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+
+    match /home_service_catalog/{serviceId} {
+      allow get: if isValidId(serviceId);
+      allow list: if true;
+      allow create, update: if isAdmin()
+        && isValidId(serviceId)
+        && isValidHomeServiceCatalogItem(incoming())
+        && incoming().id == serviceId
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(serviceId);
     }
 
     match /admins/{adminId} {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useGlobalCurrency } from '../../context/CurrencyContext';
+import { formatAmountForCountry } from '../../utils/countryMatching';
 import { ActionButton } from '../ui/ActionButton';
 
 export interface GenericPayoutHistoryItem {
@@ -20,6 +21,8 @@ export function OverpaymentWarningModal({
   maxAmount,
   onCancel,
   onConfirm,
+  countryCode,
+  currencyCode,
 }: {
   isOpen: boolean;
   title?: string;
@@ -28,8 +31,14 @@ export function OverpaymentWarningModal({
   maxAmount: number;
   onCancel: () => void;
   onConfirm: () => void;
+  countryCode?: string;
+  currencyCode?: string;
 }) {
   const { formatPrice } = useGlobalCurrency();
+  const fmt = (amt: number) =>
+    currencyCode || countryCode
+      ? formatAmountForCountry(amt, currencyCode || countryCode)
+      : formatPrice(amt);
   if (!isOpen) return null;
 
   return (
@@ -51,9 +60,9 @@ export function OverpaymentWarningModal({
             <h4 className="text-sm font-black text-red-700">{title}</h4>
             <p className="text-slate-700 font-semibold mt-1">
               {itemLabel}: Pay amount (
-              <strong className="text-red-700">{formatPrice(payAmount)}</strong>) is MORE than the
+              <strong className="text-red-700">{fmt(payAmount)}</strong>) is MORE than the
               Remaining / Total Amount (
-              <strong className="text-slate-950">{formatPrice(maxAmount)}</strong>).
+              <strong className="text-slate-950">{fmt(maxAmount)}</strong>).
             </p>
             <p className="text-[11px] text-slate-600 mt-1">
               Paying more than Total Amount is blocked by default. Please cancel to adjust, or confirm if you intentionally want to pay extra.
@@ -65,7 +74,7 @@ export function OverpaymentWarningModal({
             Cancel (Edit Amount)
           </ActionButton>
           <ActionButton variant="delete" size="sm" flashSuccess={false} onClick={onConfirm}>
-            Yes, Pay {formatPrice(payAmount)} Anyway
+            Yes, Pay {fmt(payAmount)} Anyway
           </ActionButton>
         </div>
       </div>
@@ -79,14 +88,22 @@ export function InlineEditableAmount({
   valueClassName = 'text-sm font-black text-black',
   buttonLabel = 'Edit',
   disabled = false,
+  countryCode,
+  currencyCode,
 }: {
   value: number;
   onSave: (nextAmount: number) => void;
   valueClassName?: string;
   buttonLabel?: string;
   disabled?: boolean;
+  countryCode?: string;
+  currencyCode?: string;
 }) {
   const { formatPrice } = useGlobalCurrency();
+  const fmt = (amt: number) =>
+    currencyCode || countryCode
+      ? formatAmountForCountry(amt, currencyCode || countryCode)
+      : formatPrice(amt);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(String(value));
 
@@ -137,7 +154,7 @@ export function InlineEditableAmount({
 
   return (
     <div className="inline-flex flex-wrap items-center gap-1.5">
-      <span className={`${valueClassName} tabular-nums`}>{formatPrice(value)}</span>
+      <span className={`${valueClassName} tabular-nums`}>{fmt(value)}</span>
       {!disabled && (
         <button
           type="button"
@@ -165,6 +182,8 @@ export function PayoutProgressAndHistoryBlock({
   isPartiallyPaid,
   history,
   compact = false,
+  countryCode,
+  currencyCode,
 }: {
   originalAmount: number;
   currentTotal: number;
@@ -174,8 +193,14 @@ export function PayoutProgressAndHistoryBlock({
   isPartiallyPaid: boolean;
   history: GenericPayoutHistoryItem[];
   compact?: boolean;
+  countryCode?: string;
+  currencyCode?: string;
 }) {
   const { formatPrice } = useGlobalCurrency();
+  const fmt = (amt: number) =>
+    currencyCode || countryCode
+      ? formatAmountForCountry(amt, currencyCode || countryCode)
+      : formatPrice(amt);
   const [showHistory, setShowHistory] = useState(false);
 
   const hasDifference = Math.abs(originalAmount - currentTotal) > 0.009;
@@ -187,13 +212,13 @@ export function PayoutProgressAndHistoryBlock({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 font-bold">
           <span className="text-slate-600">
-            Original: <strong className="text-slate-950">{formatPrice(originalAmount)}</strong>
+            Original: <strong className="text-slate-950">{fmt(originalAmount)}</strong>
           </span>
           <span className="text-emerald-700">
-            Paid: <strong>{formatPrice(paidAmount)}</strong>
+            Paid: <strong>{fmt(paidAmount)}</strong>
           </span>
           <span className={remainingAmount > 0 ? 'text-rose-700' : 'text-emerald-700'}>
-            Remaining: <strong>{formatPrice(remainingAmount)}</strong>
+            Remaining: <strong>{fmt(remainingAmount)}</strong>
           </span>
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] font-black uppercase ${
@@ -230,9 +255,9 @@ export function PayoutProgressAndHistoryBlock({
                 {h.note ? ` · ${h.note}` : ''}
               </div>
               <div className="flex flex-wrap items-center gap-2 font-bold tabular-nums">
-                <span className="text-slate-600">Orig: {formatPrice(h.originalAmount)}</span>
-                <span className="text-emerald-700">Paid: {formatPrice(h.paidAmount)}</span>
-                <span className="text-rose-700">Rem: {formatPrice(h.remainingAmount)}</span>
+                <span className="text-slate-600">Orig: {fmt(h.originalAmount)}</span>
+                <span className="text-emerald-700">Paid: {fmt(h.paidAmount)}</span>
+                <span className="text-rose-700">Rem: {fmt(h.remainingAmount)}</span>
               </div>
             </div>
           ))}
@@ -246,6 +271,8 @@ export interface PartialPayModalTarget {
   title: string;
   subtitle?: string;
   amountLabel?: string;
+  countryCode?: string;
+  currencyCode?: string;
   originalAmount: number;
   totalAmount: number;
   paidAmount: number;
@@ -272,6 +299,10 @@ export function PayoutPartialPayModal({
   onClose: () => void;
 }) {
   const { formatPrice } = useGlobalCurrency();
+  const fmt = (amt: number) =>
+    target?.currencyCode || target?.countryCode
+      ? formatAmountForCountry(amt, target.currencyCode || target.countryCode)
+      : formatPrice(amt);
   const [payInput, setPayInput] = useState('');
   const [noteInput, setNoteInput] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -368,7 +399,7 @@ export function PayoutPartialPayModal({
             <div className="rounded-lg bg-slate-50 border border-slate-200 p-2">
               <div className="text-[10px] font-bold text-slate-500 uppercase">Original</div>
               <div className="font-black text-slate-950 tabular-nums">
-                {formatPrice(target.originalAmount)}
+                {fmt(target.originalAmount)}
               </div>
             </div>
             <div className="rounded-lg bg-blue-50 border border-blue-200 p-2">
@@ -378,6 +409,8 @@ export function PayoutPartialPayModal({
               {target.onEditTotal ? (
                 <InlineEditableAmount
                   value={target.totalAmount}
+                  countryCode={target.countryCode}
+                  currencyCode={target.currencyCode}
                   valueClassName="font-black text-blue-950"
                   onSave={(next) => {
                     target.onEditTotal?.(next);
@@ -385,20 +418,20 @@ export function PayoutPartialPayModal({
                 />
               ) : (
                 <div className="font-black text-blue-950 tabular-nums">
-                  {formatPrice(target.totalAmount)}
+                  {fmt(target.totalAmount)}
                 </div>
               )}
             </div>
             <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-2">
               <div className="text-[10px] font-bold text-emerald-700 uppercase">Paid</div>
               <div className="font-black text-emerald-800 tabular-nums">
-                {formatPrice(target.paidAmount)}
+                {fmt(target.paidAmount)}
               </div>
             </div>
             <div className="rounded-lg bg-rose-50 border border-rose-200 p-2">
               <div className="text-[10px] font-bold text-rose-700 uppercase">Remaining</div>
               <div className="font-black text-rose-700 tabular-nums">
-                {formatPrice(target.remainingAmount)}
+                {fmt(target.remainingAmount)}
               </div>
             </div>
           </div>
@@ -430,7 +463,7 @@ export function PayoutPartialPayModal({
                   onClick={() => setPayInput(String(maxWithoutWarning))}
                   className="px-2 py-1 rounded bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-[10px] font-extrabold cursor-pointer"
                 >
-                  Full Remaining ({formatPrice(maxWithoutWarning)})
+                  Full Remaining ({fmt(maxWithoutWarning)})
                 </button>
               )}
               {maxWithoutWarning > 1 && (
@@ -441,7 +474,7 @@ export function PayoutPartialPayModal({
                   }
                   className="px-2 py-1 rounded bg-blue-100 hover:bg-blue-200 text-blue-900 text-[10px] font-extrabold cursor-pointer"
                 >
-                  50% ({formatPrice(Math.round((maxWithoutWarning / 2) * 100) / 100)})
+                  50% ({fmt(Math.round((maxWithoutWarning / 2) * 100) / 100)})
                 </button>
               )}
             </div>
@@ -457,10 +490,10 @@ export function PayoutPartialPayModal({
                 }`}
               >
                 {numericPay > maxWithoutWarning
-                  ? `⚠️ Warning: ${formatPrice(numericPay)} exceeds Remaining (${formatPrice(maxWithoutWarning)})!`
+                  ? `⚠️ Warning: ${fmt(numericPay)} exceeds Remaining (${fmt(maxWithoutWarning)})!`
                   : projectedRemaining <= 0
-                    ? `After this payment: Remaining = ${formatPrice(0)} → Status: Fully Paid ✓`
-                    : `After paying ${formatPrice(numericPay)}: Remaining = ${formatPrice(projectedRemaining)} (Partially Paid)`}
+                    ? `After this payment: Remaining = ${fmt(0)} → Status: Fully Paid ✓`
+                    : `After paying ${fmt(numericPay)}: Remaining = ${fmt(projectedRemaining)} (Partially Paid)`}
               </div>
             )}
 
@@ -496,8 +529,8 @@ export function PayoutPartialPayModal({
                     {h.date} {h.note ? `· ${h.note}` : ''}
                   </span>
                   <span className="font-extrabold text-slate-900 tabular-nums">
-                    Orig: {formatPrice(h.originalAmount)} · Paid: {formatPrice(h.paidAmount)} · Rem:{' '}
-                    {formatPrice(h.remainingAmount)}
+                    Orig: {fmt(h.originalAmount)} · Paid: {fmt(h.paidAmount)} · Rem:{' '}
+                    {fmt(h.remainingAmount)}
                   </span>
                 </div>
               ))}
@@ -520,6 +553,8 @@ export function PayoutPartialPayModal({
         itemLabel={target.title}
         payAmount={warningPending?.payAmount ?? 0}
         maxAmount={warningPending?.maxAmount ?? 0}
+        countryCode={target.countryCode}
+        currencyCode={target.currencyCode}
         onCancel={() => setWarningPending(null)}
         onConfirm={() => {
           setWarningPending(null);

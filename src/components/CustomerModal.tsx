@@ -4,7 +4,9 @@ import { useGlobalCurrency } from '../context/CurrencyContext';
 import { translateDynamicMessage, useAppTranslations } from '../utils/appTranslations';
 import { CountryItem, DEFAULT_COUNTRY } from '../data/countriesData';
 import { syncAuthenticatedUserDoc } from '../firebase';
+import { upsertCustomerAccountFromServer } from '../utils/authStorage';
 import { clearRecaptchaVerifier, sendRealPhoneOtp, verifyRealPhoneOtp } from '../utils/phoneOtpAuth';
+import { syncCustomerAccountToServer } from '../utils/realtimeOrderSync';
 import { CountrySelector } from './CountrySelector';
 
 interface CustomerModalProps {
@@ -18,6 +20,7 @@ export function CustomerModal({ isOpen, onClose, onLoginSuccess }: CustomerModal
   const { t: at, language } = useAppTranslations();
   const [selectedCountry, setSelectedCountry] = useState<CountryItem>(globalCountry ?? DEFAULT_COUNTRY);
   const manualCountryRef = useRef(false);
+  const [fullName, setFullName] = useState('');
   const [mobile, setMobile] = useState('');
   const [email, setEmail] = useState('');
   const [otp, setOtp] = useState(['', '', '', '', '', '']);
@@ -129,8 +132,55 @@ export function CustomerModal({ isOpen, onClose, onLoginSuccess }: CustomerModal
         setStatusMessage({ text: res.error || 'Incorrect 6-digit SMS OTP.', type: 'error' });
         return;
       }
+      const formattedMobile =
+        otpE164Ref.current ||
+        (cleanMobile.startsWith('+')
+          ? cleanMobile
+          : `${selectedCountry.dialCode} ${cleanMobile.replace(/\D/g, '').replace(/^0+/, '')}`);
+      const derivedName =
+        fullName.trim() ||
+        (res.user?.displayName || '').trim() ||
+        (cleanEmail ? cleanEmail.split('@')[0] : '') ||
+        `Customer ${formattedMobile.replace(/\D/g, '').slice(-4) || 'User'}`;
       if (res.user) {
-        void syncAuthenticatedUserDoc(res.user, 'customer').catch(() => {});
+        void syncAuthenticatedUserDoc(res.user, 'customer', {
+          name: derivedName,
+          fullName: derivedName,
+          mobileNumber: formattedMobile,
+          ...(cleanEmail ? { email: cleanEmail } : {}),
+          country: selectedCountry.code.toUpperCase() === 'AE' ? 'UAE' : selectedCountry.name,
+          countryCode: selectedCountry.code,
+          currency: selectedCountry.currency,
+          status: 'approved',
+          profileCompleted: true,
+        }).catch((err) => {
+          console.warn('[CustomerModal] Firestore users sync warning:', err);
+        });
+        upsertCustomerAccountFromServer({
+          id: res.user.uid,
+          name: derivedName,
+          mobile: formattedMobile,
+          ...(cleanEmail ? { email: cleanEmail } : {}),
+          countryCode: selectedCountry.code,
+          dialCode: selectedCountry.dialCode,
+          customerCountry: selectedCountry.name,
+          customerCountryCode: selectedCountry.dialCode,
+          currency: selectedCountry.currency,
+          approvalStatus: 'approved',
+          otpVerified: true,
+          source: 'phone_otp',
+        });
+        void syncCustomerAccountToServer({
+          id: res.user.uid,
+          name: derivedName,
+          mobile: formattedMobile,
+          ...(cleanEmail ? { email: cleanEmail } : {}),
+          countryCode: selectedCountry.code,
+          approvalStatus: 'approved',
+          autoVerified: true,
+          otpVerified: true,
+          source: 'phone_otp',
+        });
       }
       setStatusMessage({ text: at.authSuccessDone, type: 'success' });
       const identifier = cleanMobile
@@ -141,6 +191,7 @@ export function CustomerModal({ isOpen, onClose, onLoginSuccess }: CustomerModal
       setTimeout(() => {
         onLoginSuccess(identifier);
         setOtp(['', '', '', '', '', '']);
+        setFullName('');
         otpConfirmRef.current = null;
         clearRecaptchaVerifier();
         setOtpSent(false);
@@ -209,6 +260,20 @@ export function CustomerModal({ isOpen, onClose, onLoginSuccess }: CustomerModal
             theme="light"
             label={at.selectCountry}
           />
+
+          <div className="space-y-1 text-left">
+            <label htmlFor="customerFullName" className="block text-xs font-semibold text-[#333333]">
+              {at.fullNameLabel}
+            </label>
+            <input
+              id="customerFullName"
+              type="text"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              placeholder={at.enterYourName}
+              className="w-full bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2 text-xs text-[#000000] placeholder-[#777777] focus:outline-none focus:border-primary-container"
+            />
+          </div>
 
           <div className="space-y-1 text-left">
             <label htmlFor="customerMobile" className="block text-xs font-semibold text-[#333333]">

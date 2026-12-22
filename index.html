@@ -18,8 +18,70 @@
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Alata&family=Instrument+Sans:wght@400;500;600;700&family=Mulish:wght@700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Source+Code+Pro:wght@500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Alata&family=Instrument+Sans:wght@400;500;600;700&family=Mulish:wght@700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Poppins:wght@400;500;600;700;800&family=Source+Code+Pro:wght@500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
     <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet" />
+    <script>
+      (function () {
+        var KEY = 'sc_boot_auto_recover_once_v3';
+        function isChunkOrTdzError(msg) {
+          var s = String(msg || '').toLowerCase();
+          return (
+            s.indexOf('before initialization') !== -1 ||
+            s.indexOf('failed to fetch dynamically imported module') !== -1 ||
+            s.indexOf('error loading dynamically imported module') !== -1 ||
+            s.indexOf('importing a module script failed') !== -1 ||
+            s.indexOf('loading chunk') !== -1 ||
+            s.indexOf('chunkloaderror') !== -1
+          );
+        }
+        function recoverOnce(msg) {
+          if (!isChunkOrTdzError(msg)) return;
+          try {
+            if (window.sessionStorage.getItem(KEY)) return;
+            window.sessionStorage.setItem(KEY, String(Date.now()));
+          } catch (e) {
+            return;
+          }
+          var jobs = [];
+          try {
+            if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+              jobs.push(
+                navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  return Promise.all(regs.map(function (r) { return r.unregister().catch(function () {}); }));
+                }).catch(function () {})
+              );
+            }
+          } catch (e) {}
+          try {
+            if ('caches' in window && window.caches.keys) {
+              jobs.push(
+                window.caches.keys().then(function (keys) {
+                  return Promise.all(keys.map(function (k) { return window.caches.delete(k).catch(function () {}); }));
+                }).catch(function () {})
+              );
+            }
+          } catch (e) {}
+          Promise.all(jobs).finally(function () {
+            try {
+              var next = new URL(window.location.href);
+              next.searchParams.set('_sc_recover', String(Date.now()));
+              window.location.replace(next.toString());
+            } catch (e) {
+              window.location.reload();
+            }
+          });
+        }
+        window.addEventListener('error', function (ev) {
+          var msg = (ev && ev.error && ev.error.message) || (ev && ev.message) || '';
+          recoverOnce(msg);
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          var r = ev && ev.reason;
+          var msg = (r && r.message) ? r.message : String(r || '');
+          recoverOnce(msg);
+        });
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useGlobalCurrency } from '../../context/CurrencyContext';
-import { getCountryBankingConfig } from '../../utils/i18nAndCurrency';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 import {
   getEffectiveAdminCountryFilter,
   matchesAdminCountryFilter,
   type SuperAdminPanelState,
 } from '../../utils/adminPanelStore';
+import { matchesAdminDateFilter, useAdminDateFilter } from '../../utils/adminDateFilter';
+import { getPartnerAccounts, type PartnerAccount } from '../../utils/authStorage';
 import {
   adminEditWithdrawalAmount,
   getOrderPayoutProgress,
@@ -39,6 +46,7 @@ import {
 } from './AdminPayoutPartialControls';
 import { AdminPaginationBar } from './AdminPaginationBar';
 import { subscribeSseEvents } from '../../utils/sharedSseClient';
+import { resolvePartnerIdAccountInfo } from '../../utils/partnerIdAccount';
 
 export type SevenServiceId =
   | 'spa'
@@ -125,6 +133,8 @@ interface BootstrapDriverUser {
   id: string;
   name?: string;
   phone?: string;
+  email?: string;
+  idNumber?: string;
   countryCode?: string;
   role?: string;
 }
@@ -184,7 +194,11 @@ interface UnifiedWithdrawalRow {
   serviceId: SevenServiceId;
   serviceLabel: string;
   partnerId: string;
+  partnerIdAccountNumber?: string;
   partnerName: string;
+  partnerMobile?: string;
+  partnerEmail?: string;
+  partnerIdNumber?: string;
   partnerContact?: string;
   countryCode: string;
   destinationType: string;
@@ -256,6 +270,7 @@ export function AdminFrontWithdrawalsLedger({
   const finance = useServiceFinance();
   const taxiRides = useTaxiRidesStore();
   const taxiReferral = useAllTaxiReferralAdminData();
+  const { dateRange } = useAdminDateFilter();
 
   const [driveUsers, setDriveUsers] = useState<BootstrapDriverUser[]>([]);
   const [driveOrders, setDriveOrders] = useState<BootstrapOrder[]>([]);
@@ -273,10 +288,18 @@ export function AdminFrontWithdrawalsLedger({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [withdrawalPage, setWithdrawalPage] = useState(1);
   const countryFilter = getEffectiveAdminCountryFilter(panel);
+  const summaryCurrencyOverride =
+    countryFilter && countryFilter !== 'ALL'
+      ? resolveCountryMeta({ countryCode: countryFilter }).currency
+      : '';
+  const formatSummaryPrice = (amount: number) =>
+    summaryCurrencyOverride
+      ? formatAmountForCountry(amount, summaryCurrencyOverride)
+      : formatPrice(amount);
 
   useEffect(() => {
     setWithdrawalPage(1);
-  }, [selectedServiceFilter, statusFilter, searchQuery, countryFilter]);
+  }, [selectedServiceFilter, statusFilter, searchQuery, countryFilter, dateRange.fromDate, dateRange.toDate, dateRange.mode]);
 
   const notify = useCallback(
     (msg: string) => {
@@ -367,9 +390,18 @@ export function AdminFrontWithdrawalsLedger({
     const rows: UnifiedWithdrawalRow[] = [];
     const seenIds = new Set<string>();
 
+    const partnerAccountsList: PartnerAccount[] = getPartnerAccounts();
+    const partnerById = new Map<string, PartnerAccount>();
+    const partnerByName = new Map<string, PartnerAccount>();
+    for (const acc of partnerAccountsList) {
+      if (acc.id) partnerById.set(acc.id, acc);
+      if (acc.name) partnerByName.set(acc.name.trim().toLowerCase(), acc);
+    }
+
     // Source A: Service Finance Withdrawals (SPA, Eats, Mart, Marketplace, Home Service, Taxi, Drive)
     for (const wd of finance.withdrawals) {
       if (!matchesAdminCountryFilter(wd, countryFilter)) continue;
+      if (!matchesAdminDateFilter(wd, dateRange)) continue;
       const serviceId = resolveWithdrawalSevenServiceId(wd);
       const prog = getWithdrawalProgress(wd);
       const status: NormalizedWithdrawStatus = prog.isFullyPaid
@@ -377,6 +409,41 @@ export function AdminFrontWithdrawalsLedger({
         : prog.isPartiallyPaid
           ? 'Partially Paid'
           : 'Pending';
+
+      const matchedPartner =
+        (wd.partnerId ? partnerById.get(wd.partnerId) : undefined) ||
+        (wd.partnerName ? partnerByName.get(wd.partnerName.trim().toLowerCase()) : undefined);
+      const matchedDriveUser = wd.partnerId ? driveUserById.get(wd.partnerId) : undefined;
+      const resolvedMobile = (
+        wd.partnerMobile ||
+        matchedPartner?.mobile ||
+        matchedPartner?.whatsappNumber ||
+        matchedDriveUser?.phone ||
+        ''
+      ).trim();
+      const resolvedEmail = (
+        wd.partnerEmail ||
+        matchedPartner?.email ||
+        matchedPartner?.registrationProfile?.email ||
+        matchedDriveUser?.email ||
+        ''
+      ).trim();
+      const resolvedIdNumber = (
+        wd.partnerIdNumber ||
+        matchedPartner?.registrationProfile?.idNumber ||
+        matchedPartner?.vehicleDetails?.idNumber ||
+        matchedDriveUser?.idNumber ||
+        ''
+      ).trim();
+
+      const finCountryCode = (wd.countryCode || matchedPartner?.countryCode || 'AE').toUpperCase();
+      const finIdAccountNo = resolvePartnerIdAccountInfo({
+        partnerId: wd.partnerId,
+        idAccountNumber: wd.partnerIdAccountNumber || matchedPartner?.idAccountNumber,
+        idNumber: resolvedIdNumber,
+        serviceId,
+        countryCode: finCountryCode,
+      }).idAccountNumber;
 
       seenIds.add(wd.id);
       rows.push({
@@ -386,8 +453,13 @@ export function AdminFrontWithdrawalsLedger({
         serviceId,
         serviceLabel: getServiceLabel(serviceId),
         partnerId: wd.partnerId,
+        partnerIdAccountNumber: finIdAccountNo,
         partnerName: wd.partnerName,
-        countryCode: (wd.countryCode || 'AE').toUpperCase(),
+        partnerMobile: resolvedMobile || undefined,
+        partnerEmail: resolvedEmail || undefined,
+        partnerIdNumber: resolvedIdNumber || undefined,
+        partnerContact: resolvedMobile || undefined,
+        countryCode: finCountryCode,
         destinationType: wd.destinationType,
         providerName: wd.providerName,
         accountDetail: wd.accountDetail,
@@ -410,6 +482,7 @@ export function AdminFrontWithdrawalsLedger({
       const driver = driveUserById.get(tx.userId);
       const cCode = (driver?.countryCode || 'AE').toUpperCase();
       if (!matchesAdminCountryFilter({ countryCode: cCode }, countryFilter)) continue;
+      if (!matchesAdminDateFilter(tx, dateRange)) continue;
 
       const amt = roundMoney(Math.abs(Number(tx.amountAed || 0)));
       const stLower = (tx.status || '').toLowerCase();
@@ -426,6 +499,28 @@ export function AdminFrontWithdrawalsLedger({
       const remainingAmount = status === 'Pending' ? amt : 0;
       const isCustScope = tx.roleScope === 'customer';
 
+      const matchedSdwPartner =
+        (tx.userId ? partnerById.get(tx.userId) : undefined) ||
+        (driver?.name ? partnerByName.get(driver.name.trim().toLowerCase()) : undefined);
+      const sdwMobile = (
+        driver?.phone ||
+        matchedSdwPartner?.mobile ||
+        matchedSdwPartner?.whatsappNumber ||
+        ''
+      ).trim();
+      const sdwEmail = (
+        driver?.email ||
+        matchedSdwPartner?.email ||
+        matchedSdwPartner?.registrationProfile?.email ||
+        ''
+      ).trim();
+      const sdwIdNumber = (
+        driver?.idNumber ||
+        matchedSdwPartner?.registrationProfile?.idNumber ||
+        matchedSdwPartner?.vehicleDetails?.idNumber ||
+        ''
+      ).trim();
+
       seenIds.add(tx.id);
       rows.push({
         uid: `sdw:${tx.id}`,
@@ -434,8 +529,20 @@ export function AdminFrontWithdrawalsLedger({
         serviceId: 'drive',
         serviceLabel: isCustScope ? 'Smart Drive (Customer)' : 'Smart Drive',
         partnerId: tx.userId,
+        partnerIdAccountNumber: !isCustScope
+          ? resolvePartnerIdAccountInfo({
+              partnerId: tx.userId,
+              idAccountNumber: matchedSdwPartner?.idAccountNumber,
+              idNumber: sdwIdNumber,
+              serviceId: 'drive',
+              countryCode: cCode,
+            }).idAccountNumber
+          : undefined,
         partnerName: driver?.name || (isCustScope ? 'Smart Drive Customer' : 'Smart Drive Captain'),
-        partnerContact: driver?.phone,
+        partnerMobile: sdwMobile || undefined,
+        partnerEmail: sdwEmail || undefined,
+        partnerIdNumber: sdwIdNumber || undefined,
+        partnerContact: sdwMobile || undefined,
         countryCode: cCode,
         destinationType: tx.txType === 'Mobile Transfer' ? 'Mobile Pay' : 'Bank / Wallet',
         providerName: tx.bank || tx.title || 'Wallet Payout',
@@ -463,6 +570,7 @@ export function AdminFrontWithdrawalsLedger({
     // Source C: Taxi Service Referral & Bonus Withdrawals (taxiAdminStore)
     for (const tw of taxiReferral.withdrawals) {
       if (seenIds.has(tw.id)) continue;
+      if (!matchesAdminDateFilter(tw, dateRange)) continue;
       const amt = roundMoney(Number(tw.amountAed || 0));
       const isRejected = tw.status === 'Rejected';
       const isPaid = tw.status === 'Paid';
@@ -474,6 +582,22 @@ export function AdminFrontWithdrawalsLedger({
       const paidAmount = isPaid ? amt : 0;
       const remainingAmount = status === 'Pending' ? amt : 0;
 
+      const matchedTaxiPartner =
+        (tw.userKey ? partnerById.get(tw.userKey) : undefined) ||
+        (tw.userName ? partnerByName.get(tw.userName.trim().toLowerCase()) : undefined);
+      const taxiEmail = (
+        tw.userEmail ||
+        matchedTaxiPartner?.email ||
+        matchedTaxiPartner?.registrationProfile?.email ||
+        ''
+      ).trim();
+      const taxiIdNum = (
+        tw.userIdNumber ||
+        matchedTaxiPartner?.registrationProfile?.idNumber ||
+        matchedTaxiPartner?.vehicleDetails?.idNumber ||
+        ''
+      ).trim();
+
       seenIds.add(tw.id);
       rows.push({
         uid: `taxiref:${tw.id}`,
@@ -483,6 +607,9 @@ export function AdminFrontWithdrawalsLedger({
         serviceLabel: 'Taxi Service (Customer)',
         partnerId: tw.userKey,
         partnerName: tw.userName,
+        partnerMobile: tw.userPhone || matchedTaxiPartner?.mobile,
+        partnerEmail: taxiEmail || undefined,
+        partnerIdNumber: taxiIdNum || undefined,
         partnerContact: `${tw.userPhone} · Ref ${tw.referralCode}`,
         countryCode: 'AE',
         destinationType: tw.method,
@@ -513,6 +640,7 @@ export function AdminFrontWithdrawalsLedger({
       if (seenIds.has(cw.id)) continue;
       const cCode = (cw.countryCode || 'AE').toUpperCase();
       if (!matchesAdminCountryFilter({ countryCode: cCode }, countryFilter)) continue;
+      if (!matchesAdminDateFilter(cw, dateRange)) continue;
 
       const amt = roundMoney(Number(cw.amount || 0));
       const isRejected = cw.status === 'Rejected';
@@ -535,6 +663,29 @@ export function AdminFrontWithdrawalsLedger({
                   ? 'marketplace'
                   : 'eats';
 
+      const matchedCustDrive = cw.customerId ? driveUserById.get(cw.customerId) : undefined;
+      const matchedCustPartner =
+        (cw.customerId ? partnerById.get(cw.customerId) : undefined) ||
+        (cw.customerName ? partnerByName.get(cw.customerName.trim().toLowerCase()) : undefined);
+      const custMobile = (
+        cw.customerMobile ||
+        matchedCustDrive?.phone ||
+        matchedCustPartner?.mobile ||
+        ''
+      ).trim();
+      const custEmail = (
+        matchedCustDrive?.email ||
+        matchedCustPartner?.email ||
+        matchedCustPartner?.registrationProfile?.email ||
+        ''
+      ).trim();
+      const custIdNum = (
+        matchedCustDrive?.idNumber ||
+        matchedCustPartner?.registrationProfile?.idNumber ||
+        matchedCustPartner?.vehicleDetails?.idNumber ||
+        ''
+      ).trim();
+
       seenIds.add(cw.id);
       rows.push({
         uid: `custwd:${cw.id}`,
@@ -549,7 +700,10 @@ export function AdminFrontWithdrawalsLedger({
               : 'Customer Wallet',
         partnerId: cw.customerId || 'Customer',
         partnerName: cw.customerName || 'Smart Choice Customer',
-        partnerContact: cw.customerMobile,
+        partnerMobile: custMobile || undefined,
+        partnerEmail: custEmail || undefined,
+        partnerIdNumber: custIdNum || undefined,
+        partnerContact: custMobile || cw.customerMobile,
         countryCode: cCode,
         destinationType: cw.method,
         providerName: cw.provider,
@@ -573,7 +727,7 @@ export function AdminFrontWithdrawalsLedger({
       if (aPend !== bPend) return bPend - aPend;
       return b.sortTimeMs - a.sortTimeMs;
     });
-  }, [finance.withdrawals, driveWithdrawTxs, driveUserById, taxiReferral.withdrawals, superAppCustWithdraws, countryFilter]);
+  }, [finance.withdrawals, driveWithdrawTxs, driveUserById, taxiReferral.withdrawals, superAppCustWithdraws, countryFilter, dateRange]);
 
   // 2. Compute exact IN / OUT / PENDING metrics across ALL 8 Services
   const serviceSummaries = useMemo<ServiceSummaryRow[]>(() => {
@@ -604,6 +758,7 @@ export function AdminFrontWithdrawalsLedger({
     // Finance Orders (SPA, Eats, Mart, Marketplace, Home Services, Smart Drive, Taxi)
     for (const ord of finance.orders) {
       if (!matchesAdminCountryFilter(ord, countryFilter)) continue;
+      if (!matchesAdminDateFilter(ord, dateRange)) continue;
       if (ord.bookingStatus === 'cancelled' || ord.payoutStatus === 'Refunded') continue;
       const sid = resolveOrderSevenServiceId(ord);
       const row = map.get(sid);
@@ -636,6 +791,7 @@ export function AdminFrontWithdrawalsLedger({
     for (const ord of driveOrders) {
       if (seenOrderIds.has(ord.id)) continue;
       if (!matchesAdminCountryFilter({ countryCode: ord.countryCode || 'AE' }, countryFilter)) continue;
+      if (!matchesAdminDateFilter(ord, dateRange)) continue;
       if ((ord.status || '').toLowerCase() === 'cancelled') continue;
       const row = map.get('drive');
       if (!row) continue;
@@ -669,6 +825,7 @@ export function AdminFrontWithdrawalsLedger({
     for (const ride of taxiRides) {
       if (seenOrderIds.has(ride.id)) continue;
       if (!matchesAdminCountryFilter(ride, countryFilter)) continue;
+      if (!matchesAdminDateFilter(ride, dateRange)) continue;
       if (ride.status === 'cancelled') continue;
       const row = map.get('taxi');
       if (!row) continue;
@@ -701,6 +858,7 @@ export function AdminFrontWithdrawalsLedger({
     for (const job of panel.homeJobs) {
       if (seenOrderIds.has(job.id)) continue;
       if (!matchesAdminCountryFilter(job, countryFilter)) continue;
+      if (!matchesAdminDateFilter(job, dateRange)) continue;
       if (job.status === 'Cancelled') continue;
       const row = map.get('homeservices');
       if (!row) continue;
@@ -742,7 +900,7 @@ export function AdminFrontWithdrawalsLedger({
       result.push(row);
     }
     return result;
-  }, [finance.orders, driveOrders, taxiRides, panel.homeJobs, allUnifiedWithdrawals, countryFilter]);
+  }, [finance.orders, driveOrders, taxiRides, panel.homeJobs, allUnifiedWithdrawals, countryFilter, dateRange]);
 
   const grandTotals = useMemo(() => {
     return serviceSummaries.reduce(
@@ -783,7 +941,12 @@ export function AdminFrontWithdrawalsLedger({
       if (!q) return true;
       return (
         w.rawId.toLowerCase().includes(q) ||
+        w.partnerId.toLowerCase().includes(q) ||
+        (w.partnerIdAccountNumber || '').toLowerCase().includes(q) ||
         w.partnerName.toLowerCase().includes(q) ||
+        (w.partnerMobile || '').toLowerCase().includes(q) ||
+        (w.partnerEmail || '').toLowerCase().includes(q) ||
+        (w.partnerIdNumber || '').toLowerCase().includes(q) ||
         w.serviceLabel.toLowerCase().includes(q) ||
         w.providerName.toLowerCase().includes(q) ||
         w.accountDetail.toLowerCase().includes(q) ||
@@ -814,19 +977,24 @@ export function AdminFrontWithdrawalsLedger({
     if (!wd) return null;
     const prog = getWithdrawalProgress(wd);
     const serviceLabel = getServiceLabel(resolveWithdrawalSevenServiceId(wd));
+    const wdMeta = resolveCountryMeta({ countryCode: wd.countryCode });
     return {
       title: `Withdrawal Payment · #${wd.id}`,
-      subtitle: `${serviceLabel} · ${wd.partnerName} · ${wd.providerName} (${wd.accountDetail})`,
+      subtitle: `${serviceLabel} · ${wd.partnerName} · ${wdMeta.code} (${wdMeta.currency}) · ${wd.providerName} (${wd.accountDetail})`,
       amountLabel: 'Requested Amount',
       originalAmount: prog.originalAmount,
       totalAmount: prog.totalAmount,
       paidAmount: prog.paidAmount,
       remainingAmount: prog.remainingAmount,
+      countryCode: wdMeta.code,
+      currencyCode: wdMeta.currency,
       history: prog.history,
       onEditTotal: (nextTotal) => {
         const res = adminEditWithdrawalAmount({ withdrawalId: wd.id, newAmount: nextTotal });
         if (res.ok) {
-          notify(`Updated #${wd.id} withdrawal amount to ${formatPrice(nextTotal)}.`);
+          notify(
+            `Updated #${wd.id} withdrawal amount to ${formatAmountForCountry(nextTotal, wdMeta.currency)}.`
+          );
         } else if (res.error) {
           notify(res.error);
         }
@@ -841,21 +1009,23 @@ export function AdminFrontWithdrawalsLedger({
         if (res.ok) {
           notify(
             res.isFullyPaid
-              ? `Withdrawal #${wd.id} fully paid (${formatPrice(payAmount)}).`
-              : `Partial payout ${formatPrice(payAmount)} paid for #${wd.id}. Remaining: ${formatPrice(
-                  res.remainingAmount || 0
+              ? `Withdrawal #${wd.id} fully paid (${formatAmountForCountry(payAmount, wdMeta.currency)}).`
+              : `Partial payout ${formatAmountForCountry(payAmount, wdMeta.currency)} paid for #${wd.id}. Remaining: ${formatAmountForCountry(
+                  res.remainingAmount || 0,
+                  wdMeta.currency
                 )}.`
           );
         }
         return res;
       },
     };
-  }, [partialModalWithdrawalId, finance.withdrawals, notify, formatPrice]);
+  }, [partialModalWithdrawalId, finance.withdrawals, notify]);
 
   const handleMarkFinanceWithdrawalPaid = (wd: UnifiedWithdrawalRow) => {
+    const wdMeta = resolveCountryMeta({ countryCode: wd.countryCode, phone: wd.partnerContact });
     markWithdrawalPaid(wd.rawId);
     notify(
-      `${wd.serviceLabel} withdrawal #${wd.rawId} (${formatPrice(wd.remainingAmount || wd.totalAmount)}) marked Paid.`
+      `${wd.serviceLabel} withdrawal #${wd.rawId} (${formatAmountForCountry(wd.remainingAmount || wd.totalAmount, wdMeta.currency)}) marked Paid.`
     );
   };
 
@@ -939,10 +1109,10 @@ export function AdminFrontWithdrawalsLedger({
               Total IN (All 8 Services)
             </div>
             <div className="text-2xl font-extrabold text-slate-950 tabular-nums mt-1">
-              {formatPrice(grandTotals.inGross)}
+              {formatSummaryPrice(grandTotals.inGross)}
             </div>
             <div className="text-xs font-medium text-slate-600 tabular-nums mt-1">
-              Commission Earned: <strong className="text-emerald-700">{formatPrice(grandTotals.inCommission)}</strong> ·{' '}
+              Commission Earned: <strong className="text-emerald-700">{formatSummaryPrice(grandTotals.inCommission)}</strong> ·{' '}
               {grandTotals.orderCount} Orders
             </div>
           </div>
@@ -952,11 +1122,11 @@ export function AdminFrontWithdrawalsLedger({
               Total OUT (Paid to Partners)
             </div>
             <div className="text-2xl font-extrabold text-slate-950 tabular-nums mt-1">
-              {formatPrice(grandTotals.outTotal)}
+              {formatSummaryPrice(grandTotals.outTotal)}
             </div>
             <div className="text-xs font-medium text-slate-600 tabular-nums mt-1">
-              Withdrawals Paid: <strong className="text-blue-700">{formatPrice(grandTotals.outWithdrawalsPaid)}</strong> · Direct:{' '}
-              {formatPrice(grandTotals.outDirectOrdersPaid)}
+              Withdrawals Paid: <strong className="text-blue-700">{formatSummaryPrice(grandTotals.outWithdrawalsPaid)}</strong> · Direct:{' '}
+              {formatSummaryPrice(grandTotals.outDirectOrdersPaid)}
             </div>
           </div>
 
@@ -965,7 +1135,7 @@ export function AdminFrontWithdrawalsLedger({
               Pending Withdrawals (Active Requests)
             </div>
             <div className="text-2xl font-extrabold text-amber-800 tabular-nums mt-1">
-              {formatPrice(grandTotals.pendingWithdrawAmount)}
+              {formatSummaryPrice(grandTotals.pendingWithdrawAmount)}
             </div>
             <div className="text-xs font-semibold text-amber-900 tabular-nums mt-1">
               {grandTotals.pendingWithdrawCount} pending withdrawal{grandTotals.pendingWithdrawCount === 1 ? '' : 's'} waiting
@@ -977,7 +1147,7 @@ export function AdminFrontWithdrawalsLedger({
               Pending Wallet &amp; Escrow Payable
             </div>
             <div className="text-2xl font-extrabold text-slate-950 tabular-nums mt-1">
-              {formatPrice(grandTotals.pendingEscrowPayable)}
+              {formatSummaryPrice(grandTotals.pendingEscrowPayable)}
             </div>
             <div className="text-xs font-medium text-slate-600 mt-1">
               Partner earnings held or ready for withdrawal
@@ -1022,7 +1192,7 @@ export function AdminFrontWithdrawalsLedger({
                         <div>
                           <div className="font-extrabold text-slate-950">{row.label}</div>
                           <div className="text-[11px] text-slate-500 tabular-nums">
-                            Online: {formatPrice(row.inOnline)} · Cash: {formatPrice(row.inCash)}
+                            Online: {formatSummaryPrice(row.inOnline)} · Cash: {formatSummaryPrice(row.inCash)}
                           </div>
                         </div>
                       </div>
@@ -1031,15 +1201,15 @@ export function AdminFrontWithdrawalsLedger({
                       {row.orderCount}
                     </td>
                     <td className="py-3 px-3 text-right tabular-nums">
-                      <div className="font-extrabold text-emerald-700">{formatPrice(row.inGross)}</div>
+                      <div className="font-extrabold text-emerald-700">{formatSummaryPrice(row.inGross)}</div>
                       <div className="text-[11px] font-semibold text-slate-600">
-                        Comm: {formatPrice(row.inCommission)}
+                        Comm: {formatSummaryPrice(row.inCommission)}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right tabular-nums">
-                      <div className="font-extrabold text-blue-700">{formatPrice(row.outTotal)}</div>
+                      <div className="font-extrabold text-blue-700">{formatSummaryPrice(row.outTotal)}</div>
                       <div className="text-[11px] font-semibold text-slate-600">
-                        WD Paid: {formatPrice(row.outWithdrawalsPaid)}
+                        WD Paid: {formatSummaryPrice(row.outWithdrawalsPaid)}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right tabular-nums">
@@ -1048,14 +1218,14 @@ export function AdminFrontWithdrawalsLedger({
                           row.pendingWithdrawAmount > 0 ? 'text-amber-700' : 'text-slate-500'
                         }`}
                       >
-                        {formatPrice(row.pendingWithdrawAmount)}
+                        {formatSummaryPrice(row.pendingWithdrawAmount)}
                       </div>
                       <div className="text-[11px] font-semibold text-slate-600">
                         {row.pendingWithdrawCount} pending req
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right font-bold text-slate-800 tabular-nums">
-                      {formatPrice(row.pendingEscrowPayable)}
+                      {formatSummaryPrice(row.pendingEscrowPayable)}
                     </td>
                     <td className="py-3 px-4 text-right">
                       <div className="inline-flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
@@ -1196,7 +1366,13 @@ export function AdminFrontWithdrawalsLedger({
                 Math.min(withdrawalPage, Math.max(1, Math.ceil(filteredWithdrawals.length / 20))) * 20
               )
               .map((wd) => {
-              const cfg = getCountryBankingConfig(wd.countryCode);
+              const wdMeta = resolveCountryMeta({
+                countryCode: wd.countryCode,
+                phone: wd.partnerContact,
+              });
+              const formattedContact = wd.partnerContact
+                ? formatPhoneWithCountryCode(wd.partnerContact, wdMeta.code)
+                : '';
               const isExpanded = expandedUid === wd.uid;
               const isPending = wd.status === 'Pending' || wd.status === 'Partially Paid';
               const isBusy = busyId === wd.uid;
@@ -1218,8 +1394,11 @@ export function AdminFrontWithdrawalsLedger({
                         <span className="font-mono font-extrabold text-slate-950">#{wd.rawId}</span>
                         <span className="font-bold text-blue-700">{wd.serviceLabel}</span>
                         <span className="text-slate-400">·</span>
-                        <span className="font-semibold text-slate-700">
-                          {cfg.flag} {cfg.countryCode} ({cfg.currencyCode})
+                        <span className="inline-flex items-center gap-1 font-semibold text-slate-800 bg-slate-100 px-1.5 py-0.5 rounded">
+                          <CountryFlagBadge code={wdMeta.code} flag={wdMeta.flag} name={wdMeta.name} size={14} />
+                          <span>
+                            {wdMeta.code} ({wdMeta.dialCode}) · {wdMeta.currency}
+                          </span>
                         </span>
                         <span className="text-slate-400">·</span>
                         <span className="text-slate-600">{wd.createdAtLabel}</span>
@@ -1229,11 +1408,39 @@ export function AdminFrontWithdrawalsLedger({
                         </span>
                       </div>
 
-                      <div className="text-sm font-extrabold text-slate-950">
-                        {wd.partnerName}
-                        <span className="text-xs font-medium text-slate-500 ml-2">
-                          ID: {wd.partnerId}
-                          {wd.partnerContact ? ` · ${wd.partnerContact}` : ''}
+                      <div className="text-sm font-extrabold text-slate-950 flex flex-wrap items-center gap-2">
+                        <span>{wd.partnerName}</span>
+                        {wd.partnerIdAccountNumber && (
+                          <span className="px-2 py-0.5 rounded bg-slate-900 text-amber-300 font-mono text-[10px] font-black">
+                            ID Account: {wd.partnerIdAccountNumber}
+                          </span>
+                        )}
+                        <span className="text-xs font-mono font-medium text-slate-500">
+                          Partner ID: {wd.partnerId}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
+                        <span className="inline-flex items-center gap-1 text-slate-800 font-semibold">
+                          <span className="text-slate-500">Name:</span>
+                          <strong className="text-slate-950">{wd.partnerName}</strong>
+                        </span>
+                        <span className="text-slate-300">|</span>
+                        <span className="inline-flex items-center gap-1 text-slate-800 font-semibold">
+                          <span className="text-slate-500">Mobile:</span>
+                          <strong className="font-mono text-slate-950">
+                            {(formattedContact && formattedContact !== '—' ? formattedContact : wd.partnerMobile) || '—'}
+                          </strong>
+                        </span>
+                        <span className="text-slate-300">|</span>
+                        <span className="inline-flex items-center gap-1 text-slate-800 font-semibold">
+                          <span className="text-slate-500">Gmail:</span>
+                          <strong className="text-slate-950">{wd.partnerEmail || '—'}</strong>
+                        </span>
+                        <span className="text-slate-300">|</span>
+                        <span className="inline-flex items-center gap-1 text-slate-800 font-semibold">
+                          <span className="text-slate-500">ID Card No:</span>
+                          <strong className="font-mono text-slate-950">{wd.partnerIdNumber || '—'}</strong>
                         </span>
                       </div>
 
@@ -1260,13 +1467,13 @@ export function AdminFrontWithdrawalsLedger({
                         <div>
                           <div className="text-[10px] font-bold uppercase text-slate-500">Requested</div>
                           <div className="font-extrabold text-slate-950">
-                            {formatPrice(wd.totalAmount)}
+                            {formatAmountForCountry(wd.totalAmount, wdMeta.currency)}
                           </div>
                         </div>
                         <div>
                           <div className="text-[10px] font-bold uppercase text-emerald-700">Paid Out</div>
                           <div className="font-extrabold text-emerald-700">
-                            {formatPrice(wd.paidAmount)}
+                            {formatAmountForCountry(wd.paidAmount, wdMeta.currency)}
                           </div>
                         </div>
                         <div>
@@ -1276,7 +1483,7 @@ export function AdminFrontWithdrawalsLedger({
                               wd.remainingAmount > 0 ? 'text-amber-800' : 'text-slate-500'
                             }`}
                           >
-                            {formatPrice(wd.remainingAmount)}
+                            {formatAmountForCountry(wd.remainingAmount, wdMeta.currency)}
                           </div>
                         </div>
                       </div>
@@ -1397,6 +1604,8 @@ export function AdminFrontWithdrawalsLedger({
                       isFullyPaid={wd.status === 'Paid'}
                       isPartiallyPaid={wd.status === 'Partially Paid'}
                       history={wd.history}
+                      countryCode={wdMeta.code}
+                      currencyCode={wdMeta.currency}
                     />
                   )}
                 </div>

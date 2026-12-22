@@ -346,7 +346,7 @@ export function buildAdminPartnerCompanyCommissionSummary(params: {
         finMatch?.commissionPct,
         'drive'
       );
-      const { label: date, ts } = formatCommissionOrderDate(undefined, r.createdAt);
+      const { label: date, ts } = formatCommissionOrderDate(r.createdAtIso, r.createdAt);
 
       rows.push({
         orderId: r.id,

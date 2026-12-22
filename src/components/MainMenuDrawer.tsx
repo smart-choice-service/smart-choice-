@@ -5,6 +5,9 @@ import type { ScreenId } from '../types';
 import { useCompanyWhatsApp } from '../utils/adminPanelStore';
 import { getAppTranslations } from '../utils/appTranslations';
 import { getCountryByCode, isRtlLanguage, tr } from '../utils/i18nAndCurrency';
+import { usePWAInstall } from '../utils/pwaInstallManager';
+import { translateUiText } from '../utils/uiPhraseDictionary';
+import { PWAInstallModal } from './PWAStatusBar';
 import { SmartImage } from './SharedWidgets';
 
 interface MainMenuButtonProps {
@@ -89,27 +92,35 @@ export const MainMenuDrawer: React.FC<{ onClose: () => void }> = ({ onClose }) =
     icon: string;
     roleHint?: 'customer' | 'driver';
     isAdmin?: boolean;
+    isManager?: boolean;
   }> = [
     {
       id: 'customer-home',
-      label: 'Customer Booking',
-      subtitle: 'Book Bike, Car, Pickup or Recovery',
+      label: translateUiText('Customer Booking', language),
+      subtitle: translateUiText('Book Bike, Car, Pickup or Recovery', language),
       icon: 'local_shipping',
       roleHint: 'customer',
     },
     {
       id: 'driver-home',
       label: tr('driverPortal', language),
-      subtitle: 'Accept Orders, Earnings & GPS Radar',
+      subtitle: translateUiText('Accept Orders, Earnings & GPS Radar', language),
       icon: 'drive_eta',
       roleHint: 'driver',
     },
     {
       id: 'admin',
-      label: 'Super Admin Portal',
-      subtitle: 'Mobile + PIN Control Center',
+      label: translateUiText('Super Admin Portal', language),
+      subtitle: translateUiText('Mobile + PIN Control Center', language),
       icon: 'admin_panel_settings',
       isAdmin: true,
+    },
+    {
+      id: 'admin',
+      label: translateUiText('Company Manager Portal', language),
+      subtitle: translateUiText('Sign in with Email & Password', language),
+      icon: 'manage_accounts',
+      isManager: true,
     },
   ];
 
@@ -122,8 +133,21 @@ export const MainMenuDrawer: React.FC<{ onClose: () => void }> = ({ onClose }) =
 
   const liveWa = useCompanyWhatsApp();
   const [waCopied, setWaCopied] = useState(false);
+  const { isInstallable, isInstalled, triggerNativeInstall } = usePWAInstall();
+  const [showInstallModal, setShowInstallModal] = useState(false);
   const displayWa = liveWa || companyContact.whatsapp;
   const cleanWa = displayWa.replace(/[^0-9]/g, '');
+
+  const handleInstallPhoneApp = async () => {
+    if (isInstallable) {
+      const outcome = await triggerNativeInstall();
+      if (outcome === 'accepted') {
+        onClose();
+        return;
+      }
+    }
+    setShowInstallModal(true);
+  };
 
   return (
     <div
@@ -186,24 +210,33 @@ export const MainMenuDrawer: React.FC<{ onClose: () => void }> = ({ onClose }) =
               </div>
             </div>
             <span className="text-[9px] font-bold uppercase px-2 py-0.5 rounded bg-navy text-white shrink-0">
-              {role}
+              {role === 'customer'
+                ? translateUiText('Customer', language)
+                : role === 'driver'
+                  ? translateUiText('Partner', language)
+                  : role}
             </span>
           </div>
 
           {/* Portals */}
           <div className="space-y-1.5">
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-1 block">
-              Portals &amp; Modes
+              {translateUiText('Portals & Modes', language)}
             </span>
             {portalItems
               .filter((item) => role !== 'customer' || item.roleHint === 'customer')
               .map((item) => {
-              const isActive = screen === item.id;
+              const isActive = !item.isManager && screen === item.id;
               return (
                 <button
-                  key={item.id}
+                  key={`${item.id}-${item.label}`}
                   type="button"
                   onClick={() => {
+                    if (item.isManager) {
+                      onClose();
+                      window.dispatchEvent(new CustomEvent('sc-open-manager-portal'));
+                      return;
+                    }
                     if (item.isAdmin) {
                       onClose();
                       if (role === 'admin') {
@@ -240,7 +273,7 @@ export const MainMenuDrawer: React.FC<{ onClose: () => void }> = ({ onClose }) =
           {/* App Screens */}
           <div className="space-y-1.5">
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-1 block">
-              Navigation
+              {translateUiText('Navigation', language)}
             </span>
             <div className="grid grid-cols-2 gap-1.5">
               {appSections.map((sec) => {
@@ -265,13 +298,33 @@ export const MainMenuDrawer: React.FC<{ onClose: () => void }> = ({ onClose }) =
               })}
             </div>
           </div>
+
+          {!isInstalled && (
+            <button
+              type="button"
+              onClick={handleInstallPhoneApp}
+              className="w-full p-2.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-white flex items-center gap-3 text-left shadow-xs cursor-pointer"
+            >
+              <div className="w-8 h-8 rounded-lg bg-amber-400/20 text-amber-300 flex items-center justify-center shrink-0">
+                <span className="material-symbols-outlined text-lg">install_mobile</span>
+              </div>
+              <div className="min-w-0 flex-1">
+                <strong className="font-headline text-xs font-bold block truncate text-amber-300">
+                  {translateUiText('Install Phone App', language)}
+                </strong>
+                <span className="text-[10px] text-slate-300 block truncate">
+                  {translateUiText('Open standalone without Chrome bar', language)}
+                </span>
+              </div>
+            </button>
+          )}
         </div>
 
         {/* Footer Support */}
         <div className="p-4 border-t border-slate-200 bg-slate-50 space-y-2 text-xs">
           <div className="flex items-center justify-between text-[10px] text-slate-500 font-bold">
-            <span>24/7 Dispatch Support</span>
-            <span className="text-emerald-600">Online</span>
+            <span>{translateUiText('24/7 Dispatch Support', language)}</span>
+            <span className="text-emerald-600">{translateUiText('Online', language)}</span>
           </div>
           <div className="flex items-center gap-1.5">
             <a
@@ -296,11 +349,12 @@ export const MainMenuDrawer: React.FC<{ onClose: () => void }> = ({ onClose }) =
               }}
               className="py-2 px-2.5 rounded-xl bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-900 font-bold text-xs cursor-pointer shrink-0"
             >
-              {waCopied ? 'Copied!' : 'Copy'}
+              {waCopied ? translateUiText('Copied!', language) : translateUiText('Copy', language)}
             </button>
           </div>
         </div>
       </aside>
+      <PWAInstallModal isOpen={showInstallModal} onClose={() => setShowInstallModal(false)} />
     </div>
   );
 };

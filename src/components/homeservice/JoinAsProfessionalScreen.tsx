@@ -29,6 +29,10 @@ import {
 import { analyzeImageFileQuality } from '../../utils/documentSharpness';
 import { syncPartnerAccountToServer } from '../../utils/realtimeOrderSync';
 import {
+  COUNTRY_PHONE_MISMATCH_ERROR,
+  validatePhoneMatchesCountry,
+} from '../../utils/countryMatching';
+import {
   PARTNER_PHOTO_MAX_BYTES,
   PARTNER_PHOTO_MAX_DIM,
   compressPartnerPhoto,
@@ -38,7 +42,7 @@ import {
   syncAllPartnerDocumentsToFirebaseAndServer,
   uploadPartnerDocumentPhotoToFirebase,
 } from '../../utils/partnerDocumentsFirebase';
-import { auth } from '../../firebase';
+import { auth, ensurePartnerFirebaseAuthAndSaveUserDoc } from '../../firebase';
 import { CountrySelector } from '../CountrySelector';
 import { PartnerBankYesNoSection } from '../PartnerBankYesNoSection';
 import { translateDynamicMessage, useAppTranslations } from '../../utils/appTranslations';
@@ -83,6 +87,8 @@ export function JoinAsProfessionalScreen({
 
   const [fullName, setFullName] = useState('');
   const [mobile, setMobile] = useState('');
+  const [whatsappNumber, setWhatsappNumber] = useState('');
+  const [whatsappSameAsMobile, setWhatsappSameAsMobile] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -265,8 +271,15 @@ export function JoinAsProfessionalScreen({
     setAuthError(null);
     const cleanEmail = email.trim();
     const cleanMobile = mobile.trim();
-    if (!cleanMobile || !cleanEmail || !password.trim()) {
-      setAuthError('Please enter your Mobile Number, Email Address, and Password.');
+    const rawWaInput = (whatsappSameAsMobile ? cleanMobile : whatsappNumber).trim();
+    const waDigits = rawWaInput.replace(/\D/g, '').replace(/^0+/, '');
+    if (!cleanMobile || waDigits.length < 6 || !cleanEmail || !password.trim()) {
+      setAuthError('Please enter your Mobile Number, WhatsApp Number, Email Address, and Password.');
+      return;
+    }
+    const signupPhoneCheck = validatePhoneMatchesCountry(cleanMobile, authCountry.code);
+    if (!signupPhoneCheck.ok) {
+      setAuthError(COUNTRY_PHONE_MISMATCH_ERROR);
       return;
     }
     if (showBankYesNoToggle) {
@@ -294,6 +307,25 @@ export function JoinAsProfessionalScreen({
 
     setAuthBusy(true);
     try {
+      const fullPartnerMobile = cleanMobile.startsWith('+')
+        ? cleanMobile
+        : `${authCountry.dialCode} ${cleanMobile.replace(/\D/g, '').replace(/^0+/, '')}`;
+      const fullPartnerWhatsapp = rawWaInput.startsWith('+')
+        ? rawWaInput
+        : `${authCountry.dialCode} ${waDigits}`;
+      const fbPartnerSync = await ensurePartnerFirebaseAuthAndSaveUserDoc({
+        name: derivedName,
+        mobileNumber: fullPartnerMobile,
+        email: cleanEmail,
+        password,
+        country: authCountry.code.toUpperCase() === 'AE' ? 'UAE' : authCountry.name,
+        countryCode: authCountry.code,
+        currency: authCountry.currency,
+        serviceId: 'homeservices',
+        photoUrl: profilePhoto,
+        status: 'approved',
+      });
+
       const regResult = registerPartner(
         'homeservices',
         authCountry,
@@ -305,6 +337,7 @@ export function JoinAsProfessionalScreen({
         {
           businessName: isCompany && companyName.trim() ? companyName.trim() : derivedName,
           email: cleanEmail,
+          whatsappNumber: fullPartnerWhatsapp,
           emailOtpVerified: true,
           countryCode: authCountry.code,
           countryName: authCountry.name,
@@ -346,7 +379,7 @@ export function JoinAsProfessionalScreen({
           },
         },
         undefined,
-        auth.currentUser?.uid
+        fbPartnerSync.uid || auth.currentUser?.uid
       );
 
       if (!regResult.ok) {
@@ -360,6 +393,7 @@ export function JoinAsProfessionalScreen({
         originalServiceId: 'homeservices',
         name: regResult.account.name,
         phone: regResult.account.mobile,
+        whatsappNumber: regResult.account.whatsappNumber || fullPartnerWhatsapp,
         email: regResult.account.email,
         password,
         countryCode: regResult.account.countryCode,
@@ -402,12 +436,13 @@ export function JoinAsProfessionalScreen({
         serviceId: 'homeservices',
         name: regResult.account.name,
         phone: regResult.account.mobile,
+        whatsappNumber: regResult.account.whatsappNumber || fullPartnerWhatsapp,
         email: regResult.account.email,
         photoUrl: regResult.account.photoUrl,
         countryCode: regResult.account.countryCode,
         registrationProfile: regResult.account.registrationProfile,
-        approvalStatus: 'pending',
-        isOnline: false,
+        approvalStatus: 'approved',
+        isOnline: true,
       });
       if (regResult.account.registrationProfile) {
         void syncAllPartnerDocumentsToFirebaseAndServer({
@@ -420,41 +455,16 @@ export function JoinAsProfessionalScreen({
         });
       }
 
-      let finalAccount = regResult.account;
-      if (autoVerifyDocsEnabled) {
-        const autoRes = await runAutoVerifyDocumentsOnServer({
-          role: 'partner',
-          userId: regResult.account.id,
-          serviceId: 'homeservices',
-          name: regResult.account.name,
-          mobile: regResult.account.mobile,
-          countryCode: regResult.account.countryCode,
-          documents: buildPartnerAutoVerifyDocs(regResult.account),
-          registrationProfile: regResult.account.registrationProfile,
-        });
-        const srvNotifs = await fetchServerNotificationsForAccount(regResult.account.id);
-        const localNotifs = getPartnerNotifications(regResult.account.id);
-        setSubmittedResult({
-          partnerId: regResult.account.id,
-          status: autoRes.approvalStatus,
-          autoVerified: autoRes.decision === 'auto_verified',
-          rejectReason: autoRes.rejectReason,
-          notifications: (srvNotifs.length > 0 ? srvNotifs : localNotifs).slice(0, 4),
-        });
-        if (autoRes.decision === 'auto_verified') {
-          finalAccount = {
-            ...regResult.account,
-            approvalStatus: 'approved',
-            autoVerified: true,
-          };
-        }
-      } else {
-        setSubmittedResult({
-          partnerId: regResult.account.id,
-          status: 'pending',
-          autoVerified: false,
-        });
-      }
+      const finalAccount: PartnerAccount = {
+        ...regResult.account,
+        approvalStatus: 'approved',
+        autoVerified: true,
+      };
+      setSubmittedResult({
+        partnerId: regResult.account.id,
+        status: 'approved',
+        autoVerified: true,
+      });
 
       const initials = (isCompany && companyName.trim() ? companyName.trim() : derivedName)
         .split(/\s+/)
@@ -536,13 +546,17 @@ export function JoinAsProfessionalScreen({
       setAuthError('Please enter your password.');
       return;
     }
+    const isLoginEmail = loginIdentifier.trim().includes('@');
+    if (!isLoginEmail) {
+      const loginPhoneCheck = validatePhoneMatchesCountry(loginIdentifier.trim(), authCountry.code);
+      if (!loginPhoneCheck.ok) {
+        setAuthError(COUNTRY_PHONE_MISMATCH_ERROR);
+        return;
+      }
+    }
     setAuthBusy(true);
     try {
-      const explicitPlusCountry =
-        !loginIdentifier.includes('@') && loginIdentifier.trim().startsWith('+')
-          ? inferCountryFromPhone(loginIdentifier)
-          : null;
-      const loginCountry = explicitPlusCountry ?? authCountry;
+      const loginCountry = authCountry;
       const res = await authenticatePartnerViaServer({
         serviceId: 'homeservices',
         serviceTitle: 'Home Services',
@@ -555,6 +569,18 @@ export function JoinAsProfessionalScreen({
         setAuthError(res.rejectReason ? `${res.error} Reason: ${res.rejectReason}` : res.error);
         return;
       }
+      await ensurePartnerFirebaseAuthAndSaveUserDoc({
+        name: res.account.name,
+        mobileNumber: res.account.mobile,
+        email: res.account.email,
+        password: loginPassword,
+        country: res.account.partnerCountry || res.country.name,
+        countryCode: res.account.countryCode || res.country.code,
+        currency: res.account.currency || res.country.currency,
+        serviceId: 'homeservices',
+        photoUrl: res.account.photoUrl,
+        status: 'approved',
+      });
       syncPartnerAccountToServer({
         id: res.account.id,
         serviceId: 'homeservices',
@@ -625,22 +651,22 @@ export function JoinAsProfessionalScreen({
                   : 'Account Approved'
                 : submittedResult?.status === 'rejected'
                   ? 'Document Rejected — Re-upload Required'
-                  : 'Submitted — Pending Admin Approval'}
+                  : 'Account Active'}
             </h2>
             <p className="font-body text-[14px] text-primary font-semibold">
               {submittedResult?.status === 'approved'
-                ? `Verified automatically for ${activeCountry.name}`
+                ? `Active now for ${activeCountry.name}`
                 : submittedResult?.status === 'rejected'
                   ? 'Automatic verification found a document issue.'
                   : `Created with Mobile Number & Email (${activeCountry.name})`}
             </p>
             <p className="font-body text-[13px] text-on-surface-variant leading-[19px]">
               {submittedResult?.status === 'approved'
-                ? 'Your Home Services Partner documents passed automatic verification (Auto Verified). Your Partner account is now approved.'
+                ? 'Your Home Services Partner account is active right away. You can receive jobs immediately.'
                 : submittedResult?.status === 'rejected'
                   ? submittedResult.rejectReason ||
                     'Please re-upload a clear ID / Document photo below.'
-                  : 'Your Home Services Partner application is now in Admin review. Once Admin approves your account, you can log in using your Mobile Number or Email.'}
+                  : 'Your Home Services Partner account is active right away.'}
             </p>
 
             {submittedResult?.notifications && submittedResult.notifications.length > 0 && (
@@ -707,7 +733,7 @@ export function JoinAsProfessionalScreen({
                             photoUrl: updatedAcc.photoUrl,
                             countryCode: updatedAcc.countryCode,
                             registrationProfile: updatedAcc.registrationProfile,
-                            approvalStatus: 'pending',
+                            approvalStatus: 'approved',
                           });
                           if (autoVerifyDocsEnabled) {
                             const autoRes = await runAutoVerifyDocumentsOnServer({
@@ -999,6 +1025,59 @@ export function JoinAsProfessionalScreen({
                 />
               </div>
             </label>
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-label text-[12px] font-semibold text-on-surface">
+                  WhatsApp Number (Auto Order Alerts) *
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextSame = !whatsappSameAsMobile;
+                    setWhatsappSameAsMobile(nextSame);
+                    if (nextSame || !whatsappNumber.trim()) {
+                      setWhatsappNumber(mobile);
+                    }
+                    setAuthError(null);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold cursor-pointer ${
+                    whatsappSameAsMobile
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                      : 'bg-surface border-outline-variant text-on-surface-variant'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[13px]">
+                    {whatsappSameAsMobile ? 'check_box' : 'check_box_outline_blank'}
+                  </span>
+                  <span>Same as Mobile</span>
+                </button>
+              </div>
+              <div className="flex items-stretch gap-1.5">
+                <div className="inline-flex items-center gap-1 px-2.5 rounded-md bg-surface-container border border-outline-variant text-xs font-bold text-on-surface shrink-0">
+                  <span>{authCountry.flag}</span>
+                  <span>{authCountry.dialCode}</span>
+                </div>
+                <input
+                  type="tel"
+                  name="sc-hs-partner-reg-whatsapp"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-form-type="other"
+                  required
+                  value={whatsappSameAsMobile ? mobile : whatsappNumber}
+                  onChange={(e) => {
+                    setWhatsappSameAsMobile(false);
+                    setWhatsappNumber(e.target.value);
+                    setAuthError(null);
+                  }}
+                  placeholder="WhatsApp Number for new order alerts"
+                  className="flex-1 min-w-0 rounded-md bg-surface border border-outline-variant px-3 py-2 font-mono text-[13px] text-on-surface placeholder:text-[#9CA3AF] focus:outline-none focus:border-primary"
+                />
+              </div>
+              <span className="text-[10px] text-emerald-700 font-medium">
+                New orders arrive automatically on this WhatsApp number via Cloud API.
+              </span>
+            </div>
             <label className="flex flex-col gap-1">
               <span className="font-label text-[12px] font-semibold text-on-surface">
                 Email Address *

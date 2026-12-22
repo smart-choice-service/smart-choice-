@@ -47,6 +47,7 @@ import {
   payPartnerUdhaar,
   useServiceFinance,
 } from '../utils/serviceFinanceStore';
+import { ensurePartnerFirebaseAuthAndSaveUserDoc } from '../firebase';
 
 export const WalletScreen: React.FC = () => {
   const {
@@ -258,6 +259,22 @@ export const WalletScreen: React.FC = () => {
     let localPartnerIdToRollback = '';
     try {
       if (partnerAuthTab === 'signup') {
+        const emailPrefix = partnerAuthEmail.trim().split('@')[0] || 'Partner';
+        const fullMobileForFb = partnerAuthPhone.trim().startsWith('+')
+          ? partnerAuthPhone.trim()
+          : `${activeCountryItem.dialCode} ${partnerAuthPhone.replace(/\D/g, '').replace(/^0+/, '')}`;
+        const fbPartnerSync = await ensurePartnerFirebaseAuthAndSaveUserDoc({
+          name: emailPrefix,
+          mobileNumber: fullMobileForFb,
+          email: partnerAuthEmail.trim(),
+          password: partnerAuthPassword,
+          country: activeCountryItem.code.toUpperCase() === 'AE' ? 'UAE' : activeCountryItem.name,
+          countryCode: activeCountryItem.code,
+          currency: activeCountryItem.currency,
+          serviceId: 'drive',
+          status: 'approved',
+        });
+
         const localReg = registerPartner(
           'drive',
           activeCountryItem,
@@ -281,11 +298,13 @@ export const WalletScreen: React.FC = () => {
             idBackPhoto: { url: '', filePath: '' },
             bankDetails: {
               bankName: '',
-              accountHolderName: partnerAuthEmail.trim().split('@')[0] || 'Partner',
+              accountHolderName: emailPrefix,
               accountNumber: '',
               iban: '',
             },
-          }
+          },
+          undefined,
+          fbPartnerSync.uid
         );
 
         if (!localReg.ok) {
@@ -343,15 +362,20 @@ export const WalletScreen: React.FC = () => {
         if (pendingReferralCode) {
           clearPendingReferralCode();
         }
-        const srvStatus = String(srvPartner?.approvalStatus || 'pending').toLowerCase();
-        setPartnerLoggedIn(srvStatus === 'approved');
+        const srvStatus = String(srvPartner?.approvalStatus || 'approved').toLowerCase();
+        const isAllowed =
+          srvStatus !== 'rejected' &&
+          srvStatus !== 'blocked' &&
+          srvStatus !== 'suspended' &&
+          srvStatus !== 'cancelled';
+        setPartnerLoggedIn(isAllowed);
         setPartnerAuthPassword('');
         showToast(
-          srvStatus === 'approved' ? 'Partner Account Active ✓' : 'Partner Account Pending Admin Approval',
+          isAllowed ? 'Partner Account Active ✓' : 'Partner Account Restricted',
           data.referralReward?.applied
-            ? `${srvPartner?.name || 'Partner'} registered! Bonus credited to ${data.referralReward.referrerName}. Waiting for Admin approval.`
-            : `Application submitted for ${localReg.account.mobile}. Waiting for Admin approval before activation.`,
-          srvStatus === 'approved' ? 'success' : 'info'
+            ? `${srvPartner?.name || 'Partner'} registered! Bonus credited to ${data.referralReward.referrerName}. Account is active now.`
+            : `Partner account active for ${localReg.account.mobile}. Welcome!`,
+          isAllowed ? 'success' : 'info'
         );
         return;
       }
@@ -376,6 +400,18 @@ export const WalletScreen: React.FC = () => {
         return;
       }
 
+      await ensurePartnerFirebaseAuthAndSaveUserDoc({
+        name: authRes.account.name,
+        mobileNumber: authRes.account.mobile,
+        email: authRes.account.email,
+        password: partnerAuthPassword,
+        country: authRes.account.partnerCountry || authRes.country.name,
+        countryCode: authRes.account.countryCode || authRes.country.code,
+        currency: authRes.account.currency || authRes.country.currency,
+        serviceId: authRes.account.serviceId || 'drive',
+        photoUrl: authRes.account.photoUrl,
+        status: 'approved',
+      });
       await refreshBootstrap();
       setActiveDriverId(authRes.account.id);
       setRole('driver');
@@ -2608,13 +2644,17 @@ export const WalletScreen: React.FC = () => {
                 <div className="bg-white/10 rounded-xl p-3 border border-white/10">
                   <span className="text-[10px] text-slate-300 block">{tr('walletBalance', language)}</span>
                   <strong className="font-headline font-extrabold text-lg text-white font-mono">
-                    {formatAmount(activeCustomer.walletBalance)}
+                    {balanceVisibility.showCustomerBalance
+                      ? formatAmount(activeCustomer.walletBalance)
+                      : 'Hidden'}
                   </strong>
                 </div>
                 <div className="bg-emerald-500/20 rounded-xl p-3 border border-emerald-400/30">
                   <span className="text-[10px] text-emerald-200 block">{tr('customerBonus', language)}</span>
                   <strong className="font-headline font-extrabold text-lg text-emerald-300 font-mono">
-                    {formatAmount(activeCustomer.bonusBalance)}
+                    {balanceVisibility.showCustomerBalance
+                      ? formatAmount(activeCustomer.bonusBalance)
+                      : 'Hidden'}
                   </strong>
                 </div>
               </div>
@@ -2622,7 +2662,9 @@ export const WalletScreen: React.FC = () => {
               <div className="bg-white/10 rounded-xl p-3 flex items-center justify-between border border-orange/40">
                 <span className="text-xs font-bold text-slate-200">{tr('totalWithdrawable', language)}</span>
                 <strong className="font-headline font-black text-xl text-orange font-mono">
-                  {formatAmount(custWithdrawable)}
+                  {balanceVisibility.showCustomerBalance
+                    ? formatAmount(custWithdrawable)
+                    : 'Hidden'}
                 </strong>
               </div>
 
@@ -3268,26 +3310,34 @@ export const WalletScreen: React.FC = () => {
                       driverUdhaarSummary.udhaarBalance > 0 ? 'text-red-300' : 'text-orange'
                     }`}
                   >
-                    {driverUdhaarSummary.udhaarBalance > 0
-                      ? `-${formatAmount(driverUdhaarSummary.udhaarBalance)}`
-                      : formatAmount(activeDriver.walletBalance)}
+                    {!balanceVisibility.showPartnerBalance
+                      ? 'Hidden'
+                      : driverUdhaarSummary.udhaarBalance > 0
+                        ? balanceVisibility.showCompanyBalance
+                          ? `-${formatAmount(driverUdhaarSummary.udhaarBalance)}`
+                          : 'Hidden'
+                        : formatAmount(activeDriver.walletBalance)}
                   </strong>
                 </div>
                 <div className="bg-white/10 rounded-xl p-2 border border-white/10">
                   <span className="text-[9px] text-slate-300 block">Today&apos;s Earning</span>
                   <strong className="font-mono font-extrabold text-sm text-emerald-300">
-                    {formatAmount(activeDriver.todayEarning)}
+                    {balanceVisibility.showPartnerBalance
+                      ? formatAmount(activeDriver.todayEarning)
+                      : 'Hidden'}
                   </strong>
                 </div>
                 <div className="bg-white/10 rounded-xl p-2 border border-white/10">
                   <span className="text-[9px] text-slate-300 block">This Week</span>
                   <strong className="font-mono font-extrabold text-sm text-white">
-                    {formatAmount(activeDriver.weekEarning)}
+                    {balanceVisibility.showPartnerBalance
+                      ? formatAmount(activeDriver.weekEarning)
+                      : 'Hidden'}
                   </strong>
                 </div>
               </div>
 
-              {driverUdhaarSummary.udhaarBalance > 0 && (
+              {balanceVisibility.showCompanyBalance && driverUdhaarSummary.udhaarBalance > 0 && (
                 <div className="rounded-xl bg-red-600/95 border-2 border-red-300 p-3 space-y-2 text-white">
                   <div className="flex items-center justify-between gap-2">
                     <div>

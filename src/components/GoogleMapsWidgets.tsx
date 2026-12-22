@@ -534,7 +534,7 @@ export const LiveRouteMap: React.FC<LiveRouteMapProps> = ({
   return (
     <div className="w-full rounded-2xl overflow-hidden border-2 border-slate-300 bg-white shadow-md">
       <div
-        className={`w-full ${heightClass} relative ${
+        className={`w-full ${heightClass} relative isolate z-0 ${
           pinSelectMode ? 'ring-2 ring-inset ring-orange' : ''
         }`}
       >
@@ -786,7 +786,7 @@ export const LocationPinCard: React.FC<{
         darkTheme ? 'border-slate-700 bg-slate-900' : 'border-slate-300 bg-white'
       }`}
     >
-      <div className={`w-full ${heightClass} relative`}>
+      <div className={`w-full ${heightClass} relative isolate z-0`}>
         <GoogleMapCanvas
           apiKey={apiKey}
           quotaExceeded={quotaExceeded}
@@ -1100,7 +1100,7 @@ export const MultiPinServiceMapCard: React.FC<{
         </a>
       </div>
 
-      <div className={`w-full ${heightClass} relative`}>
+      <div className={`w-full ${heightClass} relative isolate z-0`}>
         <GoogleMapCanvas
           apiKey={apiKey}
           quotaExceeded={quotaExceeded}

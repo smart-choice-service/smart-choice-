@@ -15,14 +15,17 @@ import {
   setPartnerOnlineStatus,
 } from '../../utils/partnerPortalStore';
 import {
+  buildPartnerIdAliasSet,
   doesPendingOrderMatchPartner,
   findLatestUnalertedPendingOrder,
   getPartnerCoordinatesForKmCheck,
   hasPartnerOrderBeenAlerted,
+  hydratePartnerRegistrationsFromServer,
   hydrateServiceOrdersFromServer,
   markPartnerOrderAlerted,
   resolveAssignedPartner,
   subscribeIncomingServiceOrders,
+  syncPartnerAccountToServer,
   upsertPartnerDirectoryToFirestore,
   useLiveFirestorePartners,
 } from '../../utils/realtimeOrderSync';
@@ -45,7 +48,11 @@ import {
   setOrderLiveTrackingStage,
   useServiceFinance,
 } from '../../utils/serviceFinanceStore';
-import { isSameCountry, normalizeCountryIso } from '../../utils/countryMatching';
+import {
+  extractCityFromText,
+  isSameCountry,
+  normalizeCountryIso,
+} from '../../utils/countryMatching';
 import {
   getHomeServiceCommissionPct,
   type OthersRequestRecord,
@@ -62,6 +69,7 @@ import {
   reconcileHomeServiceCustomerWallet,
 } from '../../utils/customerWalletLedger';
 import { AdminHomeServiceCommissionAndOthers } from '../admin/AdminHomeServiceCommissionAndOthers';
+import { AdminManageHomeServicesPage } from '../admin/AdminManageHomeServicesPage';
 import { PartnerAccountShell, type PartnerTabId } from '../PartnerAccountShell';
 import { PartnerPortalModal } from '../PartnerPortalModal';
 import { ApplicationsScreen } from './ApplicationsScreen';
@@ -433,6 +441,7 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
       return {
         ...base,
         role: 'Partner',
+        availability: 'Online',
         fullName: hsPartner.name || base.fullName,
         phone: hsPartner.mobile || base.phone,
         ...(hsPartner.photoUrl ? { photoUrl: hsPartner.photoUrl } : {}),
@@ -453,6 +462,7 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
     id: string;
     customerName: string;
     summary: string;
+    amount: number;
     partnerEarningAmount: number;
     acceptDeadlineIso?: string;
   } | null>(null);
@@ -464,11 +474,14 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
       session.activeRole === 'partner' ? session.partnersByService.homeservices : undefined;
     if (hsPartner) {
       setUserProfile((prev) =>
-        prev.role === 'Partner' && prev.fullName === (hsPartner.name || prev.fullName)
+        prev.role === 'Partner' &&
+        prev.fullName === (hsPartner.name || prev.fullName) &&
+        prev.availability === 'Online'
           ? prev
           : {
               ...prev,
               role: 'Partner',
+              availability: 'Online',
               fullName: hsPartner.name || prev.fullName,
               phone: hsPartner.mobile || prev.phone,
               ...(hsPartner.photoUrl ? { photoUrl: hsPartner.photoUrl } : {}),
@@ -575,6 +588,10 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
     const targetIso = (hsIso || selectedCountry.code || 'AE').toUpperCase();
     return `CTY-${targetIso}`;
   });
+  const activeCustomerCountry =
+    countries.find((c) => c.id === selectedCustomerCountryId) ??
+    countries[0] ??
+    INITIAL_COUNTRIES[0];
   useEffect(() => {
     const hsIso =
       session.activeRole === 'partner'
@@ -712,6 +729,7 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
           id: ord.id,
           customerName: ord.customerName || 'Customer',
           summary: ord.summary || 'Home Service Job',
+          amount: ord.amount,
           partnerEarningAmount: ord.partnerEarningAmount,
           acceptDeadlineIso: ord.acceptDeadlineIso || new Date(Date.now() + 30_000).toISOString(),
         });
@@ -732,7 +750,12 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
         'AE'
       );
       const hsAccount = hsPartner?.id
-        ? getPartnerAccounts().find((a) => a.id === hsPartner.id)
+        ? getPartnerAccounts().find(
+            (a) =>
+              a.id === hsPartner.id ||
+              a.partnerUid === hsPartner.id ||
+              a.aliases?.includes(hsPartner.id)
+          )
         : undefined;
       const hsSkills = hsAccount?.registrationProfile?.homeServiceDetails?.skills || [];
       const hsSpecialty =
@@ -753,6 +776,8 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
         notifyPartnerOfOrder(scopeKey, unalerted);
       }
     };
+
+    void hydratePartnerRegistrationsFromServer({ summary: true });
 
     if (userProfile.role === 'Partner' && isPartnerOnlineNow) {
       requestPartnerNotificationPermission();
@@ -775,21 +800,25 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
       const mappedStatus: BookingStatus =
         ord.bookingStatus === 'cancelled'
           ? 'Cancelled'
-          : ord.bookingStatus === 'completed' || ord.flowStageIndex >= 3
+          : ord.bookingStatus === 'completed' || (ord.flowStageIndex ?? 0) >= 5
             ? 'Completed'
-            : ord.flowStageIndex === 2
+            : ord.bookingStatus === 'in_progress' || (ord.flowStageIndex ?? 0) >= 2
               ? 'In Progress'
-              : ord.flowStageIndex === 1 || ord.bookingStatus === 'accepted'
+              : ord.bookingStatus === 'accepted' || (ord.flowStageIndex ?? 0) >= 1
                 ? 'Scheduled'
                 : 'Pending';
 
       const metaBooking = ev.meta?.homeBooking as BookingItem | undefined;
+      const cleanOrdPartnerName =
+        ord.partnerName && !/searching nearby/i.test(ord.partnerName)
+          ? ord.partnerName
+          : undefined;
       setBookings((prev) => {
         const idx = prev.findIndex((b) => b.id === ord.id);
         if (idx >= 0) {
           const cur = prev[idx];
-          const nextPartnerId = ord.partnerId ?? metaBooking?.partnerId ?? cur.partnerId;
-          const nextPartnerName = ord.partnerName ?? metaBooking?.partnerName ?? cur.partnerName;
+          const nextPartnerId = ord.partnerId || metaBooking?.partnerId || cur.partnerId;
+          const nextPartnerName = cleanOrdPartnerName || metaBooking?.partnerName || cur.partnerName;
           const nextOtp = ord.deliveryOtp || cur.deliveryOtp;
           const nextRejected = ord.rejectedPartnerIds ?? cur.rejectedPartnerIds;
           const nextDeadline = ord.acceptDeadlineIso ?? cur.acceptDeadlineIso;
@@ -878,8 +907,21 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
           'AE'
         );
         const hsAccount = hsPartner?.id
-          ? getPartnerAccounts().find((a) => a.id === hsPartner.id)
+          ? getPartnerAccounts().find(
+              (a) =>
+                a.id === hsPartner.id ||
+                a.partnerUid === hsPartner.id ||
+                a.aliases?.includes(hsPartner.id)
+            )
           : undefined;
+        const hsAliases = Array.from(
+          buildPartnerIdAliasSet(hsPartner?.id, [
+            auth.currentUser?.uid,
+            hsAccount?.id,
+            hsAccount?.partnerUid,
+            ...(hsAccount?.aliases || []),
+          ])
+        );
         const hsSkills = hsAccount?.registrationProfile?.homeServiceDetails?.skills || [];
         const hsSpecialty =
           (hsSkills.length > 0 ? hsSkills.join(', ') : '') ||
@@ -891,6 +933,7 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
             serviceIds: ['homeservices'],
             partnerCountryCode: partnerCountryIso,
             partnerId: hsPartner?.id,
+            partnerAliases: hsAliases,
             partnerSpecialty: hsSpecialty,
             partnerSkills: hsSkills,
             partnerCoords: hsCoords,
@@ -916,10 +959,17 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
   const syncedBookings = useMemo<BookingItem[]>(() => {
     const mapOrderToBookingStatus = (ord: ServiceFinanceOrderRecord): BookingStatus => {
       if (ord.bookingStatus === 'cancelled') return 'Cancelled';
-      if (ord.bookingStatus === 'completed' || ord.flowStageIndex >= 3) return 'Completed';
-      if (ord.flowStageIndex === 2) return 'In Progress';
-      if (ord.flowStageIndex === 1 || ord.bookingStatus === 'accepted') return 'Scheduled';
+      if (ord.bookingStatus === 'completed' || (ord.flowStageIndex ?? 0) >= 5) return 'Completed';
+      if (ord.bookingStatus === 'in_progress' || (ord.flowStageIndex ?? 0) >= 2) return 'In Progress';
+      if (ord.bookingStatus === 'accepted' || (ord.flowStageIndex ?? 0) >= 1) return 'Scheduled';
       return 'Pending';
+    };
+    const statusRank: Record<BookingStatus, number> = {
+      Pending: 0,
+      Scheduled: 1,
+      'In Progress': 2,
+      Completed: 3,
+      Cancelled: 4,
     };
 
     const finMap = new Map<string, ServiceFinanceOrderRecord>();
@@ -935,14 +985,18 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
       const fin = finMap.get(b.id);
       if (!fin) return b;
       const finStatus = mapOrderToBookingStatus(fin);
-      const resolved =
+      const resolved: BookingStatus =
         finStatus === 'Cancelled' || finStatus === 'Completed'
           ? finStatus
-          : finStatus !== 'Pending' && b.status === 'Pending'
+          : statusRank[finStatus] > statusRank[b.status]
             ? finStatus
             : b.status;
-      const nextPartnerId = fin.partnerId ?? b.partnerId;
-      const nextPartnerName = fin.partnerName ?? b.partnerName;
+      const cleanFinPartnerName =
+        fin.partnerName && !/searching nearby/i.test(fin.partnerName)
+          ? fin.partnerName
+          : undefined;
+      const nextPartnerId = fin.partnerId || b.partnerId;
+      const nextPartnerName = cleanFinPartnerName || b.partnerName;
       const nextOtp = fin.deliveryOtp || b.deliveryOtp;
       const nextIssuePhoto = b.issuePhotoUrl || fin.orderPhoto;
       const nextCustomerPhoto = b.customerPhoto || fin.customerPhoto;
@@ -1020,10 +1074,6 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
   const pendingOthersRequestsCount = homeConfig.othersRequests.filter(
     (r) => r.status === 'Pending' || r.status === 'Priced',
   ).length;
-  const activeCustomerCountry =
-    countries.find((c) => c.id === selectedCustomerCountryId) ??
-    countries[0] ??
-    INITIAL_COUNTRIES[0];
 
   const handleToggleAdStatus = (id: number) => {
     setAds((prev) => prev.map((ad) => (ad.id === id ? { ...ad, active: !ad.active } : ad)));
@@ -1104,7 +1154,10 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
     }
 
     if (status === 'In Progress' && targetBooking.status !== 'In Progress') {
-      setOrderLiveTrackingStage(bookingId, 3);
+      const existingRec = financeState.orders.find((o) => o.id === bookingId);
+      if (!existingRec || (existingRec.flowStageIndex ?? 0) < 2) {
+        setOrderLiveTrackingStage(bookingId, 2);
+      }
     }
 
     if (status === 'Cancelled' && targetBooking.status !== 'Cancelled') {
@@ -1125,15 +1178,10 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
       });
     }
 
-    // 2. Mandatory 4-digit OTP check & Finance settlement when completing a job
+    // 2. Finance settlement when completing a job (order OTP removed)
     if (status === 'Completed' && targetBooking.status !== 'Completed') {
       const existingRec = financeState.orders.find((o) => o.id === bookingId);
-      const expectedOtp = targetBooking.deliveryOtp || existingRec?.deliveryOtp || '4820';
-
-      if (otpCode !== undefined && otpCode.trim() !== expectedOtp) {
-        onOrderConfirmed?.(`Invalid 4-digit OTP. Ask customer for OTP (${expectedOtp}).`);
-        return false;
-      }
+      const expectedOtp = targetBooking.deliveryOtp || existingRec?.deliveryOtp || '';
 
       const serviceCommPct = getHomeServiceCommissionPct(targetBooking.service);
       if (!existingRec) {
@@ -1171,7 +1219,7 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
       });
 
       if (!flowRes.ok) {
-        onOrderConfirmed?.(flowRes.error || 'Enter valid Customer OTP to complete work.');
+        onOrderConfirmed?.(flowRes.error || 'Unable to complete job right now.');
         return false;
       }
 
@@ -1586,8 +1634,6 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
       address: payload.area,
       customerLat: payload.customerLat,
       customerLng: payload.customerLng,
-      preferredPartnerId: payload.partnerId ?? undefined,
-      preferredPartnerName: payload.partnerName ?? undefined,
       specialtyHint: payload.service,
     });
     if (!availability.matched) {
@@ -1603,58 +1649,29 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
     while (existingIds.has(newId)) {
       newId = `SC-${Math.floor(10000 + Math.random() * 89999)}`;
     }
-    const localPool = getPartnersForCountry(effectivePartners, activeCustomerCountry);
-    const onlinePool = localPool.filter((p) => p.availability === 'Online');
-    const matchedPartner =
-      (availability.partnerId ? onlinePool.find((p) => p.id === availability.partnerId) : undefined) ??
-      (payload.partnerId ? onlinePool.find((p) => p.id === payload.partnerId) : undefined) ??
-      onlinePool.find(
-        (p) =>
-          p.trade.toLowerCase().includes(payload.service.toLowerCase()) ||
-          payload.service.toLowerCase().includes(p.trade.split(' ')[0].toLowerCase()) ||
-          p.skills?.some((sk) => sk.toLowerCase().includes(payload.service.toLowerCase())),
-      ) ??
-      onlinePool[0] ??
-      null;
-
-    const resolvedLivePartner = resolveAssignedPartner({
-      serviceId: 'homeservices',
-      preferredPartnerId: availability.partnerId ?? payload.partnerId ?? matchedPartner?.id,
-      preferredPartnerName: availability.partnerName ?? payload.partnerName ?? matchedPartner?.name,
-      countryCode: availability.countryCode,
-      address: payload.area,
-      customerLat: payload.customerLat,
-      customerLng: payload.customerLng,
-      specialtyHint: payload.service,
-    });
-
     const generatedOtp = String(Math.floor(1000 + Math.random() * 9000));
     const resolvedCustomerPhoto =
       payload.customerPhoto ||
       session.customer?.photoUrl ||
       (userProfile.role === 'Customer' ? userProfile.photoUrl : undefined);
+    // Do NOT pre-assign a worker before acceptance — broadcast to all nearby available partners.
+    // First partner to Accept will be assigned via handleUpdateBookingStatus.
     const created: BookingItem = {
       ...payload,
       id: newId,
       customerPhoto: resolvedCustomerPhoto,
       countryIso: availability.countryCode,
       paymentMethod: payload.paymentMethod ?? preferredPayMethod,
-      partnerId: resolvedLivePartner.partnerId ?? availability.partnerId ?? matchedPartner?.id ?? null,
-      partnerName:
-        resolvedLivePartner.partnerName ??
-        availability.partnerName ??
-        payload.partnerName ??
-        (matchedPartner?.isCompany && matchedPartner.companyName
-          ? `${matchedPartner.companyName} (${matchedPartner.name})`
-          : matchedPartner?.name ?? null),
-      companyName: payload.companyName ?? matchedPartner?.companyName ?? null,
-      partnerPhone:
-        payload.partnerPhone ?? matchedPartner?.companyPhone ?? matchedPartner?.phone ?? null,
-      partnerPhoto: payload.partnerPhoto ?? matchedPartner?.avatarUrl ?? PARTNER_AVATARS.tariq,
+      partnerId: null,
+      partnerName: null,
+      companyName: null,
+      partnerPhone: null,
+      partnerPhoto: null,
       status: payload.status ?? 'Pending',
       deliveryOtp: payload.deliveryOtp || generatedOtp,
     };
 
+    const resolvedCustomerCity = extractCityFromText(created.area, availability.countryCode) || undefined;
     const financeRec = recordServiceOrderToFinanceLedger({
       id: newId,
       serviceId: 'homeservices',
@@ -1664,21 +1681,22 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
       customerPhone: created.customerPhone || session.customer?.mobile,
       customerPhoto: created.customerPhoto,
       customerAddress: created.area,
-      partnerId: created.partnerId ?? undefined,
-      partnerName: created.partnerName ?? 'Home Service Worker',
+      partnerId: undefined,
+      partnerName: undefined,
       summary: `${created.service} — ${created.subService || 'Service Visit'}`,
       orderPhoto: created.issuePhotoUrl,
       amount: created.amountAed,
       paymentMethod: created.paymentMethod || 'Card',
       countryCode: availability.countryCode,
       orderCountry: availability.orderCountry,
-      orderCity: resolvedLivePartner.partnerCity ?? availability.partnerCity,
+      orderCity: resolvedCustomerCity,
       date: created.scheduledDate,
       time: created.scheduledTime,
       commissionPctOverride: getHomeServiceCommissionPct(created.service),
       deliveryOtp: created.deliveryOtp,
       customerLat: payload.customerLat,
       customerLng: payload.customerLng,
+      hasExplicitLocation: Boolean(payload.hasUserPinnedLocation || resolvedCustomerCity),
       meta: { homeBooking: created },
     });
 
@@ -1768,10 +1786,10 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
     const homeRule = getServiceRule('homeservices');
     onOrderConfirmed(
       isCashPaymentMethod(created.paymentMethod)
-        ? `Home Service #${created.id} booked (Completion OTP: ${createdWithOtp.deliveryOtp}) · Total: ${created.amountAed} ${activeCustomerCountry.currency} (Cash On Visit)`
+        ? `Home Service #${created.id} booked · Total: ${created.amountAed} ${activeCustomerCountry.currency} (Cash On Visit)`
         : created.paymentMethod === 'wallet'
-          ? `Home Service #${created.id} booked (OTP: ${createdWithOtp.deliveryOtp}) · Deducted ${chargeAmountAed} ${activeCustomerCountry.currency} from Smart Choice Wallet`
-          : `Home Service #${created.id} booked (OTP: ${createdWithOtp.deliveryOtp}) · ${homeRule.advancePct}% Advance Paid (${financeRec.advancePaidAmount} ${activeCustomerCountry.currency}) via ${created.paymentMethod}`
+          ? `Home Service #${created.id} booked · Deducted ${chargeAmountAed} ${activeCustomerCountry.currency} from Smart Choice Wallet`
+          : `Home Service #${created.id} booked · ${homeRule.advancePct}% Advance Paid (${financeRec.advancePaidAmount} ${activeCustomerCountry.currency}) via ${created.paymentMethod}`
     );
 
     setCustomers((prev) => {
@@ -2092,6 +2110,20 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
       city: userProfile.serviceArea,
       area: userProfile.serviceArea,
       specialty: userProfile.trade,
+      isOnline: nextAvailability === 'Online',
+      approvalStatus: 'approved',
+    });
+    void syncPartnerAccountToServer({
+      id:
+        session.partnersByService.homeservices?.id ||
+        auth.currentUser?.uid ||
+        'partner-homeservices',
+      serviceId: 'homeservices',
+      name: userProfile.fullName,
+      mobile: userProfile.phone,
+      countryCode: activeCustomerCountry.isoCode,
+      city: userProfile.serviceArea,
+      address: userProfile.address,
       isOnline: nextAvailability === 'Online',
       approvalStatus: 'approved',
     });
@@ -2478,6 +2510,12 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
                 onToggleManagerCommissionAccess={handleToggleManagerCommissionAccess}
               />
             )}
+            {activeSection === 'manage-home-services' && (
+              <AdminManageHomeServicesPage
+                isAdmin={isAdminAuthenticated && portalMode === 'admin'}
+                onNotify={(msg) => onOrderConfirmed?.(msg)}
+              />
+            )}
             {(activeSection === 'hs-commission' || activeSection === 'others-requests') && (
               <AdminHomeServiceCommissionAndOthers
                 mode={activeSection === 'hs-commission' ? 'commission' : 'others'}
@@ -2760,7 +2798,7 @@ export function HomeServicesScreen({ session, onBack, onOrderConfirmed }: HomeSe
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-extrabold text-emerald-300 tabular-nums">
-              Your Earning: {formatPrice(incomingHomeAlert.partnerEarningAmount)}
+              Collect from Customer: {formatPrice(incomingHomeAlert.amount)}
             </span>
             <div className="flex items-center gap-1.5">
               <button

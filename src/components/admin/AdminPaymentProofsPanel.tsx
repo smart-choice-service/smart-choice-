@@ -1,5 +1,8 @@
 import { useMemo, useState } from 'react';
-import { useGlobalCurrency } from '../../context/CurrencyContext';
+import {
+  formatAmountForCountry,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import {
   deletePaymentProof,
   PaymentProofRecord,
@@ -7,6 +10,7 @@ import {
   updatePaymentProofStatus,
   usePaymentProofs,
 } from '../../utils/paymentProofStore';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 import { AdminPaginationBar } from './AdminPaginationBar';
 
 interface AdminPaymentProofsPanelProps {
@@ -18,7 +22,6 @@ export function AdminPaymentProofsPanel({
   onNotify,
   title = 'Customer Payment Screenshots & Photos (Company Proof Inbox)',
 }: AdminPaymentProofsPanelProps) {
-  const { formatPrice } = useGlobalCurrency();
   const proofs = usePaymentProofs();
 
   const [statusFilter, setStatusFilter] = useState<'ALL' | PaymentProofStatus>('ALL');
@@ -140,7 +143,12 @@ export function AdminPaymentProofsPanel({
               Math.min(proofPage, Math.max(1, Math.ceil(filteredProofs.length / PROOFS_PAGE_SIZE))) *
                 PROOFS_PAGE_SIZE
             )
-            .map((proof) => (
+            .map((proof) => {
+              const pMeta = resolveCountryMeta({
+                countryCode: proof.countryCode,
+                currency: proof.currencyCode,
+              });
+              return (
             <div
               key={proof.id}
               className={`rounded-xl border p-3 flex flex-col gap-2.5 ${
@@ -187,7 +195,9 @@ export function AdminPaymentProofsPanel({
                 <div className="flex items-center justify-between gap-2">
                   <strong className="text-slate-950 truncate">{proof.customerName}</strong>
                   <span className="font-mono font-black text-emerald-700 shrink-0">
-                    {proof.amount > 0 ? formatPrice(proof.amount) : proof.currencyCode}
+                    {proof.amount > 0
+                      ? formatAmountForCountry(proof.amount, pMeta.currency)
+                      : pMeta.currency}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
@@ -197,8 +207,11 @@ export function AdminPaymentProofsPanel({
                   <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900">
                     {proof.paymentMethod}
                   </span>
-                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
-                    {proof.countryCode}
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-800">
+                    <CountryFlagBadge code={pMeta.code} flag={pMeta.flag} name={pMeta.name} size={14} />
+                    <span>
+                      {pMeta.code} ({pMeta.dialCode}) · {pMeta.currency}
+                    </span>
                   </span>
                 </div>
                 {proof.referenceNote && (
@@ -240,7 +253,8 @@ export function AdminPaymentProofsPanel({
                 </button>
               </div>
             </div>
-          ))}
+              );
+            })}
         </div>
       )}
       <AdminPaginationBar
@@ -252,7 +266,12 @@ export function AdminPaymentProofsPanel({
       />
 
       {/* Full-Size Lightbox Modal */}
-      {lightboxProof && (
+      {lightboxProof && (() => {
+        const lbMeta = resolveCountryMeta({
+          countryCode: lightboxProof.countryCode,
+          currency: lightboxProof.currencyCode,
+        });
+        return (
         <div
           className="fixed inset-0 z-[200] bg-black/85 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => setLightboxProof(null)}
@@ -263,13 +282,18 @@ export function AdminPaymentProofsPanel({
           >
             <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50">
               <div className="min-w-0">
-                <div className="text-sm font-extrabold text-slate-950 truncate">
-                  {lightboxProof.customerName} · {lightboxProof.serviceLabel}
+                <div className="text-sm font-extrabold text-slate-950 truncate flex items-center gap-1.5">
+                  <CountryFlagBadge code={lbMeta.code} flag={lbMeta.flag} name={lbMeta.name} size={14} />
+                  <span>
+                    {lightboxProof.customerName} · {lightboxProof.serviceLabel}
+                  </span>
                 </div>
                 <div className="text-[11px] text-slate-600">
-                  #{lightboxProof.id} · {lightboxProof.paymentMethod} ·{' '}
-                  {lightboxProof.amount > 0 ? formatPrice(lightboxProof.amount) : lightboxProof.currencyCode} ·{' '}
-                  {lightboxProof.createdAt}
+                  #{lightboxProof.id} · {lbMeta.code} ({lbMeta.currency}) · {lightboxProof.paymentMethod} ·{' '}
+                  {lightboxProof.amount > 0
+                    ? formatAmountForCountry(lightboxProof.amount, lbMeta.currency)
+                    : lbMeta.currency}{' '}
+                  · {lightboxProof.createdAt}
                 </div>
               </div>
               <button
@@ -312,7 +336,8 @@ export function AdminPaymentProofsPanel({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </section>
   );
 }

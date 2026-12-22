@@ -384,7 +384,7 @@ export function PartnerMapPicker({
 
       {/* Interactive Google Map Pin */}
       <div className="rounded-xl overflow-hidden border border-[#E0E0E0] bg-[#FFFFFF]">
-        <div className="w-full h-48 relative">
+        <div className="w-full h-48 relative isolate z-0">
           <GoogleMapCanvas
             region={country?.code}
             center={pin}

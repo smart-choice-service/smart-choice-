@@ -10,7 +10,10 @@ import {
   updatePartnerPaymentSettings,
   updatePartnerShopProfile,
 } from '../utils/authStorage';
-import { syncPartnerAccountToServer } from '../utils/realtimeOrderSync';
+import {
+  isPendingOrderExpired,
+  syncPartnerAccountToServer,
+} from '../utils/realtimeOrderSync';
 import {
   extractPartnerVehicleType,
   isSameCountry,
@@ -31,6 +34,7 @@ import {
   getOrderPaymentBadgeType,
   getOrderPaymentClearLabel,
   getPartnerAverageRating,
+  getPartnerWalletSummary,
   SINGLE_ACTIVE_ORDER_LOCK_ERROR,
   UNIFIED_LIVE_TRACKING_STEPS,
   useServiceFinance,
@@ -45,6 +49,7 @@ import {
   silencePartnerOrderRing,
   stopPartnerOrderRingLoop,
 } from '../utils/notificationSound';
+import { syncPartnerScreenWakeLock } from '../utils/webPushClient';
 import {
   isBankYesNoEnabledForService,
   isGlobalBankAccount,
@@ -61,6 +66,8 @@ import {
   compressPartnerPhoto,
 } from '../utils/fastImageCompress';
 import { CompanyWhatsAppBadge } from './CompanyWhatsAppBadge';
+import { PartnerIdAccountCard } from './PartnerIdAccountCard';
+import { resolvePartnerIdAccountInfo } from '../utils/partnerIdAccount';
 import {
   BookingStatusFilterBar,
   type BookingStatusFilter,
@@ -80,6 +87,13 @@ import {
   ReferralQrScannerPanel,
 } from './ReferralQrScannerPanel';
 import { CompanyContactCard, RefundRequestModal, SmartImage } from './SharedWidgets';
+import { PartnerSettlement48hWarning } from './PartnerSettlement48hWarning';
+import { PartnerWhatsAppAlertCard } from './PartnerWhatsAppAlertCard';
+import {
+  computeSinglePartner48hDueSummary,
+  useSettlement48hState,
+} from '../utils/partnerSettlement48h';
+import { usePaymentProofs } from '../utils/paymentProofStore';
 
 interface SmartDrivePartnerShellProps {
   onBack: () => void;
@@ -122,6 +136,7 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
 
   const [activeTab, setActiveTab] = useState<PartnerTabId>('grab-order');
   const [orderFilter, setOrderFilter] = useState<BookingStatusFilter>('all');
+  const [driveHomeSearch, setDriveHomeSearch] = useState('');
   const [routePreviewOrderId, setRoutePreviewOrderId] = useState<string | null>(null);
   const [refundOpen, setRefundOpen] = useState(false);
 
@@ -140,6 +155,45 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
   const [selectedOrderIdForChat, setSelectedOrderIdForChat] = useState<string>(
     () => orders[0]?.id || 'SD-984210'
   );
+  const [sdChatThreadSelected, setSdChatThreadSelected] = useState<boolean>(false);
+  const sdReadStorageKey = `sc_sd_partner_chat_read_ts_v1_${(activeDriver.id || 'default').toLowerCase()}`;
+  const [sdReadMap, setSdReadMap] = useState<Record<string, number>>(() => {
+    try {
+      const raw = window.localStorage.getItem(sdReadStorageKey);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+    } catch {
+      return {};
+    }
+  });
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(sdReadStorageKey);
+      const parsed = raw ? JSON.parse(raw) : {};
+      setSdReadMap(parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {});
+    } catch {
+      setSdReadMap({});
+    }
+  }, [sdReadStorageKey]);
+  const markSdChatRead = (orderId: string, maxMsgMs?: number) => {
+    if (!orderId) return;
+    setSdReadMap((prev) => {
+      const nextTs = Math.max(prev[orderId] || 0, Date.now(), maxMsgMs || 0);
+      if (prev[orderId] === nextTs) return prev;
+      const next = { ...prev, [orderId]: nextTs };
+      try {
+        window.localStorage.setItem(sdReadStorageKey, JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+      return next;
+    });
+  };
+  useEffect(() => {
+    if (orders.length > 0 && !orders.some((o) => o.id === selectedOrderIdForChat)) {
+      setSelectedOrderIdForChat(orders[0].id);
+    }
+  }, [orders, selectedOrderIdForChat]);
   const [chatText, setChatText] = useState('');
   const chatPhotoRef = useRef<HTMLInputElement | null>(null);
   const [locSending, setLocSending] = useState(false);
@@ -160,20 +214,54 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
   const isRecordingRef = useRef(false);
   const ttsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const [partnerAccountTick, setPartnerAccountTick] = useState(0);
+  useEffect(() => {
+    const syncAcc = () => setPartnerAccountTick((t) => t + 1);
+    window.addEventListener('sc-partner-account-updated', syncAcc);
+    window.addEventListener('storage', syncAcc);
+    return () => {
+      window.removeEventListener('sc-partner-account-updated', syncAcc);
+      window.removeEventListener('storage', syncAcc);
+    };
+  }, []);
+
   // Profile edit states & strictly country-scoped cities
   const matchedPartnerAccount = useMemo(
+    () => getPartnerAccounts().find((a) => a.id === activeDriver.id) ?? null,
+    [activeDriver.id, partnerAccountTick]
+  );
+
+  const driverIdAccountInfo = useMemo(
     () =>
-      getPartnerAccounts().find(
-        (a) => a.id === activeDriver.id || a.serviceId === 'drive'
-      ) ?? null,
-    [activeDriver.id]
+      resolvePartnerIdAccountInfo({
+        partnerId: activeDriver.id,
+        idAccountNumber: matchedPartnerAccount?.idAccountNumber,
+        idNumber:
+          matchedPartnerAccount?.registrationProfile?.idNumber ||
+          matchedPartnerAccount?.vehicleDetails?.idNumber ||
+          matchedPartnerAccount?.registrationProfile?.driveDetails?.drivingLicenseNumber ||
+          '',
+        serviceId: matchedPartnerAccount?.serviceId || 'drive',
+        countryCode: matchedPartnerAccount?.countryCode || activeDriver.countryCode || countryCode,
+        partnerName: activeDriver.name,
+        mobile: matchedPartnerAccount?.mobile || activeDriver.phone || '',
+        email: matchedPartnerAccount?.email || activeDriver.email || '',
+        bankSummary:
+          matchedPartnerAccount?.registrationProfile?.bankDetails?.iban ||
+          matchedPartnerAccount?.registrationProfile?.bankDetails?.accountNumber
+            ? `${matchedPartnerAccount?.registrationProfile?.bankDetails?.bankName || 'Bank'} · ${
+                matchedPartnerAccount?.registrationProfile?.bankDetails?.iban ||
+                matchedPartnerAccount?.registrationProfile?.bankDetails?.accountNumber
+              }`
+            : undefined,
+      }),
+    [activeDriver, matchedPartnerAccount, countryCode]
   );
 
   const driverApprovalSnap = getPartnerApprovalSnapshot(matchedPartnerAccount?.id || activeDriver.id);
   const isDriverApprovalBlocked = Boolean(
     driverApprovalSnap && driverApprovalSnap.status !== 'approved'
   );
-  const effectiveDriverOnline = activeDriver.isOnline && !isDriverApprovalBlocked;
 
   const partnerCountry = useMemo(() => {
     const code = (
@@ -194,6 +282,10 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
 
   const matchedShopName =
     matchedPartnerAccount?.registrationProfile?.businessName || activeDriver.name || '';
+  const matchedShopAddress =
+    matchedPartnerAccount?.registrationProfile?.fullAddress ||
+    matchedPartnerAccount?.registrationProfile?.shopAddress ||
+    '';
 
   const resolvedSavedCity = useMemo(() => {
     const candidate = (
@@ -208,13 +300,18 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
   }, [matchedPartnerAccount?.registrationProfile?.city, activeDriver.city, partnerCountryCities]);
 
   const [profileBusinessName, setProfileBusinessName] = useState(matchedShopName);
+  const [profileAddress, setProfileAddress] = useState(matchedShopAddress);
   const [profileName, setProfileName] = useState(activeDriver.name || '');
   const [profilePhone, setProfilePhone] = useState(activeDriver.phone || '');
   const [profileEmail, setProfileEmail] = useState(activeDriver.email || '');
   const [profilePlate, setProfilePlate] = useState(activeDriver.plateNumber || '');
   const [profileCity, setProfileCity] = useState(resolvedSavedCity);
   const [profileSaving, setProfileSaving] = useState(false);
+  const profileDirtyRef = useRef(false);
+  const lastSyncedDriverIdRef = useRef(activeDriver.id);
   const [profileEditOpen, setProfileEditOpen] = useState(false);
+  const [confirmingOrderId, setConfirmingOrderId] = useState<string | null>(null);
+  const confirmingOrderRef = useRef<string | null>(null);
   const [couponsModalOpen, setCouponsModalOpen] = useState(false);
   const [copiedCouponId, setCopiedCouponId] = useState<string | null>(null);
   const [copiedCompanyBankId, setCopiedCompanyBankId] = useState<string | null>(null);
@@ -257,6 +354,37 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
   );
 
   const finance = useServiceFinance();
+  const settlement48hState = useSettlement48hState();
+  const paymentProofs = usePaymentProofs();
+  const driveFinanceSummary = useMemo(
+    () =>
+      getPartnerWalletSummary(finance, 'drive', {
+        partnerId: activeDriver.id,
+        partnerName: activeDriver.name,
+      }),
+    [finance, activeDriver.id, activeDriver.name]
+  );
+  const driverCompanyBalance = Math.max(
+    0,
+    Math.round(
+      Math.max(Number(activeDriver.companyDue || 0), driveFinanceSummary.udhaarBalance) * 100
+    ) / 100
+  );
+  const driverAutoDeducted = Math.max(
+    0,
+    Math.round(
+      Math.max(
+        Number(activeDriver.totalCompanyDeducted || 0),
+        driveFinanceSummary.totalAutoDeducted
+      ) * 100
+    ) / 100
+  );
+  const netDriveBalance = Math.max(
+    0,
+    Math.round(
+      (activeDriver.walletBalance + activeDriver.bonusBalance - driverCompanyBalance) * 100
+    ) / 100
+  );
 
   useEffect(() => {
     const cfg = getCountryBankingConfig(partnerCountry.code);
@@ -265,12 +393,20 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
   }, [partnerCountry.code]);
 
   useEffect(() => {
-    setProfileBusinessName(matchedShopName);
-    setProfileName(activeDriver.name || '');
-    setProfilePhone(activeDriver.phone || '');
-    setProfileEmail(activeDriver.email || '');
-    setProfilePlate(activeDriver.plateNumber || '');
-    setProfileCity(resolvedSavedCity);
+    const driverChanged = lastSyncedDriverIdRef.current !== activeDriver.id;
+    if (driverChanged) {
+      lastSyncedDriverIdRef.current = activeDriver.id;
+      profileDirtyRef.current = false;
+    }
+    if (!profileDirtyRef.current) {
+      setProfileBusinessName(matchedShopName);
+      setProfileAddress(matchedShopAddress);
+      setProfileName(activeDriver.name || '');
+      setProfilePhone(activeDriver.phone || '');
+      setProfileEmail(activeDriver.email || '');
+      setProfilePlate(activeDriver.plateNumber || '');
+      setProfileCity(resolvedSavedCity);
+    }
     const rp = matchedPartnerAccount?.registrationProfile;
     if (rp) {
       const resolvedHasBank =
@@ -299,6 +435,7 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
     activeDriver.email,
     activeDriver.plateNumber,
     matchedShopName,
+    matchedShopAddress,
     resolvedSavedCity,
     matchedPartnerAccount,
   ]);
@@ -316,6 +453,14 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
     return () => window.clearInterval(timer);
   }, [activeDriver.isOnline, activeDriver.id, liveGpsCoords, updateProfile]);
 
+  useEffect(() => {
+    const onOpenFromPush = () => {
+      setActiveTab('grab-order');
+    };
+    window.addEventListener('sc-open-partner-order-from-push', onOpenFromPush);
+    return () => window.removeEventListener('sc-open-partner-order-from-push', onOpenFromPush);
+  }, []);
+
   const activeVehicleType = normalizeVehicleTypeId(
     extractPartnerVehicleType(matchedPartnerAccount) ||
       activeDriver.vehicleType ||
@@ -328,19 +473,32 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
     masterConfig.vehiclePricing
   );
 
-  const pendingQueueOrders = useMemo(
-    () =>
-      orders.filter((o) => {
-        if (o.status !== 'pending') return false;
-        if (o.regionCode && !isSameCountry(o.regionCode, partnerCountry.code)) return false;
-        const orderRawVeh = o.vehicleType || o.vehicleLabel;
-        if (!orderRawVeh || !vehiclesStrictlyMatch(orderRawVeh, activeVehicleType, 'drive')) {
-          return false;
-        }
-        return !o.driverId || o.driverId === activeDriver.id;
-      }),
-    [orders, activeDriver.id, activeVehicleType, partnerCountry.code]
-  );
+  const pendingQueueOrders = useMemo(() => {
+    const nowMs = Date.now();
+    return orders.filter((o) => {
+      if (o.status !== 'pending') return false;
+      if (
+        isPendingOrderExpired(
+          {
+            status: o.status,
+            serviceId: 'drive',
+            acceptDeadlineIso: o.acceptDeadlineIso,
+            lastDispatchedAt: o.lastDispatchedAt,
+            createdAtIso: o.createdAt,
+          },
+          nowMs
+        )
+      ) {
+        return false;
+      }
+      if (o.regionCode && !isSameCountry(o.regionCode, partnerCountry.code)) return false;
+      const orderRawVeh = o.vehicleType || o.vehicleLabel;
+      if (!orderRawVeh || !vehiclesStrictlyMatch(orderRawVeh, activeVehicleType, 'drive')) {
+        return false;
+      }
+      return !o.driverId || o.driverId === activeDriver.id;
+    });
+  }, [orders, activeDriver.id, activeVehicleType, partnerCountry.code]);
 
   const driverOrders = useMemo(
     () =>
@@ -376,7 +534,69 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
     });
   }, [driverOrders, orderFilter]);
 
+  const driver48hSummary = useMemo(
+    () =>
+      computeSinglePartner48hDueSummary({
+        partnerId: matchedPartnerAccount?.id || activeDriver.id,
+        serviceId: 'drive',
+        partnerName: activeDriver.name,
+        shopName: matchedShopName || activeDriver.name,
+        mobile: activeDriver.phone || matchedPartnerAccount?.mobile,
+        whatsappNumber:
+          matchedPartnerAccount?.whatsappNumber ||
+          matchedPartnerAccount?.registrationProfile?.whatsappNumber ||
+          activeDriver.phone,
+        countryCode: partnerCountry.code,
+        currencyCode: partnerCountry.currency,
+        city: resolvedSavedCity || activeDriver.city,
+        approvalStatus:
+          driverApprovalSnap?.status || matchedPartnerAccount?.approvalStatus || 'approved',
+        rejectReason:
+          driverApprovalSnap?.rejectReason || matchedPartnerAccount?.rejectReason,
+        finance,
+        smartDriveOrders: driverOrders,
+        settlementState: settlement48hState,
+        paymentProofs,
+      }),
+    [
+      matchedPartnerAccount,
+      activeDriver.id,
+      activeDriver.name,
+      activeDriver.phone,
+      activeDriver.city,
+      matchedShopName,
+      partnerCountry.code,
+      partnerCountry.currency,
+      resolvedSavedCity,
+      driverApprovalSnap,
+      finance,
+      driverOrders,
+      settlement48hState,
+      paymentProofs,
+    ]
+  );
+
+  const effectiveDriverOnline =
+    activeDriver.isOnline && !isDriverApprovalBlocked && !driver48hSummary.isRestricted;
+
+  useEffect(() => {
+    syncPartnerScreenWakeLock(effectiveDriverOnline);
+    return () => {
+      syncPartnerScreenWakeLock(false);
+    };
+  }, [effectiveDriverOnline]);
+
   const handleToggleOnline = async () => {
+    if (driver48hSummary.isRestricted) {
+      showToast(
+        'Account Disabled / Blocked (48h Payment Due)',
+        driver48hSummary.restrictReason ||
+          'Please deposit pending company payment and upload your receipt to go Online.',
+        'error'
+      );
+      setActiveTab('bonus');
+      return;
+    }
     if (isDriverApprovalBlocked) {
       showToast(
         'Documents Submitted - Waiting for Admin Approval',
@@ -392,7 +612,11 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
         ? { currentLat: liveGpsCoords.lat, currentLng: liveGpsCoords.lng }
         : {}),
     });
-    if (nextOnline) requestLiveGps(false);
+    if (nextOnline) {
+      requestLiveGps(false);
+    } else {
+      syncPartnerScreenWakeLock(false);
+    }
     showToast(
       nextOnline ? 'Driver Online' : 'Driver Offline',
       nextOnline ? 'Ready to grab nearby Smart Drive orders.' : 'You will not receive new dispatches.',
@@ -422,6 +646,17 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
   }, [driverOrders, activeDriver.id, activeDriver.name, finance.orders]);
 
   const handleGrabOrder = async (ord: OrderRecord) => {
+    if (confirmingOrderRef.current === ord.id) return;
+    if (driver48hSummary.isRestricted) {
+      showToast(
+        'Account Disabled / Blocked (48h Payment Due)',
+        driver48hSummary.restrictReason ||
+          'Please deposit pending company payment and upload your receipt to take orders.',
+        'error'
+      );
+      setActiveTab('bonus');
+      return;
+    }
     if (isDriverApprovalBlocked) {
       showToast(
         'Documents Submitted - Waiting for Admin Approval',
@@ -442,22 +677,36 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
     silencePartnerOrderRing(ord.id);
     stopPartnerOrderRingLoop();
     dismissIncomingOrderAlert(ord.id);
-    const res = await updateOrder(ord.id, {
-      status: 'accepted',
-      driverId: activeDriver.id,
-      driverName: activeDriver.name,
-    });
-    if (res?.error) {
+    confirmingOrderRef.current = ord.id;
+    setConfirmingOrderId(ord.id);
+    try {
+      const res = await updateOrder(ord.id, {
+        status: 'accepted',
+        driverId: activeDriver.id,
+        driverName: activeDriver.name,
+      });
+      if (res?.error) {
+        showToast('Order Could Not Be Confirmed', res.error, 'error');
+        setActiveTab('order-list');
+        return;
+      }
+      setActiveOrderId(ord.id);
+      showToast(
+        `Order #${ord.id} Confirmed`,
+        `Collect from Customer: ${formatAmount(ord.totalAmount)}`,
+        'success'
+      );
       setActiveTab('order-list');
-      return;
+    } catch (err) {
+      showToast(
+        'Order Could Not Be Confirmed',
+        err instanceof Error && err.message ? err.message : 'Please try again.',
+        'error'
+      );
+    } finally {
+      confirmingOrderRef.current = null;
+      setConfirmingOrderId(null);
     }
-    setActiveOrderId(ord.id);
-    showToast(
-      `Order #${ord.id} Grabbed`,
-      `You Received ${formatAmount(ord.driverNet)} for this Order`,
-      'success'
-    );
-    setActiveTab('order-list');
   };
 
   const handleDeclineOrder = async (ord: OrderRecord) => {
@@ -551,7 +800,7 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
       orderId: ord.id,
       customerName: ord.customerName,
       serviceName: 'Smart Drive',
-      earningText: formatAmount(ord.driverNet),
+      earningText: formatAmount(ord.totalAmount),
       soundEnabled: driverSoundEnabled,
     });
     setPaymentModalState(null);
@@ -564,7 +813,7 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
     } else {
       showToast(
         `Delivered (${paymentType})`,
-        `You Received ${formatAmount(ord.driverNet)} for this Order`,
+        `Total Received: +${formatAmount(ord.totalAmount)} | Company Commission: -${formatAmount(ord.adminCommission)} | Your Net Earning: ${formatAmount(ord.driverNet)}`,
         'success'
       );
     }
@@ -604,23 +853,78 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
   const progressCount = activeDriver.tripBonusProgress ?? activeDriver.completedTrips ?? 0;
   const targetPct = Math.min(100, Math.round((progressCount / targetTrips) * 100));
 
+  const sdChatThreads = useMemo(() => {
+    return orders
+      .map((o) => {
+        const orderMsgs = chats.filter((c) => c.orderId === o.id);
+        let latestMsg = orderMsgs[0];
+        let latestMsgMs = latestMsg ? Date.parse(latestMsg.createdAt || '') || 0 : 0;
+        for (let i = 1; i < orderMsgs.length; i += 1) {
+          const ms = Date.parse(orderMsgs[i].createdAt || '') || 0;
+          if (ms >= latestMsgMs) {
+            latestMsg = orderMsgs[i];
+            latestMsgMs = ms;
+          }
+        }
+        const orderCreatedMs = Date.parse(o.createdAt || '') || 0;
+        const lastActivityMs = Math.max(latestMsgMs, orderCreatedMs);
+        const lastReadMs = sdReadMap[o.id] || 0;
+        let unreadCount = 0;
+        for (const m of orderMsgs) {
+          if (m.senderRole === 'driver') continue;
+          const ms = Date.parse(m.createdAt || '') || 0;
+          if (ms > lastReadMs || (lastReadMs === 0 && ms === 0)) {
+            unreadCount += 1;
+          }
+        }
+        return {
+          order: o,
+          latestMsg,
+          latestMsgMs,
+          lastActivityMs,
+          unreadCount,
+        };
+      })
+      .sort((a, b) => b.lastActivityMs - a.lastActivityMs);
+  }, [orders, chats, sdReadMap]);
+
+  const sdTotalUnreadChatCount = useMemo(
+    () => sdChatThreads.reduce((sum, t) => sum + t.unreadCount, 0),
+    [sdChatThreads]
+  );
+
   const orderChats = useMemo(
     () => chats.filter((c) => c.orderId === selectedOrderIdForChat),
     [chats, selectedOrderIdForChat]
   );
 
+  useEffect(() => {
+    if (activeTab !== 'messages' || !sdChatThreadSelected || !selectedOrderIdForChat) return;
+    let maxMs = 0;
+    for (const m of orderChats) {
+      const ms = Date.parse(m.createdAt || '') || 0;
+      if (ms > maxMs) maxMs = ms;
+    }
+    markSdChatRead(selectedOrderIdForChat, maxMs);
+  }, [activeTab, sdChatThreadSelected, selectedOrderIdForChat, orderChats.length]);
+
   const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
     const clean = chatText.trim();
     if (!clean) return;
-    await sendChatMessage({
+    const saved = await sendChatMessage({
       orderId: selectedOrderIdForChat,
       senderRole: 'driver',
       senderName: activeDriver.name,
       msgType: 'text',
       text: clean,
     });
-    setChatText('');
+    if (saved) {
+      setChatText('');
+      markSdChatRead(selectedOrderIdForChat, Date.now());
+    } else {
+      showToast('Message Failed', 'Could not send message. Please check your connection.', 'error');
+    }
   };
 
   const handleSendChatPhoto = (file?: File) => {
@@ -628,7 +932,7 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
     const reader = new FileReader();
     reader.onload = async () => {
       if (typeof reader.result !== 'string') return;
-      await sendChatMessage({
+      const saved = await sendChatMessage({
         orderId: selectedOrderIdForChat,
         senderRole: 'driver',
         senderName: activeDriver.name,
@@ -636,6 +940,9 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
         text: 'Driver Photo Update',
         mediaData: reader.result,
       });
+      if (!saved) {
+        showToast('Photo Failed', 'Could not send photo. Please try again.', 'error');
+      }
     };
     reader.readAsDataURL(file);
   };
@@ -714,7 +1021,7 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
   };
 
   const dispatchDriveVoiceMessage = async (audioUrl: string, durationSec: number) => {
-    await sendChatMessage({
+    const saved = await sendChatMessage({
       orderId: selectedOrderIdForChat,
       senderRole: 'driver',
       senderName: activeDriver.name,
@@ -723,6 +1030,9 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
       mediaData: audioUrl,
       durationSec,
     });
+    if (!saved) {
+      showToast('Voice Failed', 'Could not send voice message. Please try again.', 'error');
+    }
   };
 
   const handleStartVoice = async () => {
@@ -879,7 +1189,7 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
 
     const sendCoords = async (lat: number, lng: number) => {
       try {
-        await sendChatMessage({
+        const saved = await sendChatMessage({
           orderId: selectedOrderIdForChat,
           senderRole: 'driver',
           senderName: activeDriver.name,
@@ -889,6 +1199,9 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
           lng,
           address: `${activeDriver.name} Live Location`,
         });
+        if (!saved) {
+          showToast('Location Failed', 'Could not share location pin. Please try again.', 'error');
+        }
       } finally {
         setLocSending(false);
       }
@@ -972,6 +1285,7 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
     setProfileSaving(true);
     try {
       const nextDisplayName = profileBusinessName.trim() || profileName.trim() || activeDriver.name;
+      const nextAddr = profileAddress.trim();
       const validCity =
         partnerCountryCities.find((c) => c.name === profileCity)?.name ||
         partnerCountryCities[0]?.name ||
@@ -985,11 +1299,31 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
         city: validCity,
         countryCode: partnerCountry.code,
       });
-      updatePartnerShopProfile(activeDriver.id, 'drive', {
+      const updatedAcc = updatePartnerShopProfile(matchedPartnerAccount?.id || activeDriver.id, 'drive', {
         businessName: nextDisplayName,
+        fullAddress: nextAddr,
         city: validCity,
       });
-      showToast('Profile Saved', `Shop / Fleet & city (${validCity}) updated.`, 'success');
+      if (updatedAcc) {
+        syncPartnerAccountToServer({
+          id: updatedAcc.id,
+          serviceId: updatedAcc.serviceId,
+          name: nextDisplayName,
+          phone: updatedAcc.mobile,
+          email: updatedAcc.email,
+          countryCode: updatedAcc.countryCode,
+          city: validCity,
+          address: nextAddr,
+          registrationProfile: updatedAcc.registrationProfile,
+          approvalStatus: updatedAcc.approvalStatus || 'approved',
+          isOnline: activeDriver.isOnline,
+        });
+      }
+      profileDirtyRef.current = false;
+      setProfileBusinessName(nextDisplayName);
+      setProfileAddress(nextAddr);
+      setProfileCity(validCity);
+      showToast('Profile Saved', `Shop / Fleet name, address & city (${validCity}) updated.`, 'success');
     } finally {
       setProfileSaving(false);
     }
@@ -1070,6 +1404,9 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                 {activeDriver.name} · {activeVehicleSpec.shortName} · {partnerCountry.flag}{' '}
                 {partnerCountry.currency}
               </p>
+              <p className="text-[10px] font-mono text-slate-600 truncate">
+                ID Account: {driverIdAccountInfo.idAccountNumber} · Partner ID: {activeDriver.id}
+              </p>
             </div>
           </div>
 
@@ -1096,13 +1433,32 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
               <span className="material-symbols-outlined text-[15px]">
                 {effectiveDriverOnline ? 'wifi_tethering' : 'wifi_tethering_off'}
               </span>
-              <span>{effectiveDriverOnline ? 'Online' : 'Offline'}</span>
+              <span>
+                {driver48hSummary.isRestricted
+                  ? 'Disabled'
+                  : effectiveDriverOnline
+                    ? 'Online'
+                    : 'Offline'}
+              </span>
             </button>
           </div>
         </div>
       </header>
 
-      {isDriverApprovalBlocked && (
+      <PartnerSettlement48hWarning
+        summary={driver48hSummary}
+        theme="light"
+        formatMoney={formatAmount}
+        onOpenDeposit={() => setActiveTab('bonus')}
+        onSignOut={() => {
+          void logoutPartner();
+          clearAuthSession();
+          onBack();
+        }}
+        onToast={(msg) => showToast('Company Settlement', msg, 'info')}
+      />
+
+      {isDriverApprovalBlocked && !driver48hSummary.isRestricted && (
         <div className="w-full max-w-4xl mx-auto px-3 sm:px-4 pt-3">
           <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 text-xs font-bold text-amber-950 flex items-center gap-2">
             <span className="material-symbols-outlined text-[16px] text-amber-700">verified_user</span>
@@ -1117,8 +1473,106 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
         {/* ==================== 1. GRAB ORDER ==================== */}
         {activeTab === 'grab-order' && (
           <section className="space-y-4" aria-label="Grab Order">
+            {/* Compact Partner Home Search Bar */}
+            <div className="relative">
+              <div className="flex items-center gap-2 rounded-xl bg-white border border-slate-200 focus-within:border-orange-500 shadow-xs px-3 h-10">
+                <span className="material-symbols-outlined text-[18px] text-slate-400 shrink-0">
+                  search
+                </span>
+                <input
+                  type="search"
+                  value={driveHomeSearch}
+                  onChange={(e) => setDriveHomeSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setDriveHomeSearch('');
+                  }}
+                  placeholder="Search rides, pickup, dropoff, or vehicle..."
+                  className="flex-1 min-w-0 bg-transparent text-xs font-medium text-slate-900 placeholder:text-slate-400 outline-none"
+                />
+                {driveHomeSearch.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setDriveHomeSearch('')}
+                    aria-label="Clear search"
+                    className="w-6 h-6 rounded-full hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">close</span>
+                  </button>
+                )}
+              </div>
+
+              {driveHomeSearch.trim().length > 0 && (() => {
+                const q = driveHomeSearch.trim().toLowerCase();
+                const matchedOrders = driverOrders
+                  .filter((o) =>
+                    `${o.id} ${o.customerName} ${o.pickup} ${o.dropoff} ${o.vehicleLabel}`
+                      .toLowerCase()
+                      .includes(q)
+                  )
+                  .slice(0, 6);
+                const matchesVehicle = activeVehicleSpec.shortName.toLowerCase().includes(q);
+                return (
+                  <div className="mt-1.5 rounded-xl bg-white border border-slate-200 shadow-lg overflow-hidden max-h-64 overflow-y-auto divide-y divide-slate-100">
+                    {matchedOrders.length === 0 && !matchesVehicle ? (
+                      <div className="px-3 py-3 text-center text-xs text-slate-500">
+                        No rides or vehicle items match &ldquo;{driveHomeSearch.trim()}&rdquo;
+                      </div>
+                    ) : (
+                      <>
+                        {matchesVehicle && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDriveHomeSearch('');
+                              setActiveTab('profile');
+                            }}
+                            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-50 cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-extrabold shrink-0">
+                                Vehicle
+                              </span>
+                              <span className="text-xs font-extrabold text-slate-900 truncate">
+                                {activeVehicleSpec.shortName}
+                              </span>
+                            </div>
+                            <span className="text-xs font-black text-emerald-700 tabular-nums shrink-0">
+                              {formatAmount(activeVehicleSpec.perKmAed)}/km
+                            </span>
+                          </button>
+                        )}
+                        {matchedOrders.map((ord) => (
+                          <button
+                            key={`dh-${ord.id}`}
+                            type="button"
+                            onClick={() => {
+                              setDriveHomeSearch('');
+                              if (ord.status !== 'pending') setActiveTab('order-list');
+                            }}
+                            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-50 cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-extrabold text-slate-900 truncate">
+                                #{ord.id} · {ord.customerName}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">
+                                {ord.pickup} → {ord.dropoff}
+                              </div>
+                            </div>
+                            <span className="text-xs font-black text-orange-600 tabular-nums shrink-0">
+                              {formatAmount(ord.totalAmount)}
+                            </span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+
             {/* Quick Fleet Stats */}
-            <div className="rounded-2xl bg-white border border-slate-200 p-4 grid grid-cols-3 gap-3">
+            <div className="rounded-2xl bg-white border border-slate-200 p-4 grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
                 <div className="text-[11px] font-semibold text-slate-500">Pending Queue</div>
                 <div className="text-lg sm:text-xl font-extrabold tabular-nums mt-0.5">
@@ -1128,8 +1582,37 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
               <div>
                 <div className="text-[11px] font-semibold text-slate-500">Today Net</div>
                 <div className="text-lg sm:text-xl font-extrabold text-emerald-600 tabular-nums mt-0.5">
-                  {formatAmount(activeDriver.todayEarning)}
+                  {balanceVisibility.showPartnerBalance
+                    ? formatAmount(activeDriver.todayEarning)
+                    : 'Hidden'}
                 </div>
+              </div>
+              <div>
+                <div className="text-[11px] font-semibold text-slate-500">Company Balance</div>
+                <div
+                  className={`text-lg sm:text-xl font-extrabold tabular-nums mt-0.5 ${
+                    !balanceVisibility.showCompanyBalance
+                      ? 'text-slate-500'
+                      : driverCompanyBalance > 0
+                        ? 'text-rose-600'
+                        : 'text-emerald-600'
+                  }`}
+                >
+                  {!balanceVisibility.showCompanyBalance
+                    ? 'Hidden'
+                    : driverCompanyBalance > 0
+                      ? `-${formatAmount(driverCompanyBalance)}`
+                      : 'Clear'}
+                </div>
+                {balanceVisibility.showCompanyBalance && (
+                  <div className="text-[10px] font-semibold text-slate-500">
+                    {driverCompanyBalance > 0
+                      ? 'Auto-Cut from rides'
+                      : driverAutoDeducted > 0
+                        ? `Auto-Cut: ${formatAmount(driverAutoDeducted)}`
+                        : 'Auto-Cut Active'}
+                  </div>
+                )}
               </div>
               <div>
                 <div className="text-[11px] font-semibold text-slate-500">Active Vehicle</div>
@@ -1256,9 +1739,9 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                         </p>
                       </div>
                       <div className="text-right shrink-0">
-                        <div className="text-xs font-semibold text-emerald-600">Amount Received</div>
+                        <div className="text-xs font-semibold text-emerald-600">Collect from Customer</div>
                         <div className="text-lg font-extrabold text-emerald-600 tabular-nums">
-                          {formatAmount(ord.driverNet)}
+                          {formatAmount(ord.totalAmount)}
                         </div>
                       </div>
                     </div>
@@ -1275,10 +1758,10 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                     <div className="flex items-center gap-2.5">
                       <button
                         type="button"
-                        disabled={Boolean(activeIncompleteOrder)}
+                        disabled={Boolean(activeIncompleteOrder) || confirmingOrderId === ord.id}
                         onClick={() => void handleGrabOrder(ord)}
                         className={`flex-1 min-h-[44px] rounded-xl text-xs sm:text-sm font-extrabold flex items-center justify-center gap-1.5 ${
-                          activeIncompleteOrder
+                          activeIncompleteOrder || confirmingOrderId === ord.id
                             ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
                             : 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
                         }`}
@@ -1289,7 +1772,9 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                         <span>
                           {activeIncompleteOrder
                             ? 'Complete Active Order First'
-                            : `Grab Order (${remSec}s)`}
+                            : confirmingOrderId === ord.id
+                              ? 'Confirming...'
+                              : `Confirm Order (${remSec}s)`}
                         </span>
                       </button>
                       <button
@@ -1389,13 +1874,28 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                           </p>
                         </div>
                         <div className="text-right shrink-0 tabular-nums">
-                          <div className="text-[10px] font-bold text-emerald-700">Amount Received</div>
-                          <div className="text-sm font-extrabold text-emerald-600">
-                            {formatAmount(ord.driverNet)}
-                          </div>
-                          <div className="text-[10px] font-semibold text-emerald-700">
-                            You Received {formatAmount(ord.driverNet)} for this Order
-                          </div>
+                          {ord.status === 'completed' ? (
+                            <div className="text-[11px] font-bold space-y-0.5">
+                              <div className="text-emerald-700">
+                                Total Received: + {formatAmount(ord.totalAmount)}
+                              </div>
+                              <div className="text-rose-600">
+                                Company Commission: - {formatAmount(ord.adminCommission)}
+                              </div>
+                              <div className="text-xs font-extrabold text-emerald-950 bg-emerald-100 px-2 py-0.5 rounded-md inline-block">
+                                Your Net Earning: {formatAmount(ord.driverNet)}
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="text-[10px] font-bold text-emerald-700">
+                                Collect from Customer
+                              </div>
+                              <div className="text-sm font-extrabold text-emerald-600">
+                                {formatAmount(ord.totalAmount)}
+                              </div>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -1442,15 +1942,19 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                         {ord.status === 'pending' && (
                           <button
                             type="button"
-                            disabled={Boolean(activeIncompleteOrder)}
+                            disabled={Boolean(activeIncompleteOrder) || confirmingOrderId === ord.id}
                             onClick={() => void handleGrabOrder(ord)}
                             className={`min-h-[40px] px-4 rounded-xl text-xs font-extrabold ${
-                              activeIncompleteOrder
+                              activeIncompleteOrder || confirmingOrderId === ord.id
                                 ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
                                 : 'bg-emerald-600 text-white cursor-pointer'
                             }`}
                           >
-                            {activeIncompleteOrder ? 'Complete Active Order First' : 'Grab Order'}
+                            {activeIncompleteOrder
+                              ? 'Complete Active Order First'
+                              : confirmingOrderId === ord.id
+                                ? 'Confirming...'
+                                : 'Confirm Order'}
                           </button>
                         )}
 
@@ -1541,55 +2045,201 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
         )}
 
         {/* ==================== 3. BONUS ==================== */}
-        {activeTab === 'bonus' && (
+        {activeTab === 'bonus' && (() => {
+          const completedDriverOrders = driverOrders.filter((o) => o.status === 'completed');
+          const completedDriverNetSum =
+            Math.round(
+              completedDriverOrders.reduce(
+                (sum, o) => sum + Math.max(0, Number(o.driverNet ?? o.totalAmount - o.adminCommission)),
+                0
+              ) * 100
+            ) / 100;
+          const baseDriverEarning =
+            completedDriverOrders.length > 0
+              ? Math.max(
+                  0,
+                  Math.round(
+                    (completedDriverNetSum +
+                      Number(activeDriver.bonusBalance || 0) -
+                      driveFinanceSummary.withdrawnPending -
+                      driveFinanceSummary.withdrawnPaid) *
+                      100
+                  ) / 100
+                )
+              : netDriveBalance;
+          const topCompanySharePending = driverCompanyBalance;
+          const topYourEarning = Math.max(netDriveBalance, baseDriverEarning);
+          const topTotalBalance =
+            Math.round((topYourEarning + topCompanySharePending) * 100) / 100;
+          return (
           <section className="space-y-4" aria-label="Driver Bonus and Earnings">
-            {(() => {
-              const combinedDriveBalance = Math.max(
-                0,
-                Math.round((activeDriver.walletBalance + activeDriver.bonusBalance) * 100) / 100
-              );
-              return (
-                <div className="rounded-2xl bg-slate-900 text-white p-5 space-y-4">
+            <PartnerIdAccountCard
+              account={driverIdAccountInfo}
+              walletBalanceLabel={
+                balanceVisibility.showPartnerBalance ? formatAmount(topYourEarning) : undefined
+              }
+              pendingDueLabel={
+                balanceVisibility.showCompanyBalance
+                  ? formatAmount(topCompanySharePending)
+                  : undefined
+              }
+              approvalStatusLabel={matchedPartnerAccount?.approvalStatus || 'active'}
+              onNotify={(msg) => showToast('Partner ID Account', msg, 'info')}
+            />
+            <div className="rounded-2xl bg-slate-900 text-white p-5 space-y-4">
+              {(balanceVisibility.showPartnerBalance || balanceVisibility.showCompanyBalance) && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   {balanceVisibility.showPartnerBalance && (
-                    <div className="text-2xl sm:text-3xl font-extrabold tabular-nums">
-                      Your Balance: {formatAmount(combinedDriveBalance)}
+                    <div className="rounded-xl bg-white/10 border border-white/15 p-3.5">
+                      <div className="text-xs font-bold text-slate-300">Total Balance:</div>
+                      <div className="text-xl sm:text-2xl font-extrabold text-white tabular-nums mt-0.5">
+                        {formatAmount(topTotalBalance)}
+                      </div>
                     </div>
                   )}
-
-                  <div className="grid grid-cols-2 gap-2 pt-3 border-t border-white/10 text-xs">
-                    <div>
-                      <div className="text-slate-400">Today</div>
-                      <div className="font-bold tabular-nums mt-0.5">
-                        {formatAmount(activeDriver.todayEarning)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-slate-400">Weekly</div>
-                      <div className="font-bold tabular-nums mt-0.5">
-                        {formatAmount(activeDriver.weekEarning)}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/10">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setWithdrawSource('all');
-                        if (combinedDriveBalance > 0) {
-                          setWithdrawAmount(String(combinedDriveBalance));
-                        }
-                        withdrawBoxRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                      }}
-                      className="flex-1 min-h-[42px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  {balanceVisibility.showCompanyBalance && (
+                    <div
+                      className={`rounded-xl border p-3.5 ${
+                        topCompanySharePending > 0
+                          ? 'bg-rose-500/20 border-rose-400/50'
+                          : 'bg-white/5 border-white/15'
+                      }`}
                     >
-                      <span className="material-symbols-outlined text-[18px]">account_balance_wallet</span>
-                      <span>Withdraw</span>
-                    </button>
+                      <div className="text-xs font-bold text-slate-200">Company Share Pending:</div>
+                      <div
+                        className={`text-xl sm:text-2xl font-extrabold tabular-nums mt-0.5 ${
+                          topCompanySharePending > 0 ? 'text-rose-300' : 'text-emerald-300'
+                        }`}
+                      >
+                        {formatAmount(topCompanySharePending)}
+                      </div>
+                    </div>
+                  )}
+                  {balanceVisibility.showPartnerBalance && (
+                    <div className="rounded-xl bg-emerald-500/20 border border-emerald-400/50 p-3.5">
+                      <div className="text-xs font-bold text-emerald-200">Your Earning:</div>
+                      <div className="text-xl sm:text-2xl font-extrabold text-emerald-300 tabular-nums mt-0.5">
+                        {formatAmount(topYourEarning)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Company Share Pending / Auto-Cut Ledger */}
+              {balanceVisibility.showCompanyBalance && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                    topCompanySharePending > 0
+                      ? 'bg-rose-500/15 border-rose-400/40'
+                      : 'bg-emerald-500/10 border-emerald-400/30'
+                  }`}
+                >
+                  <div>
+                    <div className="font-extrabold flex items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[16px]">account_balance</span>
+                      <span>Company Commission (Deducted After Receipt)</span>
+                    </div>
+                    <div className="text-[11px] text-slate-300 mt-0.5">
+                      {topCompanySharePending > 0
+                        ? 'Full cash collected enters your balance first. Pending company share auto-deducts from Card, Online & Wallet payouts.'
+                        : 'Clear · Commission is deducted after trip completion & receipt.'}
+                    </div>
+                    {driverAutoDeducted > 0 && (
+                      <div className="text-[11px] text-emerald-300 font-bold mt-0.5 tabular-nums">
+                        Auto-Cut Adjusted: {formatAmount(driverAutoDeducted)}
+                      </div>
+                    )}
                   </div>
                 </div>
-              );
-            })()}
+              )}
+
+              <div className="grid grid-cols-2 gap-2 pt-3 border-t border-white/10 text-xs">
+                <div>
+                  <div className="text-slate-400">Today</div>
+                  <div className="font-bold tabular-nums mt-0.5">
+                    {balanceVisibility.showPartnerBalance
+                      ? formatAmount(activeDriver.todayEarning)
+                      : 'Hidden'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">Weekly</div>
+                  <div className="font-bold tabular-nums mt-0.5">
+                    {balanceVisibility.showPartnerBalance
+                      ? formatAmount(activeDriver.weekEarning)
+                      : 'Hidden'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/10">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWithdrawSource('all');
+                    if (topYourEarning > 0) {
+                      setWithdrawAmount(String(topYourEarning));
+                    }
+                    withdrawBoxRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }}
+                  className="flex-1 min-h-[42px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[18px]">account_balance_wallet</span>
+                  <span>Withdraw</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 3-Line Wallet Order Ledger (Post-Receipt Split) */}
+            <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm sm:text-base font-extrabold">Wallet Order Ledger</h2>
+                  <p className="text-xs text-slate-500">
+                    Full fare received first, then company commission deducted
+                  </p>
+                </div>
+                <span className="text-xs font-extrabold text-emerald-600 tabular-nums">
+                  {completedDriverOrders.length} Trips
+                </span>
+              </div>
+              {completedDriverOrders.length === 0 ? (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 text-center text-xs text-slate-500">
+                  No completed trips yet. Complete a ride to see Total Received, Company Commission, and Your Net Earning.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {completedDriverOrders.map((ord) => (
+                    <div
+                      key={`drv-ledger-${ord.id}`}
+                      className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs space-y-1.5 tabular-nums"
+                    >
+                      <div className="flex items-center justify-between font-bold text-slate-900">
+                        <span>
+                          #{ord.id} · {ord.customerName} ({ord.paymentLabel})
+                        </span>
+                        <span className="text-[11px] text-slate-500">{ord.endTime}</span>
+                      </div>
+                      <div className="pt-1.5 border-t border-slate-200 space-y-1">
+                        <div className="flex items-center justify-between font-bold text-emerald-700">
+                          <span>Total Received:</span>
+                          <span>+ {formatAmount(ord.totalAmount)}</span>
+                        </div>
+                        <div className="flex items-center justify-between font-bold text-rose-600">
+                          <span>Company Commission:</span>
+                          <span>- {formatAmount(ord.adminCommission)}</span>
+                        </div>
+                        <div className="flex items-center justify-between font-extrabold text-slate-950 border-t border-slate-200 pt-1">
+                          <span>Your Net Earning:</span>
+                          <span>{formatAmount(ord.driverNet)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             {/* Target Trip Bonus Progress */}
             <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-3">
@@ -1667,11 +2317,18 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
             <form ref={withdrawBoxRef} onSubmit={handleWithdrawSubmit} className="rounded-2xl bg-white border border-slate-200 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-extrabold">Withdraw Funds</h3>
-                {balanceVisibility.showPartnerBalance && (
-                  <span className="text-xs font-bold text-emerald-700 tabular-nums">
-                    Your Balance: {formatAmount(Math.max(0, activeDriver.walletBalance + activeDriver.bonusBalance))}
-                  </span>
-                )}
+                <div className="flex flex-wrap items-center gap-3 text-xs font-bold tabular-nums">
+                  {balanceVisibility.showCompanyBalance && driverCompanyBalance > 0 && (
+                    <span className="text-rose-600">
+                      Company Balance (Auto-Cut): -{formatAmount(driverCompanyBalance)}
+                    </span>
+                  )}
+                  {balanceVisibility.showPartnerBalance && (
+                    <span className="text-emerald-700">
+                      Your Balance: {formatAmount(netDriveBalance)}
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                 <div className="flex gap-2">
@@ -1741,8 +2398,11 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                       setWithdrawAmount(
                         String(
                           withdrawSource === 'bonus'
-                            ? activeDriver.bonusBalance
-                            : activeDriver.walletBalance + activeDriver.bonusBalance
+                            ? Math.max(
+                                0,
+                                Math.round((activeDriver.bonusBalance - driverCompanyBalance) * 100) / 100
+                              )
+                            : netDriveBalance
                         )
                       )
                     }
@@ -1777,28 +2437,104 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
               )}
             </form>
           </section>
-        )}
+          );
+        })()}
 
         {/* ==================== 4. MESSAGES ==================== */}
         {activeTab === 'messages' && (
           <section className="space-y-4" aria-label="Driver Messages">
             <CompanyContactCard title="Smart Drive Dispatch Support" />
 
-            <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden flex flex-col min-h-[400px] max-h-[540px]">
-              <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <label className="text-xs font-bold text-slate-600">Order Chat:</label>
-                  <select
-                    value={selectedOrderIdForChat}
-                    onChange={(e) => setSelectedOrderIdForChat(e.target.value)}
-                    className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-bold"
-                  >
-                    {orders.map((o) => (
-                      <option key={o.id} value={o.id}>
-                        #{o.id} · {o.customerName}
-                      </option>
-                    ))}
-                  </select>
+            <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden flex flex-col min-h-[420px]">
+              {/* Sorted Chat List with Unread Badges */}
+              <div className="p-3 border-b border-slate-200 bg-slate-50/70 space-y-1.5 max-h-[220px] overflow-y-auto">
+                <div className="flex items-center justify-between px-1 pb-0.5">
+                  <span className="text-[11px] font-black uppercase tracking-wide text-slate-700">
+                    Chats ({sdChatThreads.length})
+                  </span>
+                  {sdTotalUnreadChatCount > 0 && (
+                    <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-red-600 text-white text-[10px] font-black inline-flex items-center justify-center tabular-nums">
+                      {sdTotalUnreadChatCount > 99 ? '99+' : sdTotalUnreadChatCount}
+                    </span>
+                  )}
+                </div>
+                {sdChatThreads.map(({ order: o, latestMsg, latestMsgMs, unreadCount }) => {
+                  const isActive = selectedOrderIdForChat === o.id && sdChatThreadSelected;
+                  const preview = latestMsg
+                    ? latestMsg.msgType === 'image'
+                      ? 'Photo 📷'
+                      : latestMsg.msgType === 'voice'
+                        ? 'Voice Note 🎤'
+                        : latestMsg.msgType === 'location'
+                          ? 'Location 📍'
+                          : latestMsg.text || 'New message'
+                    : 'No messages yet';
+                  return (
+                    <button
+                      key={o.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedOrderIdForChat(o.id);
+                        setSdChatThreadSelected(true);
+                        markSdChatRead(o.id, latestMsgMs);
+                      }}
+                      className={`w-full text-left px-3 py-2 rounded-xl border transition-colors cursor-pointer space-y-0.5 ${
+                        isActive
+                          ? 'bg-emerald-600 border-emerald-600 text-white'
+                          : 'bg-white border-slate-200 text-slate-900 hover:border-emerald-400'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          <span className="text-xs font-black truncate">{o.customerName}</span>
+                          <span
+                            className={`text-[10px] font-mono font-bold shrink-0 ${
+                              isActive ? 'text-emerald-100' : 'text-slate-500'
+                            }`}
+                          >
+                            #{o.id}
+                          </span>
+                        </div>
+                        {latestMsg?.time && (
+                          <span
+                            className={`text-[10px] font-bold shrink-0 tabular-nums ${
+                              unreadCount > 0 && !isActive
+                                ? 'text-red-600'
+                                : isActive
+                                  ? 'text-emerald-100'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {latestMsg.time}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`text-[11px] truncate ${
+                            unreadCount > 0 && !isActive
+                              ? 'text-slate-900 font-bold'
+                              : isActive
+                                ? 'text-white/95'
+                                : 'text-slate-500'
+                          }`}
+                        >
+                          {preview}
+                        </span>
+                        {unreadCount > 0 && (
+                          <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-red-600 text-white text-[10px] font-black inline-flex items-center justify-center shrink-0 tabular-nums">
+                            {unreadCount > 99 ? '99+' : unreadCount}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-slate-700 truncate">
+                  Active Chat: <span className="font-mono font-black">#{selectedOrderIdForChat}</span>
                 </div>
                 <button
                   type="button"
@@ -2149,6 +2885,44 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
 
           return (
           <section className="space-y-4" aria-label="Driver Profile">
+            <PartnerIdAccountCard
+              account={driverIdAccountInfo}
+              walletBalanceLabel={
+                balanceVisibility.showPartnerBalance ? formatAmount(netDriveBalance) : undefined
+              }
+              pendingDueLabel={
+                balanceVisibility.showCompanyBalance
+                  ? formatAmount(driverCompanyBalance)
+                  : undefined
+              }
+              approvalStatusLabel={matchedPartnerAccount?.approvalStatus || 'active'}
+              onNotify={(msg) => showToast('Partner ID Account', msg, 'info')}
+            />
+            {/* WhatsApp Number Input Box (Auto Order Alerts - Profile Only) */}
+            <PartnerWhatsAppAlertCard
+              key={auth.currentUser?.uid || matchedPartnerAccount?.id || activeDriver.id}
+              partnerId={matchedPartnerAccount?.id || activeDriver.id}
+              serviceId="drive"
+              partnerName={matchedShopName || activeDriver.name}
+              partnerMobile={activeDriver.phone || matchedPartnerAccount?.mobile}
+              countryCode={partnerCountry.code}
+              city={resolvedSavedCity}
+              area={matchedPartnerAccount?.registrationProfile?.area || undefined}
+              specialty={activeVehicleSpec.shortName}
+              vehicleType={activeDriver.vehicleType}
+              isOnline={effectiveDriverOnline}
+              approvalStatus={
+                driver48hSummary.isRestricted
+                  ? 'suspended'
+                  : isDriverApprovalBlocked
+                    ? 'pending'
+                    : 'approved'
+              }
+              variant="light"
+              onSaved={(wa) => {
+                showToast(`WhatsApp ${wa} saved for automatic ride alerts.`, 'success');
+              }}
+            />
             {/* 1. TOP PROFILE HEADER (Circular Photo + Change Photo, Full Name, Blue Verified Tick, Vehicle No + Type, Pencil Edit) */}
             <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-3">
               <div className="flex items-start justify-between gap-3">
@@ -2561,35 +3335,60 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                 <input
                   type="text"
                   value={profileBusinessName}
-                  onChange={(e) => setProfileBusinessName(e.target.value)}
+                  onChange={(e) => {
+                    profileDirtyRef.current = true;
+                    setProfileBusinessName(e.target.value);
+                  }}
                   placeholder="Shop / Business / Fleet Name"
                   className="min-h-[40px] rounded-xl border border-slate-300 px-3 sm:col-span-2 font-semibold"
                 />
                 <input
                   type="text"
+                  value={profileAddress}
+                  onChange={(e) => {
+                    profileDirtyRef.current = true;
+                    setProfileAddress(e.target.value);
+                  }}
+                  placeholder="Shop / Office / Garage Address"
+                  className="min-h-[40px] rounded-xl border border-slate-300 px-3 sm:col-span-2"
+                />
+                <input
+                  type="text"
                   value={profileName}
-                  onChange={(e) => setProfileName(e.target.value)}
+                  onChange={(e) => {
+                    profileDirtyRef.current = true;
+                    setProfileName(e.target.value);
+                  }}
                   placeholder="Full Name"
                   className="min-h-[40px] rounded-xl border border-slate-300 px-3"
                 />
                 <input
                   type="text"
                   value={profilePhone}
-                  onChange={(e) => setProfilePhone(e.target.value)}
+                  onChange={(e) => {
+                    profileDirtyRef.current = true;
+                    setProfilePhone(e.target.value);
+                  }}
                   placeholder="Mobile Number"
                   className="min-h-[40px] rounded-xl border border-slate-300 px-3"
                 />
                 <input
                   type="email"
                   value={profileEmail}
-                  onChange={(e) => setProfileEmail(e.target.value)}
+                  onChange={(e) => {
+                    profileDirtyRef.current = true;
+                    setProfileEmail(e.target.value);
+                  }}
                   placeholder="Email Address"
                   className="min-h-[40px] rounded-xl border border-slate-300 px-3"
                 />
                 <input
                   type="text"
                   value={profilePlate}
-                  onChange={(e) => setProfilePlate(e.target.value)}
+                  onChange={(e) => {
+                    profileDirtyRef.current = true;
+                    setProfilePlate(e.target.value);
+                  }}
                   placeholder="Vehicle Plate Number"
                   className="min-h-[40px] rounded-xl border border-slate-300 px-3 font-mono"
                 />
@@ -2599,7 +3398,10 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                   </span>
                   <select
                     value={profileCity}
-                    onChange={(e) => setProfileCity(e.target.value)}
+                    onChange={(e) => {
+                      profileDirtyRef.current = true;
+                      setProfileCity(e.target.value);
+                    }}
                     className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 font-semibold text-slate-900"
                   >
                     {partnerCountryCities.map((c) => (
@@ -2824,7 +3626,9 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                 ? pendingQueueOrders.length
                 : tab.id === 'order-list'
                   ? driverOrders.length
-                  : 0;
+                  : tab.id === 'messages'
+                    ? sdTotalUnreadChatCount
+                    : 0;
             return (
               <button
                 key={tab.id}
@@ -2848,7 +3652,11 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                     {tab.icon}
                   </span>
                   {badgeCount > 0 && (
-                    <span className="absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-orange-600 text-white text-[9px] font-extrabold flex items-center justify-center leading-none tabular-nums">
+                    <span
+                      className={`absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-white text-[9px] font-extrabold flex items-center justify-center leading-none tabular-nums ${
+                        tab.id === 'messages' ? 'bg-red-600 shadow' : 'bg-orange-600'
+                      }`}
+                    >
                       {badgeCount > 99 ? '99+' : badgeCount}
                     </span>
                   )}
@@ -2877,7 +3685,7 @@ export const SmartDrivePartnerShell: React.FC<SmartDrivePartnerShellProps> = ({ 
                 id: paymentModalState.ord.id,
                 customerName: paymentModalState.ord.customerName,
                 summary: `${paymentModalState.ord.vehicleLabel}: ${paymentModalState.ord.pickup} → ${paymentModalState.ord.dropoff}`,
-                amount: paymentModalState.ord.driverNet,
+                amount: paymentModalState.ord.totalAmount,
                 countryCode: paymentModalState.ord.regionCode,
                 currentPaymentMethod: paymentModalState.ord.paymentLabel,
                 serviceLabel: 'Smart Drive',

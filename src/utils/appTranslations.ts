@@ -1,5 +1,7 @@
 import { useGlobalCurrency } from '../context/CurrencyContext';
 import type { LanguageCode } from '../types';
+import { EXTRA_APP_STRINGS_BY_LANG, translateExtraDynamicMessage } from './appTranslationsExtra';
+import { translateUiText } from './uiPhraseDictionary';
 
 export interface AppTranslationStrings {
   // Common & Header
@@ -116,6 +118,7 @@ export interface AppTranslationStrings {
 
   // Modals / Menu / Bottom Nav / Rating / Offers
   navHome: string;
+  navService: string;
   navOrders: string;
   navBookings: string;
   navWallet: string;
@@ -330,6 +333,7 @@ const EN_APP_STRINGS: AppTranslationStrings = {
   gpsLiveLocationSynced: 'Done ✓ Live Location synced',
 
   navHome: 'Home',
+  navService: 'Service',
   navOrders: 'Orders',
   navBookings: 'Bookings',
   navWallet: 'Wallet',
@@ -545,6 +549,7 @@ const UR_ROMAN_APP_STRINGS: AppTranslationStrings = {
   gpsLiveLocationSynced: 'Ho Gaya ✓ Live Location sync ho gayi',
 
   navHome: 'Home',
+  navService: 'Services',
   navOrders: 'Orders',
   navBookings: 'Bookings',
   navWallet: 'Wallet',
@@ -760,6 +765,7 @@ const UR_APP_STRINGS: AppTranslationStrings = {
   gpsLiveLocationSynced: 'مکمل ✓ لائیو لوکیشن اپڈیٹ ہو گئی',
 
   navHome: 'ہوم',
+  navService: 'سروسز',
   navOrders: 'آرڈرز',
   navBookings: 'بکنگز',
   navWallet: 'والٹ',
@@ -975,6 +981,7 @@ const HI_APP_STRINGS: AppTranslationStrings = {
   gpsLiveLocationSynced: 'हो गया ✓ लाइव लोकेशन सिंक हो गई',
 
   navHome: 'होम',
+  navService: 'सेवा',
   navOrders: 'ऑर्डर',
   navBookings: 'बुकिंग',
   navWallet: 'वॉलेट',
@@ -1082,6 +1089,7 @@ const HI_APP_STRINGS: AppTranslationStrings = {
 
 const AR_APP_STRINGS: AppTranslationStrings = {
   ...EN_APP_STRINGS,
+  ...(EXTRA_APP_STRINGS_BY_LANG.ar || {}),
   customerHome: 'الرئيسية للعميل',
   welcomeUser: 'مرحباً',
   signOut: 'تسجيل الخروج',
@@ -1147,6 +1155,7 @@ const AR_APP_STRINGS: AppTranslationStrings = {
   paymentProofInstruction: 'التقط صورة بالكاميرا أو اختر لقطة شاشة من المعرض لإرسال إثبات الدفع للشركة',
   companyBankAccountsTitle: 'الحسابات البنكية للشركة - للدفع',
   navHome: 'الرئيسية',
+  navService: 'الخدمات',
   navOrders: 'الطلبات',
   navBookings: 'الحجوزات',
   navWallet: 'المحفظة',
@@ -1163,12 +1172,29 @@ const AR_APP_STRINGS: AppTranslationStrings = {
   myBankAccountsTitle: 'حساباتي البنكية',
 };
 
-const APP_STRINGS_BY_LANG: Partial<Record<LanguageCode, AppTranslationStrings>> = {
+function mergeExtraAppStrings(code: LanguageCode): AppTranslationStrings {
+  return {
+    ...EN_APP_STRINGS,
+    ...(EXTRA_APP_STRINGS_BY_LANG[code] || {}),
+  };
+}
+
+const APP_STRINGS_BY_LANG: Record<LanguageCode, AppTranslationStrings> = {
   en: EN_APP_STRINGS,
   ur: UR_APP_STRINGS,
   ur_roman: UR_ROMAN_APP_STRINGS,
   hi: HI_APP_STRINGS,
   ar: AR_APP_STRINGS,
+  bn: mergeExtraAppStrings('bn'),
+  tl: mergeExtraAppStrings('tl'),
+  ml: mergeExtraAppStrings('ml'),
+  ta: mergeExtraAppStrings('ta'),
+  fa: mergeExtraAppStrings('fa'),
+  tr: mergeExtraAppStrings('tr'),
+  fr: mergeExtraAppStrings('fr'),
+  es: mergeExtraAppStrings('es'),
+  ru: mergeExtraAppStrings('ru'),
+  zh: mergeExtraAppStrings('zh'),
 };
 
 export function getAppTranslations(lang: LanguageCode): AppTranslationStrings {
@@ -1191,13 +1217,16 @@ export function translateDynamicMessage(message: string, lang: LanguageCode): st
   const raw = (message || '').trim();
   if (!raw || lang === 'en') return raw;
 
+  const extraFirst = translateExtraDynamicMessage(raw, lang);
+  if (extraFirst) return extraFirst;
+
   const lower = raw.toLowerCase();
   const pick = (ur: string, urRoman: string, hi: string, ar?: string) => {
     if (lang === 'ur') return ur;
     if (lang === 'ur_roman') return urRoman;
     if (lang === 'hi') return hi;
     if (lang === 'ar' && ar) return ar;
-    return raw;
+    return translateUiText(raw, lang);
   };
 
   if (lower.includes('incorrect password')) {
@@ -1584,6 +1613,6 @@ export function translateDynamicMessage(message: string, lang: LanguageCode): st
     return getAppTranslations(lang).paymentSubmittedSuccess;
   }
 
-  return raw;
+  return translateUiText(raw, lang);
 }
 

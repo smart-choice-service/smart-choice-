@@ -1120,7 +1120,11 @@ function mirrorUploadToFirebaseBackground(params: {
         window.clearTimeout(killTimer);
         void getDownloadURL(task.snapshot.ref)
           .then((fbUrl) => {
-            if (fbUrl.startsWith('https://')) {
+            if (
+              fbUrl.startsWith('https://') &&
+              params.partnerId &&
+              !params.partnerId.startsWith('draft_')
+            ) {
               void writePartnerDocumentRecordToFirestore({
                 partnerId: params.partnerId,
                 docKey: params.docKey,
@@ -1485,11 +1489,27 @@ export async function writePartnerDocumentRecordToFirestore(params: {
   if (!params.downloadUrl || params.downloadUrl.length > 2048 || params.downloadUrl.startsWith('data:')) {
     return false;
   }
-  const cleanPartnerId = sanitizeFirestoreKey(params.partnerId, 'partner');
-  const cleanDocKey = sanitizeFirestoreKey(params.docKey, 'doc');
+  const rawPartnerId = (params.partnerId || '').trim();
+  if (!rawPartnerId || rawPartnerId.startsWith('draft_')) {
+    return false;
+  }
   const uid = auth.currentUser.uid;
+  const cleanPartnerId = sanitizeFirestoreKey(
+    rawPartnerId.startsWith('part_') ? uid : rawPartnerId,
+    uid
+  );
+  if (!cleanPartnerId || cleanPartnerId.startsWith('draft_')) {
+    return false;
+  }
+  const cleanDocKey = sanitizeFirestoreKey(params.docKey, 'doc');
+  const parentRef = doc(db, 'partners', cleanPartnerId);
   const docRef = doc(db, 'partners', cleanPartnerId, 'documents', cleanDocKey);
   try {
+    const parentSnap = await getDoc(parentRef);
+    if (!parentSnap.exists()) {
+      // Never create subcollection entries without an existing parent partners/{id} doc
+      return false;
+    }
     const existingSnap = await getDoc(docRef);
     if (!existingSnap.exists()) {
       await setDoc(docRef, {
@@ -1523,7 +1543,7 @@ export async function writePartnerDocumentRecordToFirestore(params: {
 
 export async function syncUserDocumentsMapToFirestore(params: {
   userId: string;
-  role: 'customer' | 'driver' | 'admin';
+  role: 'customer' | 'partner' | 'driver' | 'admin';
   documents: Record<string, string>;
 }): Promise<boolean> {
   if (typeof window === 'undefined' || !auth.currentUser) return false;

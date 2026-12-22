@@ -16,6 +16,7 @@ interface CustomerBonusReferralCardProps {
   session?: AuthSession;
   customerName?: string;
   customerPhone?: string;
+  serviceScope?: string;
   variant?: 'light' | 'dark';
   onWalletCredited?: (amount: number) => void;
   onNotify?: (message: string) => void;
@@ -25,6 +26,7 @@ export function CustomerBonusReferralCard({
   session,
   customerName,
   customerPhone,
+  serviceScope,
   variant = 'light',
   onWalletCredited,
   onNotify,
@@ -72,6 +74,7 @@ export function CustomerBonusReferralCard({
           category: 'bonus',
           amount: customerWelcomeAmount,
           subtitle: `Referral Code Applied (${cleanFriendCode})`,
+          serviceScope,
         });
         onWalletCredited?.(customerWelcomeAmount);
       }
@@ -161,6 +164,7 @@ export function CustomerBonusReferralCard({
                   category: 'bonus',
                   amount: customerWelcomeAmount,
                   subtitle: `QR Referral Applied (${parsed.code})`,
+                  serviceScope,
                 });
                 onWalletCredited?.(customerWelcomeAmount);
               }
@@ -240,14 +244,14 @@ export function CustomerBonusReferralCard({
         ) : (
           <>
             <label className="block text-[11px] font-bold">
-              Apply Friend&apos;s Referral Code
+              Referral / Reference Code (Optional — skip if none)
             </label>
             <div className="flex items-center gap-2">
               <input
                 type="text"
                 value={friendCode}
                 onChange={(e) => setFriendCode(e.target.value.toUpperCase())}
-                placeholder="Enter referral code..."
+                placeholder="Enter code if received (optional)..."
                 className={
                   isDark
                     ? 'flex-1 min-h-[36px] rounded-lg bg-black/30 border border-white/20 px-3 text-xs font-mono uppercase text-white placeholder-slate-400 focus:outline-none focus:border-amber-400'

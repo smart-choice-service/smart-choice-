@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { SubAppMenuButton } from './SubAppMenuButton';
 import { generateServiceBillPdf, type ServiceBillData } from '../utils/pdfGenerator';
 import { ServiceInvoiceModal } from './ServiceInvoiceModal';
 import { useGlobalCurrency } from '../context/CurrencyContext';
@@ -21,7 +22,7 @@ import {
   SpaVisitMode,
   SpaWingFilter,
 } from '../data/spaData';
-import { AuthSession, getAuthSession } from '../utils/authStorage';
+import { AuthSession, getAuthSession, getPartnerAccounts } from '../utils/authStorage';
 import {
   getApprovedProvidersForService,
   useBalanceVisibilityControl,
@@ -34,27 +35,31 @@ import {
   getNewBusinessPromoStatus,
   sortWithSevenDayTop,
 } from '../utils/newBusinessPromo';
-import { usePartnerPortal } from '../utils/partnerPortalStore';
+import {
+  getSpaStaffForPartner,
+  isPartnerOnline,
+  usePartnerPortal,
+} from '../utils/partnerPortalStore';
 import {
   playIphoneBellSound,
   triggerPartnerPushNotification,
 } from '../utils/notificationSound';
 import {
-  findLatestUnalertedPendingOrder,
+  hydratePartnerRegistrationsFromServer,
   hydrateServiceOrdersFromServer,
-  markPartnerOrderAlerted,
   resolveAssignedPartner,
   subscribeIncomingServiceOrders,
   useLiveFirestorePartners,
 } from '../utils/realtimeOrderSync';
+import { auth } from '../firebase';
 import {
   acceptFinanceOrder,
   advanceFinanceOrderFlow,
   BOOKINGS_SYNCED_EVENT,
   cancelFinanceOrder,
-  checkCountryPartnerAvailability,
   type CollectedPaymentType,
   completeFinanceOrderWithPayment,
+  ensureCountryPartnerAvailabilityWithServer,
   getCountryPaymentLabels,
   getOrderPaymentBadgeType,
   getOrderPaymentClearLabel,
@@ -64,11 +69,13 @@ import {
   recordServiceOrderToFinanceLedger,
   type ServiceFinanceOrderRecord,
   setOrderLiveTrackingStage,
+  SPA_LIVE_TRACKING_STEPS,
+  startSpaTimedService,
   useServiceFinance,
 } from '../utils/serviceFinanceStore';
 import { CustomerBonusReferralCard } from './CustomerBonusReferralCard';
 import {
-  getCustomerOrdersCountryBanner,
+  extractCityFromText,
   isSameCountry,
   normalizeCountryIso,
 } from '../utils/countryMatching';
@@ -86,6 +93,7 @@ import {
   BookingStatusFilterBar,
 } from './CustomerBookingsStatusSection';
 import { CustomerPaymentProofBox } from './CustomerPaymentProofBox';
+import { CustomerRangeDebugBanner } from './CustomerRangeDebugBanner';
 import { LiveOrderTrackingBar } from './LiveOrderTrackingBar';
 import { PartnerAccountShell } from './PartnerAccountShell';
 import {
@@ -93,12 +101,12 @@ import {
   type PaymentCollectionModalOrder,
 } from './PartnerPaymentCollectionModal';
 import { ResilientImage } from './ResilientImage';
-import { SpaChatSection } from './SpaChatSection';
+import { WalletAddFundsModal, WalletTopUpHistoryList } from './WalletAddFundsModal';
+import { useOrderChatUnreadCounts } from '../utils/orderGroupChatStore';
+import { OrderGroupChatView } from './OrderGroupChatView';
 import {
   LocationPinCard,
-  MultiPinServiceMapCard,
   resolveEntityCoords,
-  type ServiceMapPinItem,
   useGoogleMapsClientConfig,
 } from './GoogleMapsWidgets';
 
@@ -189,13 +197,31 @@ function formatDayKeyToDisplay(dateKey: string): { id: string; label: string; su
 }
 
 const BOOKING_STEPS: Array<{ key: SpaBookingStatus; label: string }> = [
-  { key: 'pending', label: 'Pending' },
-  { key: 'confirmed', label: 'Accepted' },
-  { key: 'specialist-assigned', label: 'Assigned' },
-  { key: 'en-route', label: 'En Route' },
-  { key: 'in-session', label: 'In Session' },
+  { key: 'pending', label: 'Order Placed' },
+  { key: 'confirmed', label: 'Partner Assigned' },
+  { key: 'en-route', label: 'On The Way' },
+  { key: 'arrived', label: 'Arrived' },
+  { key: 'in-session', label: 'Service Started' },
   { key: 'completed', label: 'Completed' },
 ];
+
+function getSpaStatusStageRank(status: SpaBookingStatus): number {
+  switch (status) {
+    case 'completed':
+      return 5;
+    case 'in-session':
+      return 4;
+    case 'arrived':
+      return 3;
+    case 'en-route':
+      return 2;
+    case 'confirmed':
+    case 'specialist-assigned':
+      return 1;
+    default:
+      return 0;
+  }
+}
 
 function normalizeSpaPaymentMethod(raw?: string): SpaBookingRecord['paymentMethod'] {
   const lower = (raw || '').toLowerCase();
@@ -249,6 +275,19 @@ export function SpaCenterHomeScreen({
   const spaRule = finance.rules.spa;
   const countryPay = getCountryPaymentLabels(selectedCountry.code);
   const [bottomTab, setBottomTab] = useState<SpaBottomTab>('home');
+  const spaChatViewerId = (
+    session.customer?.id ||
+    session.customer?.mobile ||
+    session.customer?.email ||
+    'customer'
+  )
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  const { totalUnread: spaUnreadChatCount } = useOrderChatUnreadCounts(
+    'customer',
+    spaChatViewerId,
+    'spa'
+  );
   const spaTabHistRef = useRef<SpaBottomTab[]>([]);
   const spaLastTabRef = useRef<SpaBottomTab>('home');
   const spaSkipHistRef = useRef(false);
@@ -431,6 +470,7 @@ export function SpaCenterHomeScreen({
             'Sanitized Tools & Linens',
             ...(item.serviceLocation ? [item.serviceLocation] : []),
           ],
+          partnerId: item.sellerCustomerId,
           partnerName: item.sellerName,
           createdAt: item.createdAt,
           featuredUntil: item.featuredUntil,
@@ -579,14 +619,15 @@ export function SpaCenterHomeScreen({
   const [newTreatDuration, setNewTreatDuration] = useState('60 mins');
   const [newTreatPrice, setNewTreatPrice] = useState('250');
 
-  // Spa Wallet state (synced with unified SuperApp Customer Wallet)
+  // Spa Wallet state (separate per-app Customer Wallet)
   const [walletBalance, setWalletBalance] = useState<number>(
-    () => reconcileSuperAppCustomerWallet().balance
+    () => reconcileSuperAppCustomerWallet('spa').balance
   );
   const [walletTxs, setWalletTxs] = useState<SpaWalletTx[]>(
-    () => reconcileSuperAppCustomerWallet().txs
+    () => reconcileSuperAppCustomerWallet('spa').txs
   );
   const [customTopUp, setCustomTopUp] = useState('');
+  const [isAddFundsOpen, setIsAddFundsOpen] = useState(false);
 
   useEffect(() => {
     try {
@@ -626,42 +667,9 @@ export function SpaCenterHomeScreen({
   }, []);
 
   useEffect(() => {
-    const checkPendingSpaForPartner = () => {
-      const liveAuth = getAuthSession();
-      const partnerActiveNow =
-        liveAuth.activeRole === 'partner' && Boolean(liveAuth.partnersByService?.spa) && isPartner;
-      if (!partnerActiveNow) return;
-      const spaPartner = liveAuth.partnersByService?.spa;
-      const partnerCountryIso = normalizeCountryIso(
-        spaPartner?.countryCode || selectedCountry.code,
-        'AE'
-      );
-      const scopeKey = `spa:${partnerSession?.id || spaPartner?.id || 'studio'}`;
-      const unalerted = findLatestUnalertedPendingOrder(
-        getServiceFinanceState().orders,
-        ['spa'],
-        scopeKey,
-        partnerCountryIso,
-        partnerSession?.id || spaPartner?.id
-      );
-      if (unalerted) {
-        markPartnerOrderAlerted(scopeKey, unalerted.id);
-        playIphoneBellSound({ orderId: unalerted.id });
-        onOrderConfirmed(
-          `Naya Parlour Booking #${unalerted.id} (${unalerted.customerName}) — ${unalerted.summary}`
-        );
-      }
-    };
-
     if (isPartner) {
-      void hydrateServiceOrdersFromServer({ notifyNew: true }).then(() => {
-        checkPendingSpaForPartner();
-      });
-      checkPendingSpaForPartner();
+      void hydrateServiceOrdersFromServer({ notifyNew: false });
     }
-
-    const onFinUpdated = () => checkPendingSpaForPartner();
-    window.addEventListener('sc-service-finance-updated', onFinUpdated);
 
     const unsubscribe = subscribeIncomingServiceOrders((ev) => {
       const ord = ev.order;
@@ -745,41 +753,12 @@ export function SpaCenterHomeScreen({
             };
         return [newEntry, ...prev];
       });
-
-      if (ev.type === 'created' && ord.bookingStatus !== 'cancelled') {
-        const liveAuth = getAuthSession();
-        const partnerActiveNow =
-          liveAuth.activeRole === 'partner' && Boolean(liveAuth.partnersByService?.spa) && isPartner;
-        if (partnerActiveNow) {
-          const spaPartner = liveAuth.partnersByService?.spa;
-          const partnerCountryIso = normalizeCountryIso(
-            spaPartner?.countryCode || selectedCountry.code,
-            'AE'
-          );
-          if (!isSameCountry(ord.countryCode || ord.orderCountry, partnerCountryIso)) {
-            return;
-          }
-          const myPid = partnerSession?.id || spaPartner?.id;
-          if (ord.partnerId && myPid && ord.partnerId !== myPid) {
-            return;
-          }
-          const scopeKey = `spa:${myPid || 'studio'}`;
-          markPartnerOrderAlerted(scopeKey, ord.id);
-          playIphoneBellSound({ orderId: ord.id });
-          onOrderConfirmed(
-            isCashPaymentMethod(ord.paymentMethod)
-              ? `Cash Booking #${ord.id} - Collect ${formatPrice(ord.amount)} After Service (${ord.customerName} · ${ord.summary})`
-              : `Naya Parlour Booking #${ord.id} (${ord.customerName}) — ${ord.summary}`
-          );
-        }
-      }
     });
 
     return () => {
-      window.removeEventListener('sc-service-finance-updated', onFinUpdated);
       unsubscribe();
     };
-  }, [isPartner, homeMode, partnerSession?.id, onOrderConfirmed]);
+  }, [isPartner]);
 
   useEffect(() => {
     try {
@@ -790,11 +769,11 @@ export function SpaCenterHomeScreen({
   }, [customTreatments]);
 
   useEffect(() => {
-    const rec = reconcileSuperAppCustomerWallet();
+    const rec = reconcileSuperAppCustomerWallet('spa');
     setWalletBalance(rec.balance);
     setWalletTxs(rec.txs);
     const syncWallet = () => {
-      const state = getSuperAppWalletState();
+      const state = getSuperAppWalletState('spa');
       setWalletBalance(state.balance);
       setWalletTxs(state.txs);
     };
@@ -847,26 +826,45 @@ export function SpaCenterHomeScreen({
 
   const allSpecialists = useMemo(() => {
     const autoSpec = SPA_SPECIALISTS[0];
-    const staffSpecs = (portal.spaStaff || [])
-      .filter((s) => s.available)
-      .map((s) => ({
-        id: s.id,
-        name: s.name,
-        role: s.role,
-        gender: s.gender,
-        experience: s.experience,
-        rating: '5.0',
-        languages: 'English, Arabic, Urdu',
-        specialty: s.role,
-        availableToday: true,
-        photoUrl: s.photoUrl,
-      }));
-    const seenNames = new Set(staffSpecs.map((s) => s.name.trim().toLowerCase()));
-    const fallbackSpecs = SPA_SPECIALISTS.slice(1).filter(
-      (s) => !seenNames.has(s.name.trim().toLowerCase())
-    );
-    return [autoSpec, ...staffSpecs, ...fallbackSpecs];
-  }, [portal.spaStaff]);
+    const ownerPartnerId = String(
+      bookingTreatment?.partnerId ||
+        (selectedBranch && !/^branch-\d+$/.test(String(selectedBranch.id || ''))
+          ? selectedBranch.id
+          : '') ||
+        ''
+    ).trim();
+    if (ownerPartnerId) {
+      const accounts = getPartnerAccounts();
+      const matched = accounts.find(
+        (a) =>
+          a.id === ownerPartnerId ||
+          a.partnerUid === ownerPartnerId ||
+          a.aliases?.includes(ownerPartnerId)
+      );
+      const ownerAliases = [
+        ownerPartnerId,
+        matched?.id,
+        matched?.partnerUid,
+        ...(matched?.aliases || []),
+      ].filter(Boolean) as string[];
+      const ownerStaff = getSpaStaffForPartner(portal.spaStaff, ownerPartnerId, ownerAliases)
+        .filter((s) => s.available)
+        .map((s) => ({
+          id: s.id,
+          name: s.name,
+          role: s.role,
+          gender: s.gender,
+          experience: s.experience,
+          rating: '5.0',
+          languages: 'English, Arabic, Urdu',
+          specialty: s.role,
+          availableToday: true,
+          photoUrl: s.photoUrl,
+        }));
+      return [autoSpec, ...ownerStaff];
+    }
+    return [autoSpec, ...SPA_SPECIALISTS.slice(1)];
+  }, [portal.spaStaff, bookingTreatment?.partnerId, selectedBranch]);
 
   const availableSpecialists = useMemo(() => {
     if (specialistGenderPref === 'Any') return allSpecialists;
@@ -966,7 +964,11 @@ export function SpaCenterHomeScreen({
     );
   };
 
-  const handleConfirmBooking = (e: React.FormEvent) => {
+  useEffect(() => {
+    void hydratePartnerRegistrationsFromServer({ summary: true });
+  }, []);
+
+  const handleConfirmBooking = async (e: React.FormEvent) => {
     e.preventDefault();
     if (bookingBusy) return;
     if (!bookingTreatment) return;
@@ -983,14 +985,15 @@ export function SpaCenterHomeScreen({
         visitMode === 'in-center'
           ? `${selectedBranch.name} (${selectedBranch.area})`
           : address.trim() || 'Confirmed Home Address';
-      const availability = checkCountryPartnerAvailability({
+      const availability = await ensureCountryPartnerAvailabilityWithServer({
         serviceId: 'spa',
         countryCode: session.customer?.countryCode || selectedCountry.code,
         city: selectedBranch.area,
         address: bookingAddr,
-        preferredPartnerId: partnerSession?.id || selectedBranch.id,
+        preferredPartnerId:
+          bookingTreatment.partnerId || partnerSession?.id || selectedBranch.id,
         preferredPartnerName:
-          partnerSession?.name || bookingTreatment.partnerName || selectedBranch.name,
+          bookingTreatment.partnerName || partnerSession?.name || selectedBranch.name,
         specialtyHint: bookingTreatment.name,
       });
       if (!availability.matched) {
@@ -1002,6 +1005,7 @@ export function SpaCenterHomeScreen({
       const bookingId = `SPA-${Math.floor(10000 + Math.random() * 89999)}`;
       const payRes = processSuperAppCustomerPayment({
         serviceLabel: 'SPA',
+        serviceScope: 'spa',
         orderId: bookingId,
         amount: totalBill,
         paymentMethod,
@@ -1073,11 +1077,15 @@ export function SpaCenterHomeScreen({
 
     const resolvedSpaPartner = resolveAssignedPartner({
       serviceId: 'spa',
-      preferredPartnerId: availability.partnerId ?? partnerSession?.id ?? selectedBranch.id,
+      preferredPartnerId:
+        bookingTreatment.partnerId ||
+        availability.partnerId ||
+        partnerSession?.id ||
+        selectedBranch.id,
       preferredPartnerName:
+        bookingTreatment.partnerName ||
         availability.partnerName ||
         partnerSession?.name ||
-        bookingTreatment.partnerName ||
         selectedBranch.name,
       countryCode: availability.countryCode,
       city: selectedBranch.area,
@@ -1093,12 +1101,16 @@ export function SpaCenterHomeScreen({
       customerPhone: session.customer?.mobile,
       customerPhoto: customerAvatar,
       customerAddress: newBooking.address,
-      partnerId: resolvedSpaPartner.partnerId ?? availability.partnerId ?? partnerSession?.id,
+      partnerId:
+        bookingTreatment.partnerId ??
+        resolvedSpaPartner.partnerId ??
+        availability.partnerId ??
+        partnerSession?.id,
       partnerName:
+        bookingTreatment.partnerName ||
         resolvedSpaPartner.partnerName ||
         availability.partnerName ||
         partnerSession?.name ||
-        bookingTreatment.partnerName ||
         selectedBranch.name,
       summary: `${bookingTreatment.name} (${bookingTreatment.duration})`,
       orderPhoto: bookingTreatment.imageUrl || selectedBranch.imageUrl,
@@ -1113,7 +1125,14 @@ export function SpaCenterHomeScreen({
       paymentMethod,
       countryCode: availability.countryCode,
       orderCountry: availability.orderCountry,
-      orderCity: resolvedSpaPartner.partnerCity ?? availability.partnerCity,
+      orderCity:
+        extractCityFromText(newBooking.address, availability.countryCode) ||
+        (visitMode === 'in-center'
+          ? extractCityFromText(selectedBranch.area, availability.countryCode) || selectedBranch.area
+          : undefined),
+      hasExplicitLocation:
+        visitMode === 'in-center' ||
+        Boolean(extractCityFromText(newBooking.address, availability.countryCode)),
       date: newBooking.dateLabel,
       time: newBooking.timeSlot,
       therapistName: resolvedSpecialistObj.name,
@@ -1168,25 +1187,17 @@ export function SpaCenterHomeScreen({
     }
   };
 
-  const handleWalletTopUp = (amount: number) => {
-    if (!Number.isFinite(amount) || amount <= 0) return;
-    const res = creditSuperAppWalletAllowed({
-      category: 'add_funds',
-      amount,
-      subtitle: 'Smart Choice Wallet',
-    });
-    if (res.ok) {
-      setWalletBalance(res.balance);
-      setWalletTxs(res.txs);
-      onOrderConfirmed(`Add Funds: ${formatPrice(amount)} added to Smart Choice Wallet.`);
-    }
+  const handleOpenAddFunds = () => {
+    setIsAddFundsOpen(true);
   };
 
   const syncedBookings = useMemo<SpaBookingRecord[]>(() => {
     const mapOrderToSpaStatus = (ord: ServiceFinanceOrderRecord): SpaBookingStatus => {
       if (ord.bookingStatus === 'cancelled') return 'cancelled';
-      if (ord.bookingStatus === 'completed' || ord.flowStageIndex >= 3) return 'completed';
-      if (ord.flowStageIndex === 2) return 'in-session';
+      if (ord.bookingStatus === 'completed' || ord.flowStageIndex >= 5) return 'completed';
+      if (ord.flowStageIndex === 4) return 'in-session';
+      if (ord.flowStageIndex === 3) return 'arrived';
+      if (ord.flowStageIndex === 2) return 'en-route';
       if (ord.flowStageIndex === 1 || ord.bookingStatus === 'accepted') return 'confirmed';
       return 'pending';
     };
@@ -1202,16 +1213,23 @@ export function SpaCenterHomeScreen({
     const merged: SpaBookingRecord[] = bookings.map((b) => {
       seen.add(b.id);
       const fin = financeSpaMap.get(b.id);
-      if (!fin) return b;
+      if (!fin) {
+        const localStarted = b.status === 'in-session' || b.status === 'completed';
+        return localStarted ? b : { ...b, serviceStartedAtIso: undefined };
+      }
       const finStatus = mapOrderToSpaStatus(fin);
-      const resolvedStatus =
+      const bRank = getSpaStatusStageRank(b.status);
+      const finRank = getSpaStatusStageRank(finStatus);
+      const resolvedStatus: SpaBookingStatus =
         finStatus === 'cancelled' || finStatus === 'completed'
           ? finStatus
-          : b.status === 'specialist-assigned' || b.status === 'en-route' || b.status === 'in-session'
-            ? b.status
-            : finStatus !== 'pending' && b.status === 'pending'
-              ? finStatus
+          : finRank >= bRank
+            ? finStatus
+            : b.status === 'specialist-assigned'
+              ? 'confirmed'
               : b.status;
+      const canShowTimerTimestamp =
+        resolvedStatus === 'in-session' || resolvedStatus === 'completed';
       return {
         ...b,
         status: resolvedStatus,
@@ -1222,9 +1240,15 @@ export function SpaCenterHomeScreen({
         specialistRole: fin.therapistRole || b.specialistRole,
         specialistPhoto: fin.therapistPhoto || b.specialistPhoto,
         customerPhoto: fin.customerPhoto || b.customerPhoto,
-        serviceStartedAtIso: fin.serviceStartedAtIso || b.serviceStartedAtIso,
-        serviceTimeCompletedAtIso: fin.serviceTimeCompletedAtIso || b.serviceTimeCompletedAtIso,
-        serviceCompletedAtIso: fin.serviceCompletedAtIso || b.serviceCompletedAtIso,
+        serviceStartedAtIso: canShowTimerTimestamp
+          ? fin.serviceStartedAtIso || b.serviceStartedAtIso
+          : undefined,
+        serviceTimeCompletedAtIso: canShowTimerTimestamp
+          ? fin.serviceTimeCompletedAtIso || b.serviceTimeCompletedAtIso
+          : undefined,
+        serviceCompletedAtIso: canShowTimerTimestamp
+          ? fin.serviceCompletedAtIso || b.serviceCompletedAtIso
+          : undefined,
         serviceElapsedSeconds: fin.serviceElapsedSeconds ?? b.serviceElapsedSeconds,
         baseDurationMinutes: fin.baseDurationMinutes ?? b.baseDurationMinutes,
         timerEarningAmount: fin.timerEarningAmount ?? b.timerEarningAmount,
@@ -1236,6 +1260,9 @@ export function SpaCenterHomeScreen({
     const missingFromBookings: SpaBookingRecord[] = [];
     for (const ord of financeSpaMap.values()) {
       if (seen.has(ord.id)) continue;
+      const mappedStatus = mapOrderToSpaStatus(ord);
+      const canShowTimerTimestamp =
+        mappedStatus === 'in-session' || mappedStatus === 'completed';
       const defaultTherapist =
         allSpecialists.find(
           (s) => s.id !== 'spec-auto' && s.name === ord.therapistName
@@ -1253,9 +1280,11 @@ export function SpaCenterHomeScreen({
         specialistRole: ord.therapistRole || defaultTherapist.role,
         specialistPhoto: ord.therapistPhoto || defaultTherapist.photoUrl,
         customerPhoto: ord.customerPhoto || SPA_CUSTOMER_DEFAULT_PHOTO,
-        serviceStartedAtIso: ord.serviceStartedAtIso,
-        serviceTimeCompletedAtIso: ord.serviceTimeCompletedAtIso,
-        serviceCompletedAtIso: ord.serviceCompletedAtIso,
+        serviceStartedAtIso: canShowTimerTimestamp ? ord.serviceStartedAtIso : undefined,
+        serviceTimeCompletedAtIso: canShowTimerTimestamp
+          ? ord.serviceTimeCompletedAtIso
+          : undefined,
+        serviceCompletedAtIso: canShowTimerTimestamp ? ord.serviceCompletedAtIso : undefined,
         serviceElapsedSeconds: ord.serviceElapsedSeconds,
         baseDurationMinutes: ord.baseDurationMinutes || 60,
         timerEarningAmount: ord.timerEarningAmount,
@@ -1314,8 +1343,8 @@ export function SpaCenterHomeScreen({
   useEffect(() => {
     for (const b of syncedBookings) {
       if (
+        b.status !== 'in-session' ||
         !b.serviceStartedAtIso ||
-        b.status === 'cancelled' ||
         b.serviceCompletedAtIso
       ) {
         continue;
@@ -1413,6 +1442,7 @@ export function SpaCenterHomeScreen({
         category: 'refund',
         amount: target.total,
         subtitle: `Cancelled SPA #${bookingId}`,
+        serviceScope: 'spa',
       });
       if (refRes.ok) {
         setWalletBalance(refRes.balance);
@@ -1457,7 +1487,7 @@ export function SpaCenterHomeScreen({
         cancelledBy: actor,
         reason: reasonText,
       });
-    } else if (nextStatus === 'confirmed') {
+    } else if (nextStatus === 'confirmed' || nextStatus === 'specialist-assigned') {
       acceptFinanceOrder(bookingId, partnerSession?.name || selectedBranch.name);
     } else if (nextStatus === 'completed') {
       const resolvedType: CollectedPaymentType =
@@ -1472,16 +1502,18 @@ export function SpaCenterHomeScreen({
         collectedPaymentType: resolvedType,
         partnerName: partnerSession?.name || target?.specialistName || selectedBranch.name,
       });
-    } else if (nextStatus === 'specialist-assigned') {
-      setOrderLiveTrackingStage(bookingId, 2);
     } else if (nextStatus === 'en-route') {
+      setOrderLiveTrackingStage(bookingId, 2);
+    } else if (nextStatus === 'arrived') {
       setOrderLiveTrackingStage(bookingId, 3);
     } else if (nextStatus === 'in-session') {
-      setOrderLiveTrackingStage(bookingId, 4);
+      startSpaTimedService(bookingId);
     } else {
       advanceFinanceOrderFlow(bookingId);
     }
-    onOrderConfirmed(`Booking #${bookingId} updated to ${nextStatus.replace('-', ' ')}`);
+    const nextStageLabel =
+      BOOKING_STEPS.find((s) => s.key === nextStatus)?.label || nextStatus.replace('-', ' ');
+    onOrderConfirmed(`Booking #${bookingId} updated to ${nextStageLabel}`);
   };
 
   const [invoiceBill, setInvoiceBill] = useState<ServiceBillData | null>(null);
@@ -1644,27 +1676,24 @@ export function SpaCenterHomeScreen({
         session={session}
         onBack={onBack}
         onOrderConfirmed={onOrderConfirmed}
-        theme="dark"
+        theme="light"
       />
     );
   }
 
   return (
-    <div className="min-h-[100dvh] w-full overflow-x-clip flex flex-col bg-[#0a122a] text-on-surface relative">
+    <div className="spa-light-scope min-h-[100dvh] w-full overflow-x-clip flex flex-col bg-white text-slate-950 relative">
       {/* Top Header: LEFT = SPA CENTER, RIGHT = Home Service */}
-      <header className="sticky top-0 z-40 bg-[#050d25] border-b border-outline-variant/40 pt-safe">
+      <header className="sticky top-0 z-40 bg-white border-b border-slate-200 shadow-xs pt-safe">
         <div className="max-w-4xl mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={handleSpaBack}
-              aria-label="Back to Previous Screen"
-              className="w-9 h-9 rounded-xl bg-surface-container-high hover:bg-surface-container-highest border border-white/15 text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
-            >
-              <span className="material-symbols-outlined text-[18px]">arrow_back</span>
-            </button>
+            <SubAppMenuButton
+              currentServiceId="spa"
+              onGoHome={handleSpaBack}
+              variant="light"
+            />
             <h1
-              className="text-lg sm:text-xl font-extrabold tracking-tight text-white uppercase truncate"
+              className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-950 uppercase truncate"
               style={{ fontFamily: 'Space Grotesk, sans-serif' }}
             >
               SPA CENTER
@@ -1690,14 +1719,7 @@ export function SpaCenterHomeScreen({
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-4xl mx-auto px-3 sm:px-4 pt-4 pb-24 space-y-4">
-        <div className="rounded-xl px-3.5 py-2 bg-emerald-500/15 border border-emerald-400/40 text-emerald-200 text-xs font-bold flex items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5">
-            <span className="material-symbols-outlined text-[15px]">public</span>
-            <span>{getCustomerOrdersCountryBanner(session.customer?.countryCode || selectedCountry.code)}</span>
-          </span>
-          <span className="text-[10px] font-mono opacity-90">{selectedCountry.code}</span>
-        </div>
+      <main className="flex-1 w-full max-w-4xl mx-auto px-3 sm:px-4 pt-1.5 pb-24 space-y-2.5">
         {bottomTab === 'home' && (() => {
           const moroccanItem =
             allTreatments.find((t) => t.name.toLowerCase().includes('moroccan')) ??
@@ -1712,6 +1734,8 @@ export function SpaCenterHomeScreen({
             id: string;
             title: string;
             imageUrl: string;
+            icon: string;
+            iconBgClass: string;
             onOpen: () => void;
           };
 
@@ -1721,6 +1745,8 @@ export function SpaCenterHomeScreen({
               id: 'tile-cat-massage',
               title: 'Massage & Relaxation',
               imageUrl: SPA_IMAGES.massage,
+              icon: 'spa',
+              iconBgClass: 'bg-emerald-600 text-white',
               onOpen: () => {
                 setSelectedCategory('Massage & Relaxation');
                 setBottomTab('service');
@@ -1730,6 +1756,8 @@ export function SpaCenterHomeScreen({
               id: 'tile-cat-hair',
               title: 'Hair & Beard Grooming',
               imageUrl: SPA_IMAGES.salon,
+              icon: 'content_cut',
+              iconBgClass: 'bg-amber-600 text-white',
               onOpen: () => {
                 setSelectedCategory('Hair & Beard Grooming');
                 setBottomTab('service');
@@ -1740,6 +1768,8 @@ export function SpaCenterHomeScreen({
               id: 'tile-cat-facial-large',
               title: 'Facial & Skincare',
               imageUrl: SPA_IMAGES.facial,
+              icon: 'face_retouching_natural',
+              iconBgClass: 'bg-teal-600 text-white',
               onOpen: () => {
                 setSelectedCategory('Facial & Skincare');
                 setBottomTab('service');
@@ -1750,6 +1780,8 @@ export function SpaCenterHomeScreen({
               id: 'tile-cat-athome',
               title: 'At-Home Salon Visits',
               imageUrl: SPA_IMAGES.heroLounge,
+              icon: 'home',
+              iconBgClass: 'bg-orange-500 text-white',
               onOpen: () => {
                 setVisitMode('at-home');
                 setSelectedCategory('At-Home Salon Visits');
@@ -1760,6 +1792,8 @@ export function SpaCenterHomeScreen({
               id: 'tile-moroccan-bath',
               title: 'Moroccan Bath',
               imageUrl: moroccanItem?.imageUrl || SPA_IMAGES.heroLounge,
+              icon: 'hot_tub',
+              iconBgClass: 'bg-amber-700 text-white',
               onOpen: () => {
                 if (moroccanItem) {
                   openTreatmentBooking(moroccanItem);
@@ -1773,6 +1807,8 @@ export function SpaCenterHomeScreen({
               id: 'tile-top-branch-large',
               title: allBranches[0]?.name || 'Serenity Royal Spa & Hammam',
               imageUrl: allBranches[0]?.imageUrl || SPA_IMAGES.heroLounge,
+              icon: 'diamond',
+              iconBgClass: 'bg-[#00A651] text-white',
               onOpen: () => {
                 if (allBranches[0]) setSelectedBranchId(allBranches[0].id);
                 setVisitMode('in-center');
@@ -1782,21 +1818,32 @@ export function SpaCenterHomeScreen({
             },
           ];
 
+          const extraIconCycle = [
+            { icon: 'self_improvement', iconBgClass: 'bg-emerald-600 text-white' },
+            { icon: 'water_drop', iconBgClass: 'bg-teal-600 text-white' },
+            { icon: 'auto_awesome', iconBgClass: 'bg-amber-600 text-white' },
+            { icon: 'spa', iconBgClass: 'bg-orange-500 text-white' },
+          ];
+
           // Additional repeating groups (2 Small -> 1 Large) from treatments & centers
           const extraTreatmentTiles: HomePhotoTile[] = allTreatments
             .filter((t) => t.id !== moroccanItem?.id)
             .slice(0, 6)
-            .map((t) => ({
+            .map((t, idx) => ({
               id: `tile-treat-${t.id}`,
               title: cleanSpaServiceTitle(t.name),
               imageUrl: t.imageUrl,
+              icon: extraIconCycle[idx % extraIconCycle.length].icon,
+              iconBgClass: extraIconCycle[idx % extraIconCycle.length].iconBgClass,
               onOpen: () => openTreatmentBooking(t),
             }));
 
-          const extraBranchTiles: HomePhotoTile[] = allBranches.slice(1, 3).map((b) => ({
+          const extraBranchTiles: HomePhotoTile[] = allBranches.slice(1, 3).map((b, idx) => ({
             id: `tile-branch-${b.id}`,
             title: b.name,
             imageUrl: b.imageUrl,
+            icon: idx % 2 === 0 ? 'location_city' : 'workspace_premium',
+            iconBgClass: idx % 2 === 0 ? 'bg-amber-700 text-white' : 'bg-emerald-700 text-white',
             onOpen: () => {
               setSelectedBranchId(b.id);
               setVisitMode('in-center');
@@ -1884,99 +1931,37 @@ export function SpaCenterHomeScreen({
                 </section>
               )}
 
-              {/* Continuous Scrolling Service Name Ticker (Patti) */}
+              {/* Continuous Scrolling Service Name Ticker (Premium Beige / Gold Strip) */}
               <section
                 aria-label="Scrolling Spa Services"
-                className="w-full overflow-hidden rounded-xl bg-surface-container-low border border-secondary/35 py-2.5 shadow-sm"
+                className="w-full overflow-hidden rounded-2xl bg-gradient-to-r from-[#F5E6C8] via-[#EEDCB4] to-[#E8D5A8] border border-[#D4B97E] py-3 shadow-md"
               >
                 <div className="spa-service-ticker-track">
-                  {[...marqueeItems, ...marqueeItems].map((item, idx) => (
-                    <button
-                      key={`${item.id}-${idx}`}
-                      type="button"
-                      onClick={() => openTreatmentBooking(item)}
-                      className="inline-flex items-center gap-2.5 px-3 text-xs sm:text-sm font-bold text-white hover:text-secondary whitespace-nowrap cursor-pointer transition-colors"
-                    >
-                      <span>{cleanSpaServiceTitle(item.name)}</span>
-                      <span className="text-secondary text-sm leading-none">•</span>
-                    </button>
-                  ))}
-                </div>
-              </section>
-
-              {/* Live Spa Centers Google Map Card */}
-              <section className="rounded-2xl bg-surface-container-high border border-outline-variant/40 p-3 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                    <span className="text-xs font-extrabold text-white truncate">
-                      Spa Centers Live Google Map ({effectiveBranches.length} Locations)
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowSpaHomeBranchesMap((v) => !v)}
-                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer shrink-0 inline-flex items-center gap-1 ${
-                      showSpaHomeBranchesMap
-                        ? 'bg-primary-container border-primary-container text-white'
-                        : 'bg-surface-container-lowest border-surface-container-highest text-secondary hover:border-secondary'
-                    }`}
-                  >
-                    <span className="material-symbols-outlined text-[14px]">location_on</span>
-                    <span>{showSpaHomeBranchesMap ? 'Hide Map' : 'Open Live Map'}</span>
-                  </button>
-                </div>
-                {showSpaHomeBranchesMap && (() => {
-                  const centerCoords = resolveEntityCoords({
-                    countryCode: selectedCountry.code,
-                    countryName: selectedCountry.name,
-                  });
-                  const pins: ServiceMapPinItem[] = effectiveBranches.map((br, idx) => {
-                    const matchedProv = panel.providers.find(
-                      (p) => p.id === br.id || p.name.toLowerCase() === br.name.toLowerCase()
+                  {[...marqueeItems, ...marqueeItems].map((item, idx) => {
+                    const dotColors = [
+                      'bg-[#00A651]',
+                      'bg-[#D97706]',
+                      'bg-[#92400E]',
+                      'bg-[#0F766E]',
+                    ];
+                    const dotColor = dotColors[idx % dotColors.length];
+                    return (
+                      <button
+                        key={`${item.id}-${idx}`}
+                        type="button"
+                        onClick={() => openTreatmentBooking(item)}
+                        className="inline-flex items-center gap-2.5 px-3.5 text-xs sm:text-sm font-extrabold text-[#2B1D0E] hover:text-[#006837] whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <span className={`w-2 h-2 rounded-full ${dotColor} shrink-0 shadow-xs`} />
+                        <span>{cleanSpaServiceTitle(item.name)}</span>
+                      </button>
                     );
-                    const c = resolveEntityCoords({
-                      lat: matchedProv?.lat,
-                      lng: matchedProv?.lng,
-                      liveLocation: matchedProv?.registrationProfile?.liveLocation,
-                      mapPin: matchedProv?.registrationProfile?.mapPin,
-                      countryCode: selectedCountry.code,
-                      countryName: selectedCountry.name,
-                      city: matchedProv?.city,
-                      area: br.area,
-                      offsetIndex: idx,
-                    });
-                    return {
-                      id: br.id,
-                      label: br.name,
-                      subtitle: br.area,
-                      lat: c.lat,
-                      lng: c.lng,
-                      isOnline: matchedProv ? matchedProv.online : true,
-                    };
-                  });
-                  return (
-                    <MultiPinServiceMapCard
-                      apiKey={mapsConfig.apiKey}
-                      quotaExceeded={mapsConfig.quotaExceeded}
-                      title={`Spa Lounges Live Map (${selectedCountry.name})`}
-                      pins={pins}
-                      centerCoords={centerCoords}
-                      userGps={spaGpsCoords}
-                      region={selectedCountry.code}
-                      heightClass="h-48"
-                      darkTheme
-                      selectedPinId={selectedBranchId}
-                      onSelectPin={(pin) => {
-                        setSelectedBranchId(pin.id);
-                      }}
-                    />
-                  );
-                })()}
+                  })}
+                </div>
               </section>
 
-              {/* Editorial Home Photo Grid: Repeating 2 Small -> 1 Large Full-Width Pattern (Full Uncropped Photos) */}
-              <section aria-label="Spa Visual Showcase" className="space-y-3">
+              {/* Editorial Home Photo Grid: Repeating 2 Small -> 1 Large Full-Width Pattern */}
+              <section aria-label="Spa Visual Showcase" className="space-y-3.5">
                 {patternGroups.map((group, gIdx) =>
                   group.kind === 'pair' ? (
                     <div key={`pair-${gIdx}`} className="grid grid-cols-2 gap-3 items-stretch">
@@ -1985,21 +1970,28 @@ export function SpaCenterHomeScreen({
                           key={tile.id}
                           type="button"
                           onClick={tile.onOpen}
-                          className="group w-full rounded-2xl overflow-hidden border border-surface-container-highest hover:border-secondary/70 bg-surface-container-lowest text-left cursor-pointer shadow-md transition-all flex flex-col justify-between"
+                          className="group w-full h-full rounded-2xl overflow-hidden border border-[#E6D3A7] hover:border-[#C9A96E] bg-[#FFF8E7] text-left cursor-pointer shadow-md hover:shadow-lg transition-all flex flex-col p-0"
                         >
-                          <div className="w-full h-44 sm:h-56 bg-black/50 flex items-center justify-center overflow-hidden">
+                          <div className="w-full aspect-[4/3] bg-[#EFE2C6] overflow-hidden shrink-0">
                             <ResilientImage
                               src={tile.imageUrl}
                               alt={tile.title}
-                              className="w-full h-full object-contain block group-hover:scale-[1.02] transition-transform duration-300"
-                              fallbackGradient="from-emerald-950 to-slate-900"
+                              className="w-full h-full object-cover object-center block group-hover:scale-[1.03] transition-transform duration-300"
+                              fallbackGradient="from-[#F5E6C8] to-[#E8D5A8]"
                               fallbackIcon="spa"
                               fallbackLabel={tile.title}
                             />
                           </div>
-                          <div className="w-full px-3 py-2.5 bg-surface-container-high border-t border-surface-container-highest">
+                          <div className="w-full flex-1 px-3 py-3 bg-[#FFF8E7] border-t border-[#EBDAB2] flex items-center gap-2">
+                            <span
+                              className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 shadow-xs ${tile.iconBgClass}`}
+                            >
+                              <span className="material-symbols-outlined text-[14px]">
+                                {tile.icon}
+                              </span>
+                            </span>
                             <div
-                              className="text-xs sm:text-sm font-extrabold text-white leading-snug line-clamp-2"
+                              className="text-xs sm:text-sm font-extrabold text-[#2B1D0E] leading-snug line-clamp-2"
                               style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                             >
                               {cleanSpaServiceTitle(tile.title)}
@@ -2013,21 +2005,28 @@ export function SpaCenterHomeScreen({
                       key={`large-${group.item.id}-${gIdx}`}
                       type="button"
                       onClick={group.item.onOpen}
-                      className="group w-full rounded-2xl overflow-hidden border border-outline-variant/50 hover:border-secondary/80 bg-surface-container-lowest text-left cursor-pointer shadow-lg transition-all flex flex-col"
+                      className="group w-full rounded-2xl overflow-hidden border border-[#E6D3A7] hover:border-[#C9A96E] bg-[#FFF8E7] text-left cursor-pointer shadow-md hover:shadow-lg transition-all flex flex-col p-0"
                     >
-                      <div className="w-full bg-black/50 flex items-center justify-center overflow-hidden">
+                      <div className="w-full aspect-[16/9] bg-[#EFE2C6] overflow-hidden shrink-0">
                         <ResilientImage
                           src={group.item.imageUrl}
                           alt={group.item.title}
-                          className="w-full h-auto max-h-[520px] object-contain mx-auto block group-hover:scale-[1.01] transition-transform duration-300"
-                          fallbackGradient="from-emerald-950 via-teal-900 to-slate-900"
+                          className="w-full h-full object-cover object-center block group-hover:scale-[1.02] transition-transform duration-300"
+                          fallbackGradient="from-[#F5E6C8] via-[#EEDCB4] to-[#E8D5A8]"
                           fallbackIcon="spa"
                           fallbackLabel={group.item.title}
                         />
                       </div>
-                      <div className="w-full px-4 py-3 sm:px-5 bg-surface-container-high border-t border-surface-container-highest">
+                      <div className="w-full px-4 py-3.5 sm:px-5 bg-[#FFF8E7] border-t border-[#EBDAB2] flex items-center gap-3">
+                        <span
+                          className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 shadow-xs ${group.item.iconBgClass}`}
+                        >
+                          <span className="material-symbols-outlined text-[18px]">
+                            {group.item.icon}
+                          </span>
+                        </span>
                         <div
-                          className="text-base sm:text-xl font-extrabold text-white leading-tight"
+                          className="text-base sm:text-xl font-extrabold text-[#2B1D0E] leading-tight"
                           style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                         >
                           {cleanSpaServiceTitle(group.item.title)}
@@ -2041,72 +2040,72 @@ export function SpaCenterHomeScreen({
           );
         })()}
         {bottomTab === 'service' && bookingSuccess && (
-          <section className="rounded-2xl bg-surface-container-high border border-emerald-400/50 p-5 sm:p-6 space-y-5 shadow-xl">
+          <section className="rounded-2xl bg-slate-50 border border-emerald-400 p-5 sm:p-6 space-y-5 shadow-md">
             <div className="flex flex-col items-center text-center space-y-2.5">
-              <div className="w-16 h-16 rounded-full bg-emerald-500/20 border-2 border-emerald-400 flex items-center justify-center text-emerald-300">
+              <div className="w-16 h-16 rounded-full bg-emerald-100 border-2 border-emerald-500 flex items-center justify-center text-emerald-700">
                 <span className="material-symbols-outlined text-[36px]">check_circle</span>
               </div>
-              <span className="text-[11px] font-extrabold uppercase tracking-widest text-emerald-300">
+              <span className="text-[11px] font-extrabold uppercase tracking-widest text-emerald-700">
                 {bookingSuccess.paymentMethod === 'Cash'
                   ? 'Confirmed - Pay Cash After Service'
                   : 'Booking Confirmed · Spa Center Notified'}
               </span>
               <h2
-                className="text-xl sm:text-2xl font-extrabold text-white"
+                className="text-xl sm:text-2xl font-extrabold text-slate-950"
                 style={{ fontFamily: 'Space Grotesk, sans-serif' }}
               >
                 Booking ID #{bookingSuccess.id}
               </h2>
-              <p className="text-xs text-tertiary max-w-md">
+              <p className="text-xs text-slate-600 max-w-md">
                 {bookingSuccess.paymentMethod === 'Cash'
                   ? `Cash Booking confirmed! Spa Center & Therapist notified: "Cash Booking - Collect ${formatPrice(bookingSuccess.total)} After Service".`
                   : 'Your appointment has been sent to the Spa Center and added to your Orders tab for live tracking.'}
               </p>
             </div>
 
-            <div className="rounded-2xl bg-surface-container-lowest border border-surface-container-highest p-4 space-y-3 text-xs">
+            <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-3 text-xs">
               {bookingSuccess.items[0]?.imageUrl && (
-                <div className="w-full rounded-xl bg-black/50 border border-surface-container-highest overflow-hidden flex items-center justify-center">
+                <div className="w-full rounded-xl bg-slate-100 border border-slate-200 overflow-hidden flex items-center justify-center">
                   <ResilientImage
                     src={bookingSuccess.items[0].imageUrl}
                     alt={bookingSuccess.items[0].name}
                     className="w-full h-auto max-h-[380px] object-contain mx-auto block"
-                    fallbackGradient="from-emerald-950 via-teal-900 to-slate-900"
+                    fallbackGradient="from-emerald-100 via-teal-100 to-slate-200"
                     fallbackIcon="spa"
                     fallbackLabel={bookingSuccess.items[0].name}
                   />
                 </div>
               )}
-              <div className="flex items-center justify-between gap-2 pb-2 border-b border-surface-container-highest">
-                <span className="text-tertiary">Service</span>
-                <span className="font-bold text-white text-right">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200">
+                <span className="text-slate-600">Service</span>
+                <span className="font-bold text-slate-950 text-right">
                   {bookingSuccess.items.map((i) => `${i.name} (${i.duration})`).join(', ')}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-tertiary">Date &amp; Time</span>
-                <span className="font-bold text-white text-right">
+                <span className="text-slate-600">Date &amp; Time</span>
+                <span className="font-bold text-slate-950 text-right">
                   {bookingSuccess.dateLabel} · {bookingSuccess.timeSlot}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-tertiary">Mode</span>
+                <span className="text-slate-600">Mode</span>
                 <span className="font-bold text-primary text-right">
                   {bookingSuccess.visitMode === 'at-home' ? 'At-Home Visit' : 'In-Center Lounge'}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-tertiary">Therapist</span>
-                <span className="font-bold text-white text-right">
+                <span className="text-slate-600">Therapist</span>
+                <span className="font-bold text-slate-950 text-right">
                   {bookingSuccess.specialistName} ({bookingSuccess.specialistGenderPref})
                 </span>
               </div>
               <div className="flex items-start justify-between gap-2">
-                <span className="text-tertiary shrink-0">Location</span>
-                <span className="font-semibold text-white text-right">{bookingSuccess.address}</span>
+                <span className="text-slate-600 shrink-0">Location</span>
+                <span className="font-semibold text-slate-950 text-right">{bookingSuccess.address}</span>
               </div>
-              <div className="flex items-center justify-between gap-2 pt-2 border-t border-surface-container-highest">
-                <span className="text-tertiary">
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                <span className="text-slate-600">
                   {bookingSuccess.paymentMethod === 'Cash'
                     ? 'Payment (Cash After Service)'
                     : `Payment (${bookingSuccess.paymentMethod})`}
@@ -2140,7 +2139,7 @@ export function SpaCenterHomeScreen({
               <button
                 type="button"
                 onClick={() => void handleDownloadReceipt(bookingSuccess)}
-                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-surface-container-lowest border border-surface-container-highest hover:border-secondary text-white text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
+                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white border border-slate-300 hover:border-secondary text-slate-900 text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
               >
                 <span className="material-symbols-outlined text-[16px]">download</span>
                 <span>PDF Receipt</span>
@@ -2151,7 +2150,7 @@ export function SpaCenterHomeScreen({
                   setBookingSuccess(null);
                   setBookingTreatment(null);
                 }}
-                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-surface-container-lowest border border-surface-container-highest hover:border-primary-container text-tertiary hover:text-white text-xs font-bold cursor-pointer"
+                className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white border border-slate-300 hover:border-primary-container text-slate-700 hover:text-slate-950 text-xs font-bold cursor-pointer"
               >
                 Back to All Services
               </button>
@@ -2160,7 +2159,7 @@ export function SpaCenterHomeScreen({
         )}
 
         {bottomTab === 'service' && !bookingSuccess && bookingTreatment && (
-          <div className="space-y-4">
+          <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
@@ -2168,7 +2167,7 @@ export function SpaCenterHomeScreen({
                   setBookingTreatment(null);
                   setBookingError(null);
                 }}
-                className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-xl bg-surface-container-high border border-surface-container-highest hover:border-primary-container text-white text-xs font-bold cursor-pointer"
+                className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1 rounded-xl bg-slate-100 border border-slate-300 hover:border-primary-container text-slate-900 text-xs font-bold cursor-pointer"
               >
                 <span className="material-symbols-outlined text-[16px]">arrow_back</span>
                 <span>Back to All Services</span>
@@ -2178,47 +2177,57 @@ export function SpaCenterHomeScreen({
               </span>
             </div>
 
-            {/* Selected Service Detail Card (Full Uncropped Photo at Top + Details Below) */}
-            <section className="rounded-2xl overflow-hidden bg-surface-container-high border border-primary-container/45 shadow-lg">
+            {/* Selected Service Detail Card (Full Edge-to-Edge 16:9 Photo + Cream Price Area) */}
+            <section className="rounded-2xl overflow-hidden bg-[#FFF8E7] border border-[#E6D3A7] shadow-md">
               <div className="flex flex-col">
-                <div className="w-full bg-surface-container-lowest flex items-center justify-center overflow-hidden border-b border-surface-container-highest">
+                <div className="relative w-full aspect-[16/9] overflow-hidden bg-[#EFE2C6] m-0 p-0">
+                  <div className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5 flex-wrap">
+                    <span className="px-2.5 py-0.5 rounded-full bg-[#1E293B]/90 text-[10px] font-bold text-white shadow">
+                      {bookingTreatment.duration}
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-amber-400 text-[10px] font-extrabold text-[#2B1D0E] shadow">
+                      {bookingTreatment.wing === 'Gents' ? 'Men / Gents' : bookingTreatment.wing}
+                    </span>
+                  </div>
                   <ResilientImage
                     src={bookingTreatment.imageUrl}
                     alt={bookingTreatment.name}
-                    className="w-full h-auto max-h-[560px] object-contain mx-auto block"
+                    className="w-full h-full object-cover object-center block"
                     fallbackGradient="from-emerald-950 via-teal-900 to-slate-900"
                     fallbackIcon="spa"
                     fallbackLabel={bookingTreatment.category}
                   />
                 </div>
-                <div className="p-4 space-y-2.5 flex flex-col justify-between">
+                <div className="bg-[#FFF8E7] border-t border-[#E6D3A7] p-4 space-y-2.5 flex flex-col justify-between">
                   <div>
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-primary font-bold">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[#6B4F35] font-bold">
                       <span>
                         {bookingTreatment.category} · {bookingTreatment.duration} ·{' '}
                         {bookingTreatment.wing === 'Gents' ? 'Men / Gents' : bookingTreatment.wing}
                       </span>
-                      <span className="text-secondary shrink-0">
+                      <span className="text-[#92400E] shrink-0">
                         ★ {bookingTreatment.rating} ({bookingTreatment.reviewsCount})
                       </span>
                     </div>
                     <h2
-                      className="text-lg sm:text-xl font-extrabold text-white mt-1"
+                      className="text-lg sm:text-xl font-extrabold text-[#2B1D0E] mt-1"
                       style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                     >
                       {cleanSpaServiceTitle(bookingTreatment.name)}
                     </h2>
-                    <p className="text-xs text-tertiary mt-1 leading-relaxed">
+                    <p className="text-xs text-[#5C3D22] mt-1 leading-relaxed">
                       {bookingTreatment.description}
                     </p>
-                    <div className="mt-2 text-[11px] text-slate-300">
+                    <div className="mt-2 text-[11px] font-medium text-[#6B4F35]">
                       Includes: {bookingTreatment.inclusions.join(' · ')}
                     </div>
                   </div>
-                  <div className="pt-2 border-t border-surface-container-highest flex items-center justify-between">
-                    <span className="text-[11px] text-tertiary">Session Price · {bookingTreatment.duration}</span>
+                  <div className="pt-2.5 border-t border-[#E6D3A7] flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-[#6B4F35]">
+                      Session Price · {bookingTreatment.duration}
+                    </span>
                     <span
-                      className="text-lg font-extrabold text-secondary tabular-nums"
+                      className="text-lg font-extrabold text-[#3B2314] tabular-nums"
                       style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                     >
                       {formatPrice(bookingTreatment.priceAmount)}
@@ -2233,7 +2242,7 @@ export function SpaCenterHomeScreen({
               {/* 1. At-Home vs In-Center */}
               <section className="rounded-2xl bg-surface-container-high border border-outline-variant/40 p-4 space-y-3">
                 <h3
-                  className="text-xs sm:text-sm font-bold text-white uppercase tracking-wide"
+                  className="text-xs sm:text-sm font-bold text-slate-950 uppercase tracking-wide"
                   style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                 >
                   1. Choose Visit Type
@@ -2306,7 +2315,7 @@ export function SpaCenterHomeScreen({
                     <div className="flex items-center justify-between gap-2">
                       <label
                         htmlFor="spaBookingAddress"
-                        className="text-xs font-bold text-white"
+                        className="text-xs font-bold text-slate-900"
                       >
                         Home / Hotel Address
                       </label>
@@ -2325,7 +2334,7 @@ export function SpaCenterHomeScreen({
                       value={address}
                       onChange={(e) => setAddress(e.target.value)}
                       placeholder="Villa / Apartment / Hotel Room No. & Area"
-                      className="w-full bg-surface-container-lowest border border-surface-container-highest rounded-xl px-3 py-2.5 text-xs text-white placeholder-tertiary/60 focus:outline-none focus:border-primary-container"
+                      className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2.5 text-xs text-slate-950 placeholder-slate-400 focus:outline-none focus:border-primary-container"
                     />
                     {(() => {
                       const homeCoords =
@@ -2351,14 +2360,13 @@ export function SpaCenterHomeScreen({
                               `GPS Pin (${next.lat.toFixed(4)}, ${next.lng.toFixed(4)}) · ${selectedCountry.name}`
                             );
                           }}
-                          darkTheme
                         />
                       );
                     })()}
                   </div>
                 ) : (
-                  <div className="space-y-2.5 pt-2 border-t border-surface-container-highest">
-                    <div className="text-xs font-bold text-white">Select Spa Center Branch</div>
+                  <div className="space-y-2.5 pt-2 border-t border-slate-200">
+                    <div className="text-xs font-bold text-slate-950">Select Spa Center Branch</div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       {effectiveBranches.map((branch) => {
                         const active = selectedBranchId === branch.id;
@@ -2370,24 +2378,24 @@ export function SpaCenterHomeScreen({
                             onClick={() => setSelectedBranchId(branch.id)}
                             className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                               active
-                                ? 'bg-surface-container-lowest border-secondary shadow'
+                                ? 'bg-white border-secondary shadow-sm ring-1 ring-secondary/30'
                                 : promo.isFeatured
-                                  ? 'bg-emerald-950/50 border-emerald-400/60 hover:border-emerald-300'
-                                  : 'bg-surface-container-low border-surface-container-highest hover:border-tertiary/50'
+                                  ? 'bg-emerald-50 border-emerald-400 hover:border-emerald-500'
+                                  : 'bg-white border-slate-200 hover:border-slate-400'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-1">
-                              <span className="text-xs font-bold text-white leading-snug truncate">
+                              <span className="text-xs font-bold text-slate-950 leading-snug truncate">
                                 {branch.name}
                               </span>
                               <span className="text-[10px] font-bold text-secondary shrink-0">
                                 ★ {branch.rating}
                               </span>
                             </div>
-                            <div className="text-[11px] text-tertiary mt-1">
+                            <div className="text-[11px] text-slate-600 mt-1">
                               {branch.area} · {branch.distance}
                             </div>
-                            <div className="text-[10px] text-emerald-400 font-semibold mt-1">
+                            <div className="text-[10px] text-emerald-700 font-semibold mt-1">
                               {branch.hours}
                             </div>
                           </button>
@@ -2420,7 +2428,6 @@ export function SpaCenterHomeScreen({
                           address={`${selectedBranch.area} · ${selectedBranch.hours}`}
                           region={selectedCountry.code}
                           heightClass="h-40"
-                          darkTheme
                         />
                       );
                     })()}
@@ -2433,16 +2440,16 @@ export function SpaCenterHomeScreen({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3
-                      className="text-xs sm:text-sm font-bold text-white uppercase tracking-wide"
+                      className="text-xs sm:text-sm font-bold text-slate-950 uppercase tracking-wide"
                       style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                     >
                       2. Select Date &amp; Time
                     </h3>
-                    <p className="text-[11px] text-tertiary mt-0.5">
+                    <p className="text-[11px] text-slate-600 mt-0.5">
                       Pick any date first, then choose any open time slot below.
                     </p>
                   </div>
-                  <label className="inline-flex items-center gap-1.5 rounded-xl bg-surface-container-lowest border border-surface-container-highest px-2.5 py-1.5 text-[11px] font-bold text-secondary cursor-pointer">
+                  <label className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-slate-300 px-2.5 py-1.5 text-[11px] font-bold text-secondary cursor-pointer">
                     <span className="material-symbols-outlined text-[15px]">calendar_month</span>
                     <span>Calendar:</span>
                     <input
@@ -2452,7 +2459,7 @@ export function SpaCenterHomeScreen({
                       onChange={(e) => {
                         if (e.target.value) setSelectedDayId(e.target.value);
                       }}
-                      className="bg-transparent text-white text-[11px] font-bold focus:outline-none cursor-pointer"
+                      className="bg-transparent text-slate-950 text-[11px] font-bold focus:outline-none cursor-pointer"
                     />
                   </label>
                 </div>
@@ -2469,7 +2476,7 @@ export function SpaCenterHomeScreen({
                         className={`min-h-[46px] px-3.5 py-1.5 rounded-xl border text-center shrink-0 cursor-pointer transition-colors ${
                           active
                             ? 'bg-primary-container border-primary-container text-white shadow'
-                            : 'bg-surface-container-lowest border-surface-container-highest text-tertiary hover:text-white'
+                            : 'bg-white border-slate-200 text-slate-700 hover:text-slate-950 hover:border-slate-400'
                         }`}
                       >
                         <div className="text-[11px] font-bold leading-tight">{day.label}</div>
@@ -2480,9 +2487,9 @@ export function SpaCenterHomeScreen({
                 </div>
 
                 {/* Time Selection (Independent Custom Grid 09:00 AM - 09:00 PM) */}
-                <div className="space-y-2 pt-2 border-t border-surface-container-highest">
+                <div className="space-y-2 pt-2 border-t border-slate-200">
                   <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-bold text-white">
+                    <span className="font-bold text-slate-950">
                       Select Time for {selectedDayObj.label}, {selectedDayObj.sub}
                     </span>
                     <span className="font-extrabold text-secondary">{selectedTimeSlot}</span>
@@ -2502,15 +2509,15 @@ export function SpaCenterHomeScreen({
                           }}
                           className={`min-h-[42px] px-2 py-1.5 rounded-xl text-[11px] font-bold border transition-colors flex flex-col items-center justify-center ${
                             isDisabled
-                              ? 'bg-surface-container-lowest/60 border-surface-container-highest text-tertiary/45 cursor-not-allowed opacity-50'
+                              ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed opacity-70'
                               : active
-                                ? 'bg-secondary border-secondary text-black shadow cursor-pointer'
-                                : 'bg-surface-container-lowest border-surface-container-highest text-white/90 hover:border-secondary/60 cursor-pointer'
+                                ? 'bg-secondary border-secondary text-white shadow cursor-pointer'
+                                : 'bg-white border-slate-200 text-slate-900 hover:border-secondary/60 cursor-pointer'
                           }`}
                         >
                           <span className={isDisabled ? 'line-through' : ''}>{slot}</span>
                           {isDisabled && (
-                            <span className="text-[9px] font-semibold text-tertiary/70 leading-tight">
+                            <span className="text-[9px] font-semibold text-slate-500 leading-tight">
                               {unavailableReason}
                             </span>
                           )}
@@ -2525,7 +2532,7 @@ export function SpaCenterHomeScreen({
               <section className="rounded-2xl bg-surface-container-high border border-outline-variant/40 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3
-                    className="text-xs sm:text-sm font-bold text-white uppercase tracking-wide"
+                    className="text-xs sm:text-sm font-bold text-slate-950 uppercase tracking-wide"
                     style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                   >
                     3. Select Therapist &amp; Session Setup
@@ -2579,7 +2586,7 @@ export function SpaCenterHomeScreen({
                         )}
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-bold text-white truncate">
+                            <span className="text-xs font-bold text-slate-950 truncate">
                               {spec.name}
                             </span>
                             <span className="text-[10px] font-bold text-secondary shrink-0">
@@ -2632,7 +2639,7 @@ export function SpaCenterHomeScreen({
                       id="spaAromaSelect"
                       value={aromaOil}
                       onChange={(e) => setAromaOil(e.target.value)}
-                      className="w-full bg-surface-container-lowest border border-surface-container-highest rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-primary-container"
+                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-950 focus:outline-none focus:border-primary-container"
                     >
                       {SPA_AROMA_OILS.map((oil) => (
                         <option key={oil} value={oil}>
@@ -2648,15 +2655,15 @@ export function SpaCenterHomeScreen({
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                   placeholder="Special requests (allergy notes, gate code, quiet suite)..."
-                  className="w-full bg-surface-container-lowest border border-surface-container-highest rounded-xl px-3 py-2.5 text-xs text-white placeholder-tertiary/60 focus:outline-none focus:border-primary-container"
+                  className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2.5 text-xs text-slate-950 placeholder-slate-400 focus:outline-none focus:border-primary-container"
                 />
               </section>
 
               {/* 4. Direct Payment Options & Confirm */}
-              <section className="rounded-2xl bg-surface-container-high border border-outline-variant/40 p-4 space-y-3 shadow-lg">
+              <section className="rounded-2xl bg-surface-container-high border border-outline-variant/40 p-4 space-y-3 shadow-sm">
                 <div className="flex items-center justify-between gap-2">
                   <h3
-                    className="text-xs sm:text-sm font-bold text-white uppercase tracking-wide"
+                    className="text-xs sm:text-sm font-bold text-slate-950 uppercase tracking-wide"
                     style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                   >
                     4. Payment Method &amp; Confirm
@@ -2681,8 +2688,8 @@ export function SpaCenterHomeScreen({
                         }}
                         className={`min-h-[44px] py-2 px-2 rounded-xl text-xs font-bold border cursor-pointer transition-colors ${
                           paymentMethod === pm
-                            ? 'bg-secondary border-secondary text-black'
-                            : 'bg-surface-container-lowest border-surface-container-highest text-tertiary hover:text-white'
+                            ? 'bg-secondary border-secondary text-white'
+                            : 'bg-white border-slate-200 text-slate-700 hover:text-slate-950 hover:border-slate-400'
                         }`}
                       >
                         {pm === 'Card'
@@ -2703,8 +2710,8 @@ export function SpaCenterHomeScreen({
                     }}
                     className={`w-full min-h-[48px] px-4 py-2.5 rounded-xl border text-left flex items-center justify-between gap-3 cursor-pointer transition-all ${
                       paymentMethod === 'Cash'
-                        ? 'bg-emerald-500 border-emerald-400 text-black shadow-md'
-                        : 'bg-surface-container-lowest border-emerald-500/40 text-white hover:border-emerald-400'
+                        ? 'bg-emerald-600 border-emerald-600 text-white shadow-md'
+                        : 'bg-white border-emerald-400 text-slate-950 hover:border-emerald-600'
                     }`}
                   >
                     <div className="flex items-center gap-2.5">
@@ -2715,7 +2722,7 @@ export function SpaCenterHomeScreen({
                         </div>
                         <div
                           className={`text-[10px] ${
-                            paymentMethod === 'Cash' ? 'text-black/80 font-semibold' : 'text-tertiary'
+                            paymentMethod === 'Cash' ? 'text-emerald-50 font-semibold' : 'text-slate-600'
                           }`}
                         >
                           Pay cash directly after your {visitMode === 'at-home' ? 'At-Home' : 'In-Center'} service · No card needed
@@ -2729,13 +2736,13 @@ export function SpaCenterHomeScreen({
                 )}
 
                 {paymentMethod === 'Cash' && (
-                  <div className="rounded-xl bg-emerald-950/60 border border-emerald-400/40 px-3 py-2.5 text-[11px] text-emerald-100 space-y-1">
-                    <div className="font-extrabold text-white">
+                  <div className="rounded-xl bg-emerald-50 border border-emerald-300 px-3 py-2.5 text-[11px] text-emerald-900 space-y-1">
+                    <div className="font-extrabold text-emerald-950">
                       Confirmed Instantly — Pay Cash After Service
                     </div>
                     <div>
                       Your booking confirms immediately without online payment. Pay{' '}
-                      <strong className="text-emerald-200">{formatPrice(totalBill)}</strong> in cash
+                      <strong className="text-emerald-950">{formatPrice(totalBill)}</strong> in cash
                       once your Spa session is complete.
                     </div>
                   </div>
@@ -2744,15 +2751,15 @@ export function SpaCenterHomeScreen({
                 {(paymentMethod === 'Company Bank' ||
                   paymentMethod === 'Mobile Pay' ||
                   paymentMethod === 'Global Bank') && (
-                  <div className="rounded-xl bg-purple-950/60 border border-purple-400/40 px-3 py-2.5 text-[11px] text-purple-100 space-y-1">
-                    <div className="font-extrabold text-white">
+                  <div className="rounded-xl bg-purple-50 border border-purple-300 px-3 py-2.5 text-[11px] text-purple-900 space-y-1">
+                    <div className="font-extrabold text-purple-950">
                       {countryPay.flag} {countryPay.countryName} ({countryPay.currencyCode}) · Transfer Details
                     </div>
                     <div>
                       <strong>Banks:</strong> {countryPay.bankNames.join(', ')} ·{' '}
                       <strong>Mobile Pay:</strong> {countryPay.mobileNames.join(', ')}
                     </div>
-                    <div className="text-[10px] text-purple-200">
+                    <div className="text-[10px] text-purple-800">
                       You can upload your payment screenshot right after confirmation in the Order tab.
                     </div>
                   </div>
@@ -2760,24 +2767,24 @@ export function SpaCenterHomeScreen({
 
                 {/* Totals */}
                 <div className="space-y-1.5 text-xs pt-1">
-                  <div className="flex items-center justify-between text-tertiary">
+                  <div className="flex items-center justify-between text-slate-600">
                     <span>{bookingTreatment.name} ({bookingTreatment.duration})</span>
-                    <span className="text-white font-semibold tabular-nums">
+                    <span className="text-slate-950 font-semibold tabular-nums">
                       {formatPrice(subtotal)}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between text-tertiary">
+                  <div className="flex items-center justify-between text-slate-600">
                     <span>
                       {visitMode === 'at-home'
                         ? 'Sanitized Home Kit & Travel'
                         : 'Private Suite Preparation'}
                     </span>
-                    <span className="text-white font-semibold tabular-nums">
+                    <span className="text-slate-950 font-semibold tabular-nums">
                       {visitMode === 'in-center' ? 'Complimentary' : formatPrice(serviceFee)}
                     </span>
                   </div>
-                  <div className="pt-2 border-t border-surface-container-highest flex items-center justify-between text-sm font-bold">
-                    <span className="text-white">
+                  <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-sm font-bold">
+                    <span className="text-slate-950">
                       {paymentMethod === 'Cash' ? 'Total Payable After Service' : 'Total Payable'}
                     </span>
                     <span className="text-secondary text-base tabular-nums">
@@ -2787,19 +2794,36 @@ export function SpaCenterHomeScreen({
                 </div>
 
                 {bookingError && (
-                  <div className="rounded-xl bg-rose-500/15 border border-rose-400/40 px-3 py-2.5 text-xs text-rose-200 flex items-center justify-between gap-2 flex-wrap">
+                  <div className="rounded-xl bg-rose-50 border border-rose-300 px-3 py-2.5 text-xs text-rose-800 flex items-center justify-between gap-2 flex-wrap font-semibold">
                     <span>{bookingError}</span>
                     {paymentMethod === 'Wallet' && (
                       <button
                         type="button"
                         onClick={() => setBottomTab('wallet')}
-                        className="px-3 py-1 rounded-lg bg-secondary text-black text-[11px] font-extrabold cursor-pointer"
+                        className="px-3 py-1 rounded-lg bg-secondary text-white text-[11px] font-extrabold cursor-pointer"
                       >
                         Top Up Wallet →
                       </button>
                     )}
                   </div>
                 )}
+
+                <CustomerRangeDebugBanner
+                  serviceId="spa"
+                  countryCode={session.customer?.countryCode || selectedCountry.code}
+                  city={selectedBranch.area}
+                  address={
+                    visitMode === 'in-center'
+                      ? `${selectedBranch.name} (${selectedBranch.area})`
+                      : address.trim() || 'Confirmed Home Address'
+                  }
+                  preferredPartnerId={partnerSession?.id || selectedBranch.id}
+                  preferredPartnerName={
+                    partnerSession?.name || bookingTreatment.partnerName || selectedBranch.name
+                  }
+                  specialtyHint={bookingTreatment.name}
+                  theme="light"
+                />
 
                 <button
                   type="submit"
@@ -2904,7 +2928,7 @@ export function SpaCenterHomeScreen({
               <section className="rounded-2xl bg-surface-container-high border border-outline-variant/40 p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <h2
-                    className="text-xs sm:text-sm font-extrabold text-white tracking-tight"
+                    className="text-xs sm:text-sm font-extrabold text-slate-950 tracking-tight"
                     style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                   >
                     Our Spa Staff &amp; Therapists
@@ -2929,8 +2953,8 @@ export function SpaCenterHomeScreen({
                           }}
                           className={`min-w-[168px] max-w-[190px] shrink-0 rounded-xl border p-2.5 text-left flex items-center gap-2.5 transition-all cursor-pointer ${
                             active
-                              ? 'bg-surface-container-lowest border-secondary shadow'
-                              : 'bg-surface-container-low border-surface-container-highest hover:border-primary-container/60'
+                              ? 'bg-white border-secondary shadow-sm'
+                              : 'bg-white border-slate-200 hover:border-primary-container/60'
                           }`}
                         >
                           {spec.photoUrl ? (
@@ -2940,12 +2964,12 @@ export function SpaCenterHomeScreen({
                               className="w-11 h-11 rounded-full object-cover border border-secondary/60 shrink-0"
                             />
                           ) : (
-                            <div className="w-11 h-11 rounded-full bg-primary-container/25 border border-primary-container/50 flex items-center justify-center text-xs font-extrabold text-white shrink-0">
+                            <div className="w-11 h-11 rounded-full bg-orange-100 border border-orange-300 flex items-center justify-center text-xs font-extrabold text-primary shrink-0">
                               {spec.name.charAt(0).toUpperCase()}
                             </div>
                           )}
                           <div className="min-w-0">
-                            <div className="text-xs font-extrabold text-white truncate">
+                            <div className="text-xs font-extrabold text-slate-950 truncate">
                               {spec.name}
                             </div>
                             <div className="text-[10px] text-primary font-semibold truncate">
@@ -2973,13 +2997,13 @@ export function SpaCenterHomeScreen({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search massage, hydra facial, haircut, mani-pedi..."
-                  className="w-full bg-surface-container-lowest border border-surface-container-highest rounded-xl pl-10 pr-3 py-2.5 text-xs text-white placeholder-tertiary/60 focus:outline-none focus:border-primary-container"
+                  className="w-full bg-white border border-slate-300 rounded-xl pl-10 pr-3 py-2.5 text-xs text-slate-950 placeholder-slate-400 focus:outline-none focus:border-primary-container"
                 />
               </div>
 
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <h2
-                  className="text-sm sm:text-base font-extrabold text-white tracking-tight"
+                  className="text-sm sm:text-base font-extrabold text-slate-950 tracking-tight"
                   style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                 >
                   Spa - Men / Ladies Menu
@@ -2994,8 +3018,8 @@ export function SpaCenterHomeScreen({
                         onClick={() => setWingFilter(wing)}
                         className={`px-3 py-1.5 rounded-lg text-[11px] font-bold whitespace-nowrap border transition-colors cursor-pointer ${
                           active
-                            ? 'bg-secondary border-secondary text-black'
-                            : 'bg-surface-container-low border-surface-container-highest text-tertiary hover:text-white'
+                            ? 'bg-secondary border-secondary text-white'
+                            : 'bg-slate-100 border-slate-200 text-slate-700 hover:text-slate-950'
                         }`}
                       >
                         {wing === 'All'
@@ -3021,7 +3045,7 @@ export function SpaCenterHomeScreen({
                       className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap border transition-colors cursor-pointer ${
                         active
                           ? 'bg-primary-container border-primary-container text-white'
-                          : 'bg-surface-container-low border-surface-container-highest text-tertiary hover:text-white'
+                          : 'bg-slate-100 border-slate-200 text-slate-700 hover:text-slate-950'
                       }`}
                     >
                       {cat}
@@ -3034,11 +3058,11 @@ export function SpaCenterHomeScreen({
             {/* Clean Menu & Service Grid (Only Name + Price + BOOK — Zero Press Text) */}
             <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {filteredTreatments.length === 0 ? (
-                <div className="sm:col-span-2 rounded-2xl bg-surface-container-low border border-surface-container-highest p-6 text-center space-y-1.5">
-                  <span className="material-symbols-outlined text-[28px] text-tertiary">
+                <div className="sm:col-span-2 rounded-2xl bg-slate-50 border border-slate-200 p-6 text-center space-y-1.5">
+                  <span className="material-symbols-outlined text-[28px] text-slate-400">
                     spa
                   </span>
-                  <p className="text-xs text-tertiary">
+                  <p className="text-xs text-slate-600">
                     No treatments match this filter. Try switching wing or clearing your search.
                   </p>
                 </div>
@@ -3049,51 +3073,51 @@ export function SpaCenterHomeScreen({
                   return (
                     <div
                       key={item.id}
-                      className={`rounded-2xl overflow-hidden border transition-all flex flex-col justify-between ${
+                      className={`rounded-2xl overflow-hidden border transition-all flex flex-col justify-between bg-[#FFF8E7] ${
                         promo.isFeatured
-                          ? 'bg-surface-container-low border-emerald-400/60 shadow-md'
-                          : 'bg-surface-container-low border-surface-container-highest hover:border-primary-container/60'
+                          ? 'border-emerald-500 shadow-md'
+                          : 'border-[#E6D3A7] hover:border-[#FF6B00]/60 shadow-sm'
                       }`}
                     >
-                      <div className="px-3 py-2 bg-surface-container-high border-b border-surface-container-highest flex items-center gap-1.5 flex-wrap">
-                        {promo.isFeatured && (
-                          <span className="px-2 py-0.5 rounded-md bg-emerald-500 text-white text-[10px] font-extrabold uppercase tracking-wider shadow">
-                            {promo.badgeLabel}
+                      <div className="relative w-full aspect-[16/9] overflow-hidden bg-[#EFE2C6] m-0 p-0">
+                        <div className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5 flex-wrap">
+                          {promo.isFeatured && (
+                            <span className="px-2.5 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-extrabold uppercase tracking-wider shadow">
+                              {promo.badgeLabel}
+                            </span>
+                          )}
+                          <span className="px-2.5 py-0.5 rounded-full bg-[#1E293B]/90 text-[10px] font-bold text-white shadow">
+                            {item.duration}
                           </span>
-                        )}
-                        <span className="px-2 py-0.5 rounded-md bg-black/70 text-[10px] font-bold text-white">
-                          {item.duration}
-                        </span>
-                        <span className="px-2 py-0.5 rounded-md bg-secondary/90 text-[10px] font-bold text-black">
-                          {item.wing === 'Gents' ? 'Men / Gents' : item.wing}
-                        </span>
-                      </div>
-                      <div className="w-full bg-surface-container-lowest flex items-center justify-center overflow-hidden">
+                          <span className="px-2.5 py-0.5 rounded-full bg-amber-400 text-[10px] font-extrabold text-[#2B1D0E] shadow">
+                            {item.wing === 'Gents' ? 'Men / Gents' : item.wing}
+                          </span>
+                        </div>
                         <ResilientImage
                           src={item.imageUrl}
                           alt={cleanTitle}
-                          className="w-full h-auto max-h-[420px] object-contain mx-auto block"
-                          fallbackGradient="from-emerald-950 via-teal-900 to-slate-900"
+                          className="w-full h-full object-cover object-center block"
+                          fallbackGradient="from-emerald-100 via-teal-100 to-slate-200"
                           fallbackIcon="spa"
                           fallbackLabel={item.category}
                         />
                       </div>
 
-                      <div className="p-3.5 flex-1 flex flex-col justify-between gap-3">
+                      <div className="bg-[#FFF8E7] border-t border-[#E6D3A7] p-3.5 flex-1 flex flex-col justify-between gap-3">
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <h3 className="text-sm font-bold text-white leading-snug">
+                            <h3 className="text-sm font-extrabold text-[#2B1D0E] leading-snug">
                               {cleanTitle}
                             </h3>
-                            <div className="text-[11px] text-tertiary mt-0.5">
+                            <div className="text-[11px] font-semibold text-[#6B4F35] mt-0.5">
                               {item.duration} · {item.category}
                             </div>
                           </div>
                         </div>
 
-                        <div className="pt-2.5 border-t border-surface-container-highest flex items-center justify-between gap-3">
+                        <div className="pt-2.5 border-t border-[#E6D3A7]/80 flex items-center justify-between gap-3">
                           <span
-                            className="text-base font-extrabold text-secondary tabular-nums block"
+                            className="text-base font-extrabold text-[#3B2314] tabular-nums block"
                             style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                           >
                             {formatPrice(item.priceAmount)}
@@ -3102,7 +3126,7 @@ export function SpaCenterHomeScreen({
                           <button
                             type="button"
                             onClick={() => openTreatmentBooking(item)}
-                            className="min-h-[40px] px-5 py-2 rounded-xl bg-primary-container hover:bg-primary-container/90 text-white text-xs sm:text-sm font-extrabold uppercase tracking-wider shadow-md shadow-primary-container/25 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+                            className="min-h-[40px] px-5 py-2 rounded-xl bg-[#FF6B00] hover:bg-[#EA580C] text-white text-xs sm:text-sm font-extrabold uppercase tracking-wider shadow-md shadow-orange-500/25 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
                             style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                           >
                             BOOK
@@ -3150,16 +3174,16 @@ export function SpaCenterHomeScreen({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h3
-                    className="text-sm font-bold text-white"
+                    className="text-sm font-bold text-slate-950"
                     style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                   >
                     SPA Bookings &amp; Live Status
                   </h3>
-                  <p className="text-[11px] text-tertiary">
+                  <p className="text-[11px] text-slate-600">
                     Only SPA Center &amp; At-Home Salon bookings appear here
                   </p>
                 </div>
-                <span className="px-2.5 py-1 rounded-full bg-surface-container-lowest border border-surface-container-highest text-[11px] font-bold text-secondary shrink-0">
+                <span className="px-2.5 py-1 rounded-full bg-white border border-slate-300 text-[11px] font-bold text-secondary shrink-0">
                   {syncedBookings.length} SPA
                 </span>
               </div>
@@ -3167,17 +3191,17 @@ export function SpaCenterHomeScreen({
                 filter={customerOrderFilter}
                 onChange={setCustomerOrderFilter}
                 counts={spaCounts}
-                theme="dark"
+                theme="light"
               />
             </div>
 
             {syncedBookings.length === 0 ? (
-              <div className="rounded-2xl bg-surface-container-high border border-outline-variant/40 p-6 text-center space-y-2.5">
+              <div className="rounded-2xl bg-slate-50 border border-slate-200 p-6 text-center space-y-2.5">
                 <span className="material-symbols-outlined text-[36px] text-primary">
                   event_available
                 </span>
-                <h3 className="text-sm font-bold text-white">No Spa Bookings Yet</h3>
-                <p className="text-xs text-tertiary max-w-sm mx-auto">
+                <h3 className="text-sm font-bold text-slate-950">No Spa Bookings Yet</h3>
+                <p className="text-xs text-slate-600 max-w-sm mx-auto">
                   Choose an At-Home Salon Visit or In-Center Luxury Suite from Service to track
                   your live appointment here.
                 </p>
@@ -3192,7 +3216,7 @@ export function SpaCenterHomeScreen({
             ) : (
               <>
                 <CustomerPaymentProofBox
-                  variant="dark"
+                  variant="light"
                   serviceId="spa"
                   serviceName="SPA Center + Home"
                   defaultAmount={syncedBookings[0].total}
@@ -3210,45 +3234,50 @@ export function SpaCenterHomeScreen({
                   </div>
                 ) : (
                   filteredSpaBookings.map((booking) => {
+                const finRec = finance.orders.find((f) => f.id === booking.id);
                 const currentIdx = BOOKING_STEPS.findIndex((s) => s.key === booking.status);
+                const fallbackStage = Math.max(
+                  0,
+                  Math.min(5, currentIdx >= 0 ? currentIdx : booking.status === 'specialist-assigned' ? 1 : 0)
+                );
+                const effectiveStageIdx =
+                  typeof finRec?.flowStageIndex === 'number'
+                    ? Math.max(0, Math.min(5, finRec.flowStageIndex))
+                    : fallbackStage;
                 const isCashBooking = booking.paymentMethod === 'Cash';
                 const statusBadgeLabel =
                   booking.status === 'cancelled'
                     ? 'Cancelled'
-                    : isCashBooking && (booking.status === 'pending' || booking.status === 'confirmed')
-                      ? 'Confirmed - Pay Cash After Service'
-                      : booking.status === 'pending'
-                        ? 'Pending Acceptance'
-                        : booking.status === 'confirmed'
-                          ? 'Accepted & Confirmed'
-                          : booking.status.replace('-', ' ');
+                    : isCashBooking && effectiveStageIdx === 0
+                      ? 'Order Placed · Cash'
+                      : SPA_LIVE_TRACKING_STEPS[effectiveStageIdx] || 'Order Placed';
                 return (
                   <div
                     key={booking.id}
-                    className={`rounded-2xl border p-4 space-y-3 shadow ${
+                    className={`rounded-2xl border p-4 space-y-3 shadow-xs ${
                       booking.status === 'cancelled'
-                        ? 'bg-rose-950/30 border-rose-500/40'
-                        : 'bg-surface-container-high border-outline-variant/40'
+                        ? 'bg-rose-50 border-rose-300'
+                        : 'bg-slate-50 border-slate-200'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div>
-                        <span className="text-xs font-extrabold text-white">#{booking.id}</span>
-                        <span className="text-[11px] text-tertiary ml-2">
+                        <span className="text-xs font-extrabold text-slate-950">#{booking.id}</span>
+                        <span className="text-[11px] text-slate-600 ml-2">
                           {booking.visitMode === 'at-home' ? 'At-Home Visit' : 'In-Center Suite'}
                         </span>
                       </div>
                       <span
                         className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full uppercase ${
                           booking.status === 'cancelled'
-                            ? 'bg-rose-500/20 text-rose-200 border border-rose-500/40'
+                            ? 'bg-rose-100 text-rose-800 border border-rose-300'
                             : isCashBooking && (booking.status === 'pending' || booking.status === 'confirmed')
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                              ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
                               : booking.status === 'pending'
-                                ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                                ? 'bg-amber-100 text-amber-900 border border-amber-300'
                                 : booking.status === 'completed' || booking.status === 'confirmed'
-                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                  : 'bg-primary-container/20 text-primary border border-primary-container/40'
+                                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                  : 'bg-orange-100 text-orange-800 border border-orange-300'
                         }`}
                       >
                         {statusBadgeLabel}
@@ -3256,7 +3285,7 @@ export function SpaCenterHomeScreen({
                     </div>
 
                     {booking.status === 'cancelled' && (
-                      <div className="rounded-xl bg-rose-500/15 border border-rose-400/30 px-3 py-2 text-xs text-rose-200 font-semibold">
+                      <div className="rounded-xl bg-rose-100 border border-rose-300 px-3 py-2 text-xs text-rose-800 font-semibold">
                         Booking Cancelled
                         {booking.cancelledBy ? ` (${booking.cancelledBy})` : ''}
                         {booking.cancelReason ? `: ${booking.cancelReason}` : ''}
@@ -3264,21 +3293,19 @@ export function SpaCenterHomeScreen({
                     )}
 
                     {isCashBooking && booking.status !== 'cancelled' && booking.status !== 'completed' && (
-                      <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/35 px-3 py-2 text-[11px] text-emerald-200 font-semibold">
+                      <div className="rounded-xl bg-emerald-50 border border-emerald-300 px-3 py-2 text-[11px] text-emerald-800 font-semibold">
                         Cash Booking — Collect / Pay {formatPrice(booking.total)} After Service
                       </div>
                     )}
 
                     {!isCashBooking && booking.status === 'pending' && (
-                      <div className="rounded-xl bg-amber-500/15 border border-amber-400/30 px-3 py-2 text-[11px] text-amber-200 font-semibold">
+                      <div className="rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 text-[11px] text-amber-900 font-semibold">
                         Waiting for Spa Center / Specialist to accept your booking.
                       </div>
                     )}
 
-                    {/* Unified Live Tracking Bar */}
+                    {/* SPA 6-Stage Live Tracking Bar */}
                     {(() => {
-                      const finRec = finance.orders.find((f) => f.id === booking.id);
-                      const fallbackStage = Math.max(0, Math.min(5, currentIdx < 0 ? 0 : currentIdx));
                       const payBadge = finRec
                         ? getOrderPaymentBadgeType(finRec)
                         : isCashBooking
@@ -3290,12 +3317,9 @@ export function SpaCenterHomeScreen({
                       return (
                         <LiveOrderTrackingBar
                           compact
-                          dark
-                          stageIndex={
-                            typeof finRec?.flowStageIndex === 'number'
-                              ? finRec.flowStageIndex
-                              : fallbackStage
-                          }
+                          serviceId="spa"
+                          steps={SPA_LIVE_TRACKING_STEPS}
+                          stageIndex={effectiveStageIdx}
                           bookingStatus={booking.status === 'cancelled' ? 'cancelled' : finRec?.bookingStatus}
                           collectedPaymentType={payBadge}
                           paymentClearStatus={clearLabel}
@@ -3305,21 +3329,21 @@ export function SpaCenterHomeScreen({
 
                     <div className="space-y-2.5 text-xs">
                       {booking.items[0]?.imageUrl && (
-                        <div className="w-full rounded-xl bg-black/50 border border-surface-container-highest overflow-hidden flex items-center justify-center">
+                        <div className="w-full rounded-xl bg-slate-100 border border-slate-200 overflow-hidden flex items-center justify-center">
                           <ResilientImage
                             src={booking.items[0].imageUrl}
                             alt={booking.items[0].name}
                             className="w-full h-auto max-h-[300px] object-contain mx-auto block"
-                            fallbackGradient="from-emerald-950 via-teal-900 to-slate-900"
+                            fallbackGradient="from-emerald-100 via-teal-100 to-slate-200"
                             fallbackIcon="spa"
                             fallbackLabel={booking.items[0].name}
                           />
                         </div>
                       )}
-                      <div className="text-white font-semibold">
+                      <div className="text-slate-950 font-semibold">
                         {booking.items.map((i) => `${i.qty}x ${i.name} (${i.duration})`).join(', ')}
                       </div>
-                      <div className="text-[11px] text-tertiary">
+                      <div className="text-[11px] text-slate-600">
                         {booking.dateLabel} · {booking.timeSlot}
                       </div>
                       <div className="flex items-center justify-between gap-2 text-[11px] text-tertiary">
@@ -3359,11 +3383,10 @@ export function SpaCenterHomeScreen({
                             address={booking.address}
                             region={selectedCountry.code}
                             heightClass="h-40"
-                            darkTheme
                           />
                         );
                       })()}
-                      <div className="rounded-xl bg-surface-container-lowest border border-surface-container-highest p-2.5 flex items-center gap-2.5">
+                      <div className="rounded-xl bg-white border border-slate-200 p-2.5 flex items-center gap-2.5">
                         <img
                           src={
                             booking.specialistPhoto ||
@@ -3375,18 +3398,34 @@ export function SpaCenterHomeScreen({
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-xs font-bold text-white truncate">
+                            <span className="text-xs font-bold text-slate-950 truncate">
                               {booking.specialistName}
                             </span>
-                            <span className="px-1.5 py-0.5 rounded bg-primary-container/20 border border-primary-container/35 text-[10px] font-bold text-primary">
+                            <span className="px-1.5 py-0.5 rounded bg-orange-100 border border-orange-300 text-[10px] font-bold text-orange-800">
                               {booking.specialistGender || booking.specialistGenderPref || 'Female'}
                             </span>
                           </div>
-                          <div className="text-[10px] text-tertiary truncate">
+                          <div className="text-[10px] text-slate-600 truncate">
                             {booking.specialistRole || 'Senior Holistic & Facial Therapist'}
                           </div>
                         </div>
                       </div>
+                      {(booking.status === 'confirmed' ||
+                        booking.status === 'specialist-assigned' ||
+                        booking.status === 'en-route' ||
+                        booking.status === 'arrived') && (
+                        <div className="rounded-xl bg-white border border-slate-200 px-3 py-2 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-slate-700 font-semibold text-xs">
+                            <span className="material-symbols-outlined text-[16px] text-slate-500">
+                              timer
+                            </span>
+                            <span>Service Timer starts on &ldquo;Service Started&rdquo;</span>
+                          </div>
+                          <span className="font-mono text-xs font-extrabold text-slate-600 tabular-nums">
+                            00:00:00
+                          </span>
+                        </div>
+                      )}
                       {booking.status === 'in-session' && booking.serviceStartedAtIso && (() => {
                         const baseMins = Math.max(15, booking.baseDurationMinutes || 60);
                         const plannedSec = baseMins * 60;
@@ -3397,30 +3436,30 @@ export function SpaCenterHomeScreen({
                         const isCustTimeDone =
                           Boolean(booking.serviceTimeCompletedAtIso) || elapsedSec >= plannedSec;
                         return isCustTimeDone ? (
-                          <div className="rounded-xl bg-amber-500/20 border border-amber-400/60 px-3 py-2 flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 text-amber-200 font-bold text-xs">
+                          <div className="rounded-xl bg-amber-50 border border-amber-400 px-3 py-2 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 text-amber-900 font-bold text-xs">
                               <span className="material-symbols-outlined text-[16px]">alarm_on</span>
                               <span>Service Time Completed - Thank You</span>
                             </div>
-                            <span className="font-mono text-sm font-extrabold text-white tabular-nums">
+                            <span className="font-mono text-sm font-extrabold text-slate-950 tabular-nums">
                               {formatSpaTimerHMS(plannedSec)}
                             </span>
                           </div>
                         ) : (
-                          <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/40 px-3 py-2 flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 text-emerald-200 font-bold text-xs">
-                              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping shrink-0" />
+                          <div className="rounded-xl bg-emerald-50 border border-emerald-400 px-3 py-2 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 text-emerald-800 font-bold text-xs">
+                              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-ping shrink-0" />
                               <span>Service Timer Running</span>
                             </div>
-                            <span className="font-mono text-sm font-extrabold text-white tabular-nums">
+                            <span className="font-mono text-sm font-extrabold text-slate-950 tabular-nums">
                               {formatSpaTimerHMS(elapsedSec)}
                             </span>
                           </div>
                         );
                       })()}
                       {booking.status === 'completed' && booking.serviceElapsedSeconds !== undefined && (
-                        <div className="rounded-xl bg-surface-container-lowest border border-emerald-500/30 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
-                          <span className="text-emerald-300 font-bold">
+                        <div className="rounded-xl bg-emerald-50 border border-emerald-300 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-emerald-800 font-bold">
                             Session Duration: {formatSpaTimerHMS(booking.serviceElapsedSeconds)}
                           </span>
                           <span className="text-secondary font-extrabold tabular-nums">
@@ -3428,7 +3467,7 @@ export function SpaCenterHomeScreen({
                           </span>
                         </div>
                       )}
-                      <div className="text-[11px] text-slate-300">
+                      <div className="text-[11px] text-slate-600">
                         Setup: {booking.pressure} pressure · {booking.aromaOil} · {booking.paymentMethod}
                       </div>
                     </div>
@@ -3446,43 +3485,43 @@ export function SpaCenterHomeScreen({
                                 onClick={() => handleAdvanceBookingStatus(booking.id, 'confirmed', 'partner')}
                                 className="px-2.5 py-1.5 rounded-lg bg-emerald-500 text-black text-[11px] font-extrabold cursor-pointer"
                               >
-                                Accept Booking
+                                Partner Assigned
                               </button>
                             )}
-                            {booking.status === 'confirmed' && (
-                              <button
-                                type="button"
-                                onClick={() => handleAdvanceBookingStatus(booking.id, 'specialist-assigned', 'partner')}
-                                className="px-2.5 py-1.5 rounded-lg bg-primary-container text-white text-[11px] font-bold cursor-pointer"
-                              >
-                                Assign Specialist
-                              </button>
-                            )}
-                            {booking.status === 'specialist-assigned' && (
+                            {(booking.status === 'confirmed' || booking.status === 'specialist-assigned') && (
                               <button
                                 type="button"
                                 onClick={() => handleAdvanceBookingStatus(booking.id, 'en-route', 'partner')}
                                 className="px-2.5 py-1.5 rounded-lg bg-primary-container text-white text-[11px] font-bold cursor-pointer"
                               >
-                                Mark En Route
+                                Mark On The Way
                               </button>
                             )}
                             {booking.status === 'en-route' && (
                               <button
                                 type="button"
-                                onClick={() => handleAdvanceBookingStatus(booking.id, 'in-session', 'partner')}
-                                className="px-2.5 py-1.5 rounded-lg bg-secondary text-black text-[11px] font-bold cursor-pointer"
+                                onClick={() => handleAdvanceBookingStatus(booking.id, 'arrived', 'partner')}
+                                className="px-2.5 py-1.5 rounded-lg bg-primary-container text-white text-[11px] font-bold cursor-pointer"
                               >
-                                Start Session
+                                Mark Arrived
+                              </button>
+                            )}
+                            {booking.status === 'arrived' && (
+                              <button
+                                type="button"
+                                onClick={() => handleAdvanceBookingStatus(booking.id, 'in-session', 'partner')}
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-500 text-black text-[11px] font-extrabold cursor-pointer"
+                              >
+                                Start Service
                               </button>
                             )}
                             {booking.status === 'in-session' && (
                               <button
                                 type="button"
                                 onClick={() => handleAdvanceBookingStatus(booking.id, 'completed', 'partner')}
-                                className="px-2.5 py-1.5 rounded-lg bg-emerald-500 text-black text-[11px] font-extrabold cursor-pointer"
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-400 text-slate-950 text-[11px] font-extrabold cursor-pointer"
                               >
-                                Complete Session
+                                Complete Service
                               </button>
                             )}
                           </>
@@ -3491,10 +3530,10 @@ export function SpaCenterHomeScreen({
                           const finRec = finance.orders.find((f) => f.id === booking.id);
                           if (finRec?.customerRating) {
                             return (
-                              <span className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-400/50 text-amber-200 text-[11px] font-extrabold inline-flex items-center gap-1">
+                              <span className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-extrabold inline-flex items-center gap-1">
                                 <span>★ {finRec.customerRating}/5</span>
                                 {finRec.customerReview ? (
-                                  <span className="font-normal text-amber-100/90 truncate max-w-[140px]">
+                                  <span className="font-normal text-amber-800 truncate max-w-[140px]">
                                     · &ldquo;{finRec.customerReview}&rdquo;
                                   </span>
                                 ) : null}
@@ -3523,7 +3562,7 @@ export function SpaCenterHomeScreen({
                         <button
                           type="button"
                           onClick={() => void handleDownloadReceipt(booking)}
-                          className="px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-surface-container-highest text-white text-[11px] font-bold hover:border-secondary cursor-pointer inline-flex items-center gap-1"
+                          className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-900 text-[11px] font-bold hover:border-secondary cursor-pointer inline-flex items-center gap-1"
                         >
                           <span className="material-symbols-outlined text-[14px]">download</span>
                           <span>PDF Receipt</span>
@@ -3556,50 +3595,70 @@ export function SpaCenterHomeScreen({
         })()}
 
         {bottomTab === 'chat' && (() => {
-          const latestBooking = syncedBookings[0];
-          const chatPartnerName =
-            latestBooking?.specialistName || selectedBranch?.name || 'Amina Al-Mansoor · Spa Partner';
-          const chatPartnerPhoto =
-            latestBooking?.specialistPhoto ||
-            SPA_SPECIALISTS.find((s) => s.name === latestBooking?.specialistName)?.photoUrl ||
-            SPA_SPECIALISTS[1].photoUrl;
-          const activeOrderSummary = latestBooking
-            ? {
-                id: latestBooking.id,
-                serviceName: latestBooking.items.map((i) => i.name).join(', ') || 'Spa Session',
-                dateLabel: latestBooking.dateLabel,
-                timeSlot: latestBooking.timeSlot,
-                totalLabel: formatPrice(latestBooking.total),
-                statusLabel: latestBooking.status.replace('-', ' '),
-                therapistName: latestBooking.specialistName,
-                therapistPhoto: chatPartnerPhoto,
-                address: latestBooking.address,
-              }
-            : null;
+          const viewerId = (
+            session.customer?.id ||
+            session.customer?.mobile ||
+            session.customer?.email ||
+            'customer'
+          )
+            .trim()
+            .replace(/[^a-zA-Z0-9_-]/g, '');
+          const customerName = session.customer?.name || 'Spa Customer';
+          const spaRooms =
+            syncedBookings.length > 0
+              ? syncedBookings.map((b) => ({
+                  orderId: b.id,
+                  serviceId: 'spa',
+                  customerName,
+                  customerPhone: session.customer?.mobile || '',
+                  customerPhoto: b.customerPhoto || session.customer?.photoUrl || undefined,
+                  partnerName: b.specialistName || selectedBranch?.name || undefined,
+                  partnerPhoto:
+                    b.specialistPhoto ||
+                    allSpecialists.find((s) => s.name === b.specialistName)?.photoUrl ||
+                    undefined,
+                  orderSummary: b.items.map((i) => i.name).join(', ') || 'Spa Session',
+                  orderStatus: b.status.replace(/-/g, ' '),
+                  countryCode: selectedCountry.code,
+                  createdAtIso: b.createdAt,
+                }))
+              : [
+                  {
+                    orderId: `SPA-CHAT-${viewerId || 'guest'}`,
+                    serviceId: 'spa',
+                    customerName,
+                    customerPhone: session.customer?.mobile || '',
+                    partnerName: selectedBranch?.name || undefined,
+                    orderSummary: 'SPA Center Customer & Partner Chat',
+                    orderStatus: 'Active',
+                    countryCode: selectedCountry.code,
+                  },
+                ];
           return (
-            <SpaChatSection
-              currentAddress={address}
-              countryCode={selectedCountry.code}
-              countryName={selectedCountry.name}
-              partnerName={chatPartnerName}
-              partnerPhoto={chatPartnerPhoto}
-              activeOrderSummary={activeOrderSummary}
-              onUseLocationForBooking={(formattedAddress) => {
-                setAddress(formattedAddress);
-                setVisitMode('at-home');
-                setBottomTab('service');
-                onOrderConfirmed('Current location applied to your At-Home Spa booking.');
-              }}
-              onToast={onOrderConfirmed}
-            />
+            <section className="space-y-3" aria-label="SPA Center Chat">
+              <OrderGroupChatView
+                viewerRole="customer"
+                viewerId={viewerId}
+                viewerName={customerName}
+                theme="light"
+                serviceFilter="spa"
+                customerNameFilter={customerName}
+                initialOrderId={spaRooms[0]?.orderId}
+                fallbackRooms={spaRooms}
+                hasBottomNav={true}
+                onToast={onOrderConfirmed}
+                emptyTitle="No SPA Chats Yet"
+                emptySubtitle="Book a spa session or start messaging below to chat live with your therapist."
+              />
+            </section>
           );
         })()}
 
         {bottomTab === 'wallet' && (
           <section className="space-y-4">
-            <div className="rounded-2xl bg-surface-container-high border border-outline-variant/40 p-4 flex items-center justify-between gap-3">
+            <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-11 h-11 rounded-full bg-primary-container/20 border border-primary-container/50 text-white font-extrabold text-sm flex items-center justify-center shrink-0 overflow-hidden">
+                <div className="w-11 h-11 rounded-full bg-orange-100 border border-orange-300 text-primary font-extrabold text-sm flex items-center justify-center shrink-0 overflow-hidden">
                   {session.customer?.photoUrl ? (
                     <img
                       src={session.customer.photoUrl}
@@ -3611,10 +3670,10 @@ export function SpaCenterHomeScreen({
                   )}
                 </div>
                 <div className="min-w-0">
-                  <div className="text-sm font-bold text-white truncate">
+                  <div className="text-sm font-bold text-slate-950 truncate">
                     {session.customer?.name || 'Smart Choice Member'}
                   </div>
-                  <div className="text-[11px] text-tertiary truncate">
+                  <div className="text-[11px] text-slate-600 truncate">
                     {session.customer?.mobile
                       ? `${session.customer.mobile} · ${selectedCountry.name}`
                       : `SPA Center + Home Profile`}
@@ -3622,7 +3681,7 @@ export function SpaCenterHomeScreen({
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/15 text-xs font-bold text-white">
+                <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-900">
                   {selectedFlag} {selectedCurrency}
                 </span>
                 {session.activeRole === 'customer' && (
@@ -3638,42 +3697,45 @@ export function SpaCenterHomeScreen({
               </div>
             </div>
 
-            <div className="rounded-2xl p-5 bg-gradient-to-br from-[#171e37] via-[#131a33] to-[#050d25] border border-secondary/35 shadow-lg space-y-4">
+            <div className="rounded-2xl p-5 bg-gradient-to-br from-orange-50 via-amber-50 to-white border border-amber-300 shadow-sm space-y-4">
               {balanceVisibility.showCustomerBalance && (
                 <div className="flex items-center justify-between gap-2">
                   <h3
-                    className="text-2xl sm:text-3xl font-extrabold text-white tabular-nums"
+                    className="text-2xl sm:text-3xl font-extrabold text-slate-950 tabular-nums"
                     style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                   >
                     Your Balance: {formatPrice(walletBalance)}
                   </h3>
-                  <span className="px-3 py-1.5 rounded-xl bg-white/10 border border-white/15 text-xs font-bold text-white">
+                  <span className="px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-900">
                     {selectedFlag} {selectedCurrency}
                   </span>
                 </div>
               )}
 
               <div className="grid grid-cols-3 gap-2">
-                {[100, 250, 500].map((amt) => (
-                  <button
-                    key={amt}
-                    type="button"
-                    onClick={() => handleWalletTopUp(amt)}
-                    className="py-2 rounded-xl bg-white/10 hover:bg-primary-container border border-white/15 text-xs font-bold text-white transition-colors cursor-pointer"
-                  >
-                    + {formatPrice(amt)}
-                  </button>
-                ))}
+                {[100, 250, 500].map((amt) => {
+                  const selected = Number(customTopUp) === amt;
+                  return (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => setCustomTopUp(String(amt))}
+                      className={`py-2 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-[#FF6B00] border-[#FF6B00] text-white shadow'
+                          : 'bg-white hover:bg-orange-50 border-slate-300 text-slate-900'
+                      }`}
+                    >
+                      + {formatPrice(amt)}
+                    </button>
+                  );
+                })}
               </div>
 
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const val = Number(customTopUp);
-                  if (val > 0) {
-                    handleWalletTopUp(val);
-                    setCustomTopUp('');
-                  }
+                  handleOpenAddFunds();
                 }}
                 className="flex gap-2"
               >
@@ -3683,8 +3745,8 @@ export function SpaCenterHomeScreen({
                   step="any"
                   value={customTopUp}
                   onChange={(e) => setCustomTopUp(e.target.value)}
-                  placeholder="Enter custom top-up..."
-                  className="flex-1 bg-black/30 border border-white/20 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-400 focus:outline-none focus:border-primary-container"
+                  placeholder="Select or enter amount..."
+                  className="flex-1 bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-950 placeholder-slate-400 focus:outline-none focus:border-primary-container"
                 />
                 <button
                   type="submit"
@@ -3695,8 +3757,14 @@ export function SpaCenterHomeScreen({
               </form>
             </div>
 
+            <WalletTopUpHistoryList
+              ownerRole="customer"
+              onNotify={onOrderConfirmed}
+            />
+
             <CustomerBonusReferralCard
-              variant="dark"
+              variant="light"
+              serviceScope="spa"
               session={session}
               customerName={session.customer?.name}
               customerPhone={session.customer?.mobile}
@@ -3706,34 +3774,34 @@ export function SpaCenterHomeScreen({
               onNotify={onOrderConfirmed}
             />
 
-            <div className="rounded-2xl bg-surface-container-high border border-outline-variant/40 p-4 space-y-2">
+            <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-2">
               <h4
-                className="text-xs font-bold text-white uppercase tracking-wide"
+                className="text-xs font-bold text-slate-950 uppercase tracking-wide"
                 style={{ fontFamily: 'Space Grotesk, sans-serif' }}
               >
                 Recent Wallet Activity
               </h4>
-              <div className="divide-y divide-surface-container-highest">
+              <div className="divide-y divide-slate-200">
                 {walletTxs.map((tx) => (
                   <div key={tx.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
                     <div className="min-w-0">
-                      <div className="font-semibold text-white truncate">{tx.title}</div>
-                      <div className="text-[11px] text-tertiary">{tx.date}</div>
+                      <div className="font-semibold text-slate-950 truncate">{tx.title}</div>
+                      <div className="text-[11px] text-slate-600">{tx.date}</div>
                     </div>
                     <div className="text-right shrink-0">
                       <span
                         className={`font-extrabold tabular-nums block ${
                           tx.type === 'credit'
-                            ? 'text-emerald-400'
+                            ? 'text-emerald-700'
                             : tx.type === 'neutral'
-                              ? 'text-slate-300'
-                              : 'text-rose-400'
+                              ? 'text-slate-600'
+                              : 'text-rose-700'
                         }`}
                       >
                         {tx.type === 'credit' ? '+' : tx.type === 'debit' ? '-' : ''}
                         {formatPrice(tx.amount)}
                       </span>
-                      <span className="text-[10px] font-semibold text-tertiary block">
+                      <span className="text-[10px] font-semibold text-slate-500 block">
                         {tx.type === 'credit'
                           ? 'Balance PLUS'
                           : tx.type === 'debit'
@@ -3748,7 +3816,7 @@ export function SpaCenterHomeScreen({
 
             {/* Company Account Details — Bottom (Last) of SPA Wallet */}
             <CompanyPaymentBanner
-              variant="dark"
+              variant="light"
               serviceId="spa"
               serviceName="SPA Center + Home"
               defaultAmount={bookingTreatment ? totalBill : syncedBookings[0]?.total ?? 280}
@@ -3763,7 +3831,7 @@ export function SpaCenterHomeScreen({
       {/* Persistent 5-Button Bottom Navigation inside SPA CENTER + HOME */}
       <nav
         aria-label="SPA CENTER + HOME Navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 bg-[#050d25]/95 backdrop-blur-xl border-t border-outline-variant/50 shadow-[0_-6px_24px_rgba(0,0,0,0.45)] pb-safe"
+        className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-xl border-t border-slate-200 shadow-[0_-4px_16px_rgba(15,23,42,0.08)] pb-safe"
       >
         <div className="max-w-4xl mx-auto px-1 sm:px-4 h-16 grid grid-cols-5 items-center">
           {(
@@ -3792,7 +3860,7 @@ export function SpaCenterHomeScreen({
                 className={`relative h-full min-w-[44px] flex flex-col items-center justify-center gap-0.5 px-1 transition-colors cursor-pointer select-none ${
                   isActive
                     ? 'text-[#ff6b35] font-bold'
-                    : 'text-slate-300 hover:text-white font-medium'
+                    : 'text-slate-600 hover:text-slate-950 font-medium'
                 }`}
               >
                 {isActive && (
@@ -3809,6 +3877,11 @@ export function SpaCenterHomeScreen({
                   >
                     {item.icon}
                   </span>
+                  {item.id === 'chat' && spaUnreadChatCount > 0 && (
+                    <span className="absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[9px] font-black flex items-center justify-center leading-none tabular-nums shadow">
+                      {spaUnreadChatCount > 99 ? '99+' : spaUnreadChatCount}
+                    </span>
+                  )}
                   {item.id === 'order' && syncedBookings.length > 0 && (
                     <span className="absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#ff6b35] text-white text-[9px] font-extrabold flex items-center justify-center leading-none">
                       {syncedBookings.length > 99 ? '99+' : syncedBookings.length}
@@ -3827,7 +3900,6 @@ export function SpaCenterHomeScreen({
         </div>
       </nav>
       <PartnerPaymentCollectionModal
-        dark
         isOpen={Boolean(paymentModalOrder)}
         order={paymentModalOrder?.order ?? null}
         onClose={() => setPaymentModalOrder(null)}
@@ -3846,6 +3918,16 @@ export function SpaCenterHomeScreen({
         open={Boolean(invoiceBill)}
         onClose={() => setInvoiceBill(null)}
         bill={invoiceBill}
+        onNotify={onOrderConfirmed}
+      />
+      <WalletAddFundsModal
+        isOpen={isAddFundsOpen}
+        onClose={() => setIsAddFundsOpen(false)}
+        ownerRole="customer"
+        ownerId={session.customer?.id}
+        serviceId="spa"
+        serviceTitle="Smart Choice Spa Center"
+        initialAmount={Number(customTopUp) > 0 ? Number(customTopUp) : 100}
         onNotify={onOrderConfirmed}
       />
     </div>

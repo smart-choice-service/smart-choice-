@@ -1,12 +1,20 @@
 import { useEffect, useState } from 'react';
-import { AppServiceId } from './serviceFinanceStore';
+import type { AppServiceId } from './serviceFinanceTypes';
+import {
+  DEFAULT_GLOBAL_SERVICE_RADIUS_KM,
+  saveGlobalServiceRadiusToFirestore,
+  subscribeGlobalServiceConfigFromFirestore,
+} from '../firebase';
 import {
   type AdminZoneRule,
+  getDistanceKm,
   inferCountryIso,
   isSameCountry,
   normalizeCountryIso,
   resolveCityCoordinates,
 } from './countryMatching';
+
+export { getDistanceKm };
 
 export type ZoneShapeType = 'circle' | 'polygon';
 
@@ -135,25 +143,29 @@ export interface DispatchOrderRequest {
 
 export interface ZoneControlState {
   zones: ServiceZone[];
+  maxServiceRadiusKm?: number;
   serviceRadiusKm: Record<ZoneServiceId, number>;
   riderTelemetry: Record<string, RiderUnitTelemetry>;
   customerPins: CustomerMapPin[];
   dispatches: DispatchOrderRequest[];
   regionalZonesVersion?: number;
+  globalRadiusVersion?: number;
 }
 
 const ZONE_STORAGE_KEY = 'sc_zone_control_v1';
 const ZONE_UPDATE_EVENT = 'sc-zone-control-updated';
 
+export const DEFAULT_GLOBAL_RADIUS_KM = DEFAULT_GLOBAL_SERVICE_RADIUS_KM;
+
 export const DEFAULT_SERVICE_RADIUS_KM: Record<ZoneServiceId, number> = {
-  eats: 99,
-  mart: 50,
-  marketplace: 100,
-  drive: 50,
-  homeservices: 50,
-  spa: 50,
-  taxi: 50,
-  delivery: 50,
+  eats: DEFAULT_GLOBAL_RADIUS_KM,
+  mart: DEFAULT_GLOBAL_RADIUS_KM,
+  marketplace: DEFAULT_GLOBAL_RADIUS_KM,
+  drive: DEFAULT_GLOBAL_RADIUS_KM,
+  homeservices: DEFAULT_GLOBAL_RADIUS_KM,
+  spa: DEFAULT_GLOBAL_RADIUS_KM,
+  taxi: DEFAULT_GLOBAL_RADIUS_KM,
+  delivery: DEFAULT_GLOBAL_RADIUS_KM,
 };
 
 export const INITIAL_SERVICE_ZONES: ServiceZone[] = [
@@ -593,11 +605,13 @@ export const INITIAL_CUSTOMER_PINS: CustomerMapPin[] = [
 function createDefaultState(): ZoneControlState {
   return {
     zones: INITIAL_SERVICE_ZONES,
+    maxServiceRadiusKm: DEFAULT_GLOBAL_RADIUS_KM,
     serviceRadiusKm: { ...DEFAULT_SERVICE_RADIUS_KM },
     riderTelemetry: { ...INITIAL_RIDER_TELEMETRY },
     customerPins: [...INITIAL_CUSTOMER_PINS],
     dispatches: [],
     regionalZonesVersion: 1,
+    globalRadiusVersion: 2,
   };
 }
 
@@ -607,6 +621,7 @@ function safeReadZoneState(): ZoneControlState {
     if (!raw) return createDefaultState();
     const parsed = JSON.parse(raw) as Partial<ZoneControlState>;
     const needsRegionalUpgrade = (parsed.regionalZonesVersion ?? 0) < 1;
+    const needsGlobalRadiusUpgrade = (parsed.globalRadiusVersion ?? 0) < 2;
 
     const existingZones =
       Array.isArray(parsed.zones) && parsed.zones.length > 0 ? parsed.zones : INITIAL_SERVICE_ZONES;
@@ -641,17 +656,37 @@ function safeReadZoneState(): ZoneControlState {
       ? [...existingPins, ...INITIAL_CUSTOMER_PINS.filter((p) => !existingPinIds.has(p.id))]
       : existingPins;
 
-    return {
+    const upgradedRadius: Record<ZoneServiceId, number> = { ...DEFAULT_SERVICE_RADIUS_KM };
+    if (!needsGlobalRadiusUpgrade && parsed.serviceRadiusKm) {
+      for (const sid of ZONE_SERVICE_IDS) {
+        const val = Number(parsed.serviceRadiusKm[sid]);
+        if (Number.isFinite(val) && val > 0) {
+          upgradedRadius[sid] = Math.max(1, Math.min(5000, Math.round(val)));
+        }
+      }
+    }
+    const maxRadiusKm = needsGlobalRadiusUpgrade
+      ? DEFAULT_GLOBAL_RADIUS_KM
+      : clampServiceRadiusKm(parsed.maxServiceRadiusKm, DEFAULT_GLOBAL_RADIUS_KM);
+
+    const nextState: ZoneControlState = {
       zones: mergedZones,
-      serviceRadiusKm: {
-        ...DEFAULT_SERVICE_RADIUS_KM,
-        ...(parsed.serviceRadiusKm ?? {}),
-      },
+      maxServiceRadiusKm: maxRadiusKm,
+      serviceRadiusKm: upgradedRadius,
       riderTelemetry: mergedTelemetry,
       customerPins: mergedPins,
       dispatches: Array.isArray(parsed.dispatches) ? parsed.dispatches : [],
       regionalZonesVersion: 1,
+      globalRadiusVersion: 2,
     };
+    if (needsGlobalRadiusUpgrade) {
+      try {
+        window.localStorage.setItem(ZONE_STORAGE_KEY, JSON.stringify(nextState));
+      } catch {
+        // ignore storage upgrade write error
+      }
+    }
+    return nextState;
   } catch {
     return createDefaultState();
   }
@@ -659,14 +694,21 @@ function safeReadZoneState(): ZoneControlState {
 
 function safeWriteZoneState(next: ZoneControlState): void {
   try {
-    window.localStorage.setItem(ZONE_STORAGE_KEY, JSON.stringify(next));
+    window.localStorage.setItem(
+      ZONE_STORAGE_KEY,
+      JSON.stringify({ ...next, globalRadiusVersion: 2 })
+    );
   } catch {
     // ignore storage errors
   }
   window.dispatchEvent(new CustomEvent(ZONE_UPDATE_EVENT));
 }
 
+let liveFirestoreMaxRadiusKm: number | null = null;
+let globalServiceConfigUnsub: (() => void) | null = null;
+
 export function getZoneControlState(): ZoneControlState {
+  ensureGlobalServiceConfigListener();
   return safeReadZoneState();
 }
 
@@ -680,15 +722,7 @@ export function updateZoneControlState(
 }
 
 export function haversineDistanceKm(a: LatLngPoint, b: LatLngPoint): number {
-  const R = 6371;
-  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
-  const dLng = ((b.lng - a.lng) * Math.PI) / 180;
-  const lat1 = (a.lat * Math.PI) / 180;
-  const lat2 = (b.lat * Math.PI) / 180;
-  const h =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
-  return Math.round(R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h)) * 100) / 100;
+  return Math.round(getDistanceKm(a.lat, a.lng, b.lat, b.lng) * 100) / 100;
 }
 
 export function isPointInPolygon(point: LatLngPoint, polygon: LatLngPoint[]): boolean {
@@ -900,31 +934,88 @@ export function deleteServiceZone(zoneId: string): ZoneControlState {
   }));
 }
 
-export function clampServiceRadiusKm(km: unknown, fallback = 50): number {
+export function ensureGlobalServiceConfigListener(): void {
+  if (typeof window === 'undefined' || globalServiceConfigUnsub) return;
+  try {
+    globalServiceConfigUnsub = subscribeGlobalServiceConfigFromFirestore(
+      (cfg) => {
+        const globalMax = clampServiceRadiusKm(cfg.maxServiceRadiusKm, DEFAULT_GLOBAL_RADIUS_KM);
+        liveFirestoreMaxRadiusKm = globalMax;
+        const prev = safeReadZoneState();
+        const nextRadius: Record<ZoneServiceId, number> = { ...prev.serviceRadiusKm };
+        let changed = prev.maxServiceRadiusKm !== globalMax;
+        for (const sid of ZONE_SERVICE_IDS) {
+          const nextVal = cfg.serviceRadiusKm?.[sid]
+            ? clampServiceRadiusKm(cfg.serviceRadiusKm[sid], globalMax)
+            : globalMax;
+          if (nextRadius[sid] !== nextVal) {
+            nextRadius[sid] = nextVal;
+            changed = true;
+          }
+        }
+        if (changed) {
+          safeWriteZoneState({
+            ...prev,
+            maxServiceRadiusKm: globalMax,
+            serviceRadiusKm: nextRadius,
+            globalRadiusVersion: 2,
+          });
+        }
+      },
+      () => {
+        // fallback cleanly to local/cached value when offline
+      }
+    );
+  } catch {
+    globalServiceConfigUnsub = null;
+  }
+}
+
+export function clampServiceRadiusKm(km: unknown, fallback = DEFAULT_GLOBAL_RADIUS_KM): number {
   const parsed = Number(km);
   if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
   return Math.max(1, Math.min(5000, Math.round(parsed)));
 }
 
+export function getGlobalServiceRadiusKm(): number {
+  ensureGlobalServiceConfigListener();
+  if (
+    typeof liveFirestoreMaxRadiusKm === 'number' &&
+    Number.isFinite(liveFirestoreMaxRadiusKm) &&
+    liveFirestoreMaxRadiusKm > 0
+  ) {
+    return liveFirestoreMaxRadiusKm;
+  }
+  const state = safeReadZoneState();
+  return clampServiceRadiusKm(state.maxServiceRadiusKm, DEFAULT_GLOBAL_RADIUS_KM);
+}
+
 export function getServiceRadiusKm(serviceId: ZoneServiceId | string): number {
+  ensureGlobalServiceConfigListener();
   const normalized = normalizeZoneServiceId(serviceId);
   const state = safeReadZoneState();
+  const globalFallback = getGlobalServiceRadiusKm();
   return clampServiceRadiusKm(
     state.serviceRadiusKm?.[normalized],
-    DEFAULT_SERVICE_RADIUS_KM[normalized] ?? 50
+    globalFallback
   );
 }
 
 export function applyServerServiceRadiusKm(
-  incoming?: Partial<Record<string, number>> | null
+  incoming?: Partial<Record<string, number>> | null,
+  maxServiceRadiusKm?: number
 ): ZoneControlState {
   if (!incoming || typeof incoming !== 'object') return safeReadZoneState();
   const prev = safeReadZoneState();
+  const fallbackMax = clampServiceRadiusKm(
+    maxServiceRadiusKm ?? prev.maxServiceRadiusKm,
+    DEFAULT_GLOBAL_RADIUS_KM
+  );
   const nextRadius: Record<ZoneServiceId, number> = { ...prev.serviceRadiusKm };
-  let changed = false;
+  let changed = prev.maxServiceRadiusKm !== fallbackMax;
   for (const sid of ZONE_SERVICE_IDS) {
     if (incoming[sid] !== undefined && incoming[sid] !== null) {
-      const clamped = clampServiceRadiusKm(incoming[sid], DEFAULT_SERVICE_RADIUS_KM[sid]);
+      const clamped = clampServiceRadiusKm(incoming[sid], fallbackMax);
       if (nextRadius[sid] !== clamped) {
         nextRadius[sid] = clamped;
         changed = true;
@@ -932,31 +1023,51 @@ export function applyServerServiceRadiusKm(
     }
   }
   if (!changed) return prev;
-  const next = { ...prev, serviceRadiusKm: nextRadius };
+  const next: ZoneControlState = {
+    ...prev,
+    maxServiceRadiusKm: fallbackMax,
+    serviceRadiusKm: nextRadius,
+    globalRadiusVersion: 2,
+  };
   safeWriteZoneState(next);
   return next;
 }
 
 export function syncServiceRadiusToServer(
-  radiusMap: Partial<Record<ZoneServiceId, number>>
+  radiusMap: Partial<Record<ZoneServiceId, number>>,
+  globalMaxKm?: number
 ): void {
   if (typeof window === 'undefined' || typeof fetch === 'undefined') return;
+  const resolvedGlobalMax = clampServiceRadiusKm(
+    globalMaxKm ?? getGlobalServiceRadiusKm(),
+    DEFAULT_GLOBAL_RADIUS_KM
+  );
+  const fullState = safeReadZoneState();
+  const fullMap: Record<ZoneServiceId, number> = {
+    ...fullState.serviceRadiusKm,
+    ...radiusMap,
+  };
+  void saveGlobalServiceRadiusToFirestore(resolvedGlobalMax, fullMap);
   void fetch('/api/admin/service-radius', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ serviceRadiusKm: radiusMap }),
+    body: JSON.stringify({ serviceRadiusKm: radiusMap, maxServiceRadiusKm: resolvedGlobalMax }),
   }).catch(() => {
     // offline fallback kept in localStorage
   });
 }
 
 export async function hydrateServiceRadiusFromServer(): Promise<ZoneControlState> {
+  ensureGlobalServiceConfigListener();
   try {
     const res = await fetch('/api/admin/service-radius');
     if (res.ok) {
-      const data = (await res.json()) as { serviceRadiusKm?: Record<string, number> };
+      const data = (await res.json()) as {
+        serviceRadiusKm?: Record<string, number>;
+        maxServiceRadiusKm?: number;
+      };
       if (data?.serviceRadiusKm) {
-        return applyServerServiceRadiusKm(data.serviceRadiusKm);
+        return applyServerServiceRadiusKm(data.serviceRadiusKm, data.maxServiceRadiusKm);
       }
     }
   } catch {
@@ -965,44 +1076,84 @@ export async function hydrateServiceRadiusFromServer(): Promise<ZoneControlState
   return safeReadZoneState();
 }
 
+export function updateGlobalServiceRadiusKm(
+  km: number,
+  options?: { syncServer?: boolean }
+): ZoneControlState {
+  const safeKm = clampServiceRadiusKm(km, DEFAULT_GLOBAL_RADIUS_KM);
+  liveFirestoreMaxRadiusKm = safeKm;
+  const allMap: Record<ZoneServiceId, number> = {
+    eats: safeKm,
+    mart: safeKm,
+    marketplace: safeKm,
+    drive: safeKm,
+    homeservices: safeKm,
+    spa: safeKm,
+    taxi: safeKm,
+    delivery: safeKm,
+  };
+  const nextState = updateZoneControlState((prev) => ({
+    ...prev,
+    maxServiceRadiusKm: safeKm,
+    serviceRadiusKm: allMap,
+    globalRadiusVersion: 2,
+  }));
+  if (options?.syncServer !== false) {
+    syncServiceRadiusToServer(allMap, safeKm);
+  }
+  return nextState;
+}
+
 export function updateServiceRadiusKm(
   serviceId: ZoneServiceId,
   km: number,
   options?: { syncServer?: boolean }
 ): ZoneControlState {
-  const safeKm = clampServiceRadiusKm(km, DEFAULT_SERVICE_RADIUS_KM[serviceId] ?? 50);
+  const safeKm = clampServiceRadiusKm(km, getGlobalServiceRadiusKm());
   const nextState = updateZoneControlState((prev) => ({
     ...prev,
     serviceRadiusKm: {
       ...prev.serviceRadiusKm,
       [serviceId]: safeKm,
     },
+    globalRadiusVersion: 2,
   }));
   if (options?.syncServer !== false) {
-    syncServiceRadiusToServer({ [serviceId]: safeKm });
+    syncServiceRadiusToServer({ [serviceId]: safeKm }, nextState.maxServiceRadiusKm);
   }
   return nextState;
 }
 
 export function updateAllServiceRadiusKm(
   nextMap: Partial<Record<ZoneServiceId, number>>,
-  options?: { syncServer?: boolean }
+  options?: { syncServer?: boolean; maxServiceRadiusKm?: number }
 ): ZoneControlState {
+  const globalMax = clampServiceRadiusKm(
+    options?.maxServiceRadiusKm ??
+      Math.max(
+        DEFAULT_GLOBAL_RADIUS_KM,
+        ...Object.values(nextMap).map((v) => Number(v) || 0)
+      ),
+    DEFAULT_GLOBAL_RADIUS_KM
+  );
+  liveFirestoreMaxRadiusKm = globalMax;
   const sanitized: Partial<Record<ZoneServiceId, number>> = {};
   for (const sid of ZONE_SERVICE_IDS) {
     if (nextMap[sid] !== undefined) {
-      sanitized[sid] = clampServiceRadiusKm(nextMap[sid], DEFAULT_SERVICE_RADIUS_KM[sid] ?? 50);
+      sanitized[sid] = clampServiceRadiusKm(nextMap[sid], globalMax);
     }
   }
   const nextState = updateZoneControlState((prev) => ({
     ...prev,
+    maxServiceRadiusKm: globalMax,
     serviceRadiusKm: {
       ...prev.serviceRadiusKm,
       ...sanitized,
     },
+    globalRadiusVersion: 2,
   }));
   if (options?.syncServer !== false && Object.keys(sanitized).length > 0) {
-    syncServiceRadiusToServer(sanitized);
+    syncServiceRadiusToServer(sanitized, globalMax);
   }
   return nextState;
 }
@@ -1151,9 +1302,11 @@ export function rejectDispatchRequest(dispatchId: string): void {
 }
 
 export function useZoneControl() {
+  ensureGlobalServiceConfigListener();
   const [zoneState, setZoneState] = useState<ZoneControlState>(() => safeReadZoneState());
 
   useEffect(() => {
+    ensureGlobalServiceConfigListener();
     const sync = () => setZoneState(safeReadZoneState());
     window.addEventListener(ZONE_UPDATE_EVENT, sync);
     window.addEventListener('storage', sync);
@@ -1176,3 +1329,16 @@ export function useZoneControl() {
 
   return zoneState;
 }
+
+export function useGlobalServiceRadiusKm(serviceId?: ZoneServiceId | string): number {
+  const zoneState = useZoneControl();
+  if (serviceId) {
+    const normalized = normalizeZoneServiceId(serviceId);
+    return clampServiceRadiusKm(
+      zoneState.serviceRadiusKm?.[normalized],
+      clampServiceRadiusKm(zoneState.maxServiceRadiusKm, DEFAULT_GLOBAL_RADIUS_KM)
+    );
+  }
+  return clampServiceRadiusKm(zoneState.maxServiceRadiusKm, DEFAULT_GLOBAL_RADIUS_KM);
+}
+

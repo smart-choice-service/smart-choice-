@@ -1,5 +1,11 @@
-import { ALL_COUNTRIES, CountryItem, findCountryByCode } from '../data/countriesData';
-import { normalizePartnerServiceKey } from './countryMatching';
+import { ALL_COUNTRIES, CountryItem, findCountryByCode, findCountryByQuery } from '../data/countriesData';
+import { auth, markFirebaseUserPresence } from '../firebase';
+import {
+  COUNTRY_PHONE_MISMATCH_ERROR,
+  normalizePartnerServiceKey,
+  validatePhoneMatchesCountry,
+} from './countryMatching';
+import { buildPartnerIdAccountNumber } from './partnerIdAccount';
 import type { LanguageCode } from '../types';
 
 export type CustomerApprovalStatus = 'pending' | 'approved' | 'rejected' | 'blocked';
@@ -119,12 +125,14 @@ export interface PartnerRegistrationProfile {
   businessName?: string;
   shopAddress?: string;
   fullAddress?: string;
+  shopProfileUpdatedAt?: string;
   nationality?: string;
   profilePhoto?: UploadedMediaAsset;
   selfiePhoto?: UploadedMediaAsset;
   passportPhoto?: UploadedMediaAsset;
   drivingLicenseOrVisaPhoto?: UploadedMediaAsset;
   email: string;
+  whatsappNumber?: string;
   emailOtpVerified?: boolean;
   countryCode: string;
   countryName: string;
@@ -343,9 +351,11 @@ export interface PartnerVehicleDetails {
 
 export interface PartnerAccount {
   id: string;
+  idAccountNumber?: string;
   serviceId: string;
   name: string;
   email?: string;
+  whatsappNumber?: string;
   mobile: string;
   mobileKey: string;
   countryCode: string;
@@ -372,6 +382,8 @@ export interface PartnerAccount {
   isOnline?: boolean;
   currentLat?: number;
   currentLng?: number;
+  partnerUid?: string;
+  aliases?: string[];
 }
 
 export interface ActiveCustomerSession {
@@ -392,9 +404,11 @@ export interface ActiveCustomerSession {
 
 export interface ActivePartnerSession {
   id: string;
+  idAccountNumber?: string;
   serviceId: string;
   name: string;
   email?: string;
+  whatsappNumber?: string;
   mobile: string;
   countryCode: string;
   dialCode: string;
@@ -427,6 +441,52 @@ const PARTNER_EXPLICIT_SIGNOUT_KEY = 'sc_partner_explicit_signout_v1';
 const ACTIVE_SERVICE_STORAGE_KEY = 'sc_active_service_id_v1';
 const CUSTOMER_LANGUAGES_STORAGE_KEY = 'sc_customer_languages_v1';
 
+const EMPTY_SESSION: AuthSession = {
+  activeRole: null,
+  customer: null,
+  partnersByService: {},
+};
+
+const authJsonCache = new Map<string, { raw: string; parsed: unknown }>();
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (ev) => {
+    if (!ev.key) {
+      authJsonCache.clear();
+    } else {
+      authJsonCache.delete(ev.key);
+    }
+  });
+}
+
+function safeReadJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) {
+      authJsonCache.delete(key);
+      return fallback;
+    }
+    const cached = authJsonCache.get(key);
+    if (cached && cached.raw === raw) {
+      return cached.parsed as T;
+    }
+    const parsed = JSON.parse(raw) as T;
+    authJsonCache.set(key, { raw, parsed });
+    return parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeWriteJson<T>(key: string, value: T): void {
+  try {
+    const json = JSON.stringify(value);
+    authJsonCache.set(key, { raw: json, parsed: value });
+    window.localStorage.setItem(key, json);
+  } catch {
+    // Ignore storage quota/privacy mode failures gracefully
+  }
+}
+
 function readCustomerLanguageMap(): Record<string, LanguageCode> {
   return safeReadJson<Record<string, LanguageCode>>(CUSTOMER_LANGUAGES_STORAGE_KEY, {});
 }
@@ -448,6 +508,7 @@ export function getSavedLanguageForCustomer(
 export function getCurrentGlobalLanguageFromStorage(): LanguageCode {
   try {
     const cand =
+      window.localStorage.getItem('app_language') ||
       window.localStorage.getItem('sc_app_language_v1') ||
       window.localStorage.getItem('smartdrive_lang') ||
       window.localStorage.getItem('smartChoiceLanguageCode');
@@ -513,12 +574,6 @@ export interface SavedPartnerBinding {
 }
 
 export const LOCKED_COUNTRY_MESSAGE = 'Country is linked to your account and cannot be changed';
-
-const EMPTY_SESSION: AuthSession = {
-  activeRole: null,
-  customer: null,
-  partnersByService: {},
-};
 
 export function inferCountryFromPhone(phone?: string, fallbackCode?: string): CountryItem | null {
   const byCode = findCountryByCode(fallbackCode);
@@ -627,14 +682,25 @@ export function normalizeLocalDigits(
   return extractCanonicalPhoneParts(localMobile, fallbackCountry).localDigits;
 }
 
+export function isPlaceholderMobileValue(rawMobile?: string): boolean {
+  const digits = String(rawMobile || '').replace(/\D/g, '');
+  if (digits.length < 6) return true;
+  if (/^0+$/.test(digits)) return true;
+  return digits === '500000000' || digits === '971500000000' || digits.endsWith('500000000');
+}
+
 export function buildMobileKey(country: CountryItem, localMobile: string): string {
+  if (isPlaceholderMobileValue(localMobile)) return '';
   const dialDigits = country.dialCode.replace(/\D/g, '');
   const localDigits = normalizeLocalDigits(localMobile, country);
+  if (!localDigits || localDigits.length < 6) return '';
   return `+${dialDigits}_${localDigits}`;
 }
 
 export function formatFullMobile(country: CountryItem, localMobile: string): string {
+  if (isPlaceholderMobileValue(localMobile)) return '';
   const localDigits = normalizeLocalDigits(localMobile, country);
+  if (!localDigits) return '';
   return `${country.dialCode} ${localDigits}`;
 }
 
@@ -650,46 +716,6 @@ export function hashPassword(password: string): string {
     h2 = Math.imul(h2, 0x85ebca6b);
   }
   return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
-}
-
-const authJsonCache = new Map<string, { raw: string; parsed: unknown }>();
-if (typeof window !== 'undefined') {
-  window.addEventListener('storage', (ev) => {
-    if (!ev.key) {
-      authJsonCache.clear();
-    } else {
-      authJsonCache.delete(ev.key);
-    }
-  });
-}
-
-function safeReadJson<T>(key: string, fallback: T): T {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) {
-      authJsonCache.delete(key);
-      return fallback;
-    }
-    const cached = authJsonCache.get(key);
-    if (cached && cached.raw === raw) {
-      return cached.parsed as T;
-    }
-    const parsed = JSON.parse(raw) as T;
-    authJsonCache.set(key, { raw, parsed });
-    return parsed;
-  } catch {
-    return fallback;
-  }
-}
-
-function safeWriteJson<T>(key: string, value: T): void {
-  try {
-    const json = JSON.stringify(value);
-    authJsonCache.set(key, { raw: json, parsed: value });
-    window.localStorage.setItem(key, json);
-  } catch {
-    // Ignore storage quota/privacy mode failures gracefully
-  }
 }
 
 export function getSavedAppCountry(): CountryItem | null {
@@ -851,9 +877,19 @@ export function getCustomerAccounts(): CustomerAccount[] {
 }
 
 export function getPartnerAccounts(): PartnerAccount[] {
-  return safeReadJson<PartnerAccount[]>(PARTNERS_STORAGE_KEY, []).filter(
-    (acc) => (acc.serviceId || '').trim().toLowerCase() !== 'marketplace'
-  );
+  return safeReadJson<PartnerAccount[]>(PARTNERS_STORAGE_KEY, [])
+    .filter((acc) => (acc.serviceId || '').trim().toLowerCase() !== 'marketplace')
+    .map((acc) => ({
+      ...acc,
+      idAccountNumber:
+        acc.idAccountNumber ||
+        buildPartnerIdAccountNumber({
+          partnerId: acc.id,
+          idNumber: acc.registrationProfile?.idNumber || acc.vehicleDetails?.idNumber,
+          serviceId: acc.serviceId,
+          countryCode: acc.countryCode,
+        }),
+    }));
 }
 
 export function findPartnerAccountById(partnerId: string): PartnerAccount | undefined {
@@ -1040,6 +1076,7 @@ export function switchActivePartnerService(_nextServiceId: string): {
 
 export function clearAuthSession(): AuthSession {
   const prev = getAuthSession();
+  void markFirebaseUserPresence(false);
   if (typeof window !== 'undefined') {
     try {
       window.localStorage.removeItem(ACTIVE_SERVICE_STORAGE_KEY);
@@ -1084,6 +1121,9 @@ function matchesMobileWithCountry(
   localMobile: string,
   accountCountryCode?: string
 ): boolean {
+  if (isPlaceholderMobileValue(accountMobile) || isPlaceholderMobileValue(localMobile)) {
+    return false;
+  }
   const cleanRawInput = localMobile.trim();
   const inputHasIntlPrefix = cleanRawInput.startsWith('+') || cleanRawInput.startsWith('00');
   const effectiveInputCountry = inputHasIntlPrefix
@@ -1152,6 +1192,36 @@ function matchesMobileWithCountry(
     }
   }
   return false;
+}
+
+function matchesMobileLocalFallback(
+  accountMobileKey: string | undefined,
+  accountMobile: string,
+  country: CountryItem | null,
+  rawMobile: string,
+  accountCountryCode?: string
+): boolean {
+  if (isPlaceholderMobileValue(accountMobile) || isPlaceholderMobileValue(rawMobile)) {
+    return false;
+  }
+  const cleanRaw = rawMobile.trim();
+  if (!cleanRaw || cleanRaw.startsWith('+') || cleanRaw.startsWith('00')) {
+    return false;
+  }
+  const parsedAcc = splitPhoneCountryAndLocal(accountMobile, accountCountryCode);
+  let accLocal = parsedAcc.localDigits;
+  if (!accLocal && accountMobileKey && accountMobileKey.includes('_')) {
+    accLocal = extractCanonicalPhoneParts(accountMobileKey.split('_')[1] || '', accountCountryCode).localDigits;
+  }
+  if (accLocal.length < 6) return false;
+  const rawLocal = extractCanonicalPhoneParts(cleanRaw, null).localDigits;
+  const defaultDialLocal = extractCanonicalPhoneParts(cleanRaw, country).localDigits;
+  const bareDigits = cleanRaw.replace(/\D/g, '');
+  return (
+    (rawLocal.length >= 6 && accLocal === rawLocal) ||
+    (defaultDialLocal.length >= 6 && accLocal === defaultDialLocal) ||
+    Boolean(parsedAcc.dialDigits && bareDigits === `${parsedAcc.dialDigits}${accLocal}`)
+  );
 }
 
 export function getCustomerApprovalSnapshot(customerId: string): {
@@ -1325,9 +1395,16 @@ export function upsertCustomerAccountsBatchFromServer(
   for (const remote of remotes) {
     if (!remote?.id || !remote?.name) continue;
     const idx = byId.get(remote.id) ?? -1;
-    const countryCode = (remote.countryCode || 'AE').toUpperCase();
-    const country = findCountryByCode(countryCode) ?? findCountryByCode('AE')!;
     const rawMobile = String(remote.mobile || (remote as { phone?: string }).phone || '').trim();
+    const inferredPhoneIso = rawMobile ? inferCountryFromPhone(rawMobile)?.code : undefined;
+    const countryCode = (
+      remote.countryCode ||
+      (remote.customerCountry ? findCountryByQuery(remote.customerCountry)?.code : undefined) ||
+      inferredPhoneIso ||
+      (idx !== -1 ? accounts[idx].countryCode : undefined) ||
+      'AE'
+    ).toUpperCase();
+    const country = findCountryByCode(countryCode) ?? findCountryByCode('AE')!;
 
     let resultAcc: CustomerAccount;
     if (idx !== -1) {
@@ -1335,9 +1412,7 @@ export function upsertCustomerAccountsBatchFromServer(
       const lockedIso = prev.countryCode || countryCode;
       const lockedCountry = findCountryByCode(lockedIso) ?? country;
       const resolvedApproval =
-        prev.approvalStatus === 'approved' && remote.approvalStatus === 'pending'
-          ? 'approved'
-          : remote.approvalStatus || prev.approvalStatus;
+        remote.approvalStatus || prev.approvalStatus || 'approved';
       const resolvedEmail = (remote.email && remote.email.trim()) || prev.email;
       resultAcc = {
         ...prev,
@@ -1389,8 +1464,8 @@ export function upsertCustomerAccountsBatchFromServer(
         id: remote.id,
         name: remote.name,
         ...(remote.email && remote.email.trim() ? { email: remote.email.trim() } : {}),
-        mobile: rawMobile || `${country.dialCode} 50 000 0000`,
-        mobileKey: rawMobile.replace(/\D/g, '') || remote.id,
+        mobile: isPlaceholderMobileValue(rawMobile) ? '' : rawMobile,
+        mobileKey: isPlaceholderMobileValue(rawMobile) ? '' : rawMobile.replace(/\D/g, '') || remote.id,
         countryCode,
         dialCode: remote.dialCode || country.dialCode,
         customerCountry: remote.customerCountry || country.name,
@@ -1571,10 +1646,19 @@ export function findDuplicateAccountConflict(params: {
   excludeId?: string;
   ignoreSameCustomerId?: string;
   ignoreSamePartnerId?: string;
-}): { conflict: boolean; role?: 'customer' | 'partner'; matchedBy?: 'mobile' | 'email' } {
+}): {
+  conflict: boolean;
+  role?: 'customer' | 'partner';
+  serviceId?: string;
+  matchedBy?: 'mobile' | 'email';
+  error?: string;
+} {
   const cleanEmail = (params.email || '').trim().toLowerCase();
   const rawMobile = (params.mobile || '').trim();
-  const localDigits = rawMobile ? normalizeLocalDigits(rawMobile, params.country || undefined) : '';
+  const hasRealInputPhone = !isPlaceholderMobileValue(rawMobile);
+  const localDigits = hasRealInputPhone
+    ? normalizeLocalDigits(rawMobile, params.country || undefined)
+    : '';
   const mobileToMatch =
     rawMobile.startsWith('+') || rawMobile.startsWith('00') ? rawMobile : localDigits;
 
@@ -1584,13 +1668,24 @@ export function findDuplicateAccountConflict(params: {
     if (params.ignoreSameCustomerId && acc.id === params.ignoreSameCustomerId) continue;
     const accEmail = (acc.email || '').trim().toLowerCase();
     if (cleanEmail && accEmail && accEmail === cleanEmail) {
-      return { conflict: true, role: 'customer', matchedBy: 'email' };
+      return {
+        conflict: true,
+        role: 'customer',
+        matchedBy: 'email',
+        error: 'Already Registered — This email is already registered as a Customer account. Please log in instead.',
+      };
     }
     if (
+      hasRealInputPhone &&
       localDigits.length >= 6 &&
       matchesMobileWithCountry(acc.mobileKey, acc.mobile, params.country, mobileToMatch, acc.countryCode)
     ) {
-      return { conflict: true, role: 'customer', matchedBy: 'mobile' };
+      return {
+        conflict: true,
+        role: 'customer',
+        matchedBy: 'mobile',
+        error: 'Already Registered — This mobile number is already registered as a Customer account. Please log in instead.',
+      };
     }
   }
 
@@ -1599,14 +1694,28 @@ export function findDuplicateAccountConflict(params: {
     if (params.excludeId && acc.id === params.excludeId) continue;
     if (params.ignoreSamePartnerId && acc.id === params.ignoreSamePartnerId) continue;
     const accEmail = (acc.email || acc.registrationProfile?.email || '').trim().toLowerCase();
+    const svcLabel = (acc.serviceId || 'Partner').toUpperCase();
     if (cleanEmail && accEmail && accEmail === cleanEmail) {
-      return { conflict: true, role: 'partner', matchedBy: 'email' };
+      return {
+        conflict: true,
+        role: 'partner',
+        serviceId: acc.serviceId,
+        matchedBy: 'email',
+        error: `Already Registered — This email is already used by an existing ${svcLabel} Partner account. Please log in there or use another email.`,
+      };
     }
     if (
+      hasRealInputPhone &&
       localDigits.length >= 6 &&
       matchesMobileWithCountry(acc.mobileKey, acc.mobile, params.country, mobileToMatch, acc.countryCode)
     ) {
-      return { conflict: true, role: 'partner', matchedBy: 'mobile' };
+      return {
+        conflict: true,
+        role: 'partner',
+        serviceId: acc.serviceId,
+        matchedBy: 'mobile',
+        error: `Already Registered — This mobile number is already used by an existing ${svcLabel} Partner account.`,
+      };
     }
   }
 
@@ -1648,31 +1757,35 @@ export function registerCustomer(
     return { ok: false, error: 'Please select your Country first.' };
   }
   const cleanName = name.trim();
-  const cleanEmail = (email || '').trim();
-  const localDigits = normalizeLocalDigits(localMobile, country);
+  const cleanEmail = (email || '').trim().toLowerCase();
+  const hasMobileInput = localMobile.trim().length > 0;
+  const localDigits = hasMobileInput ? normalizeLocalDigits(localMobile, country) : '';
   if (!cleanName) return { ok: false, error: 'Please enter your full name.' };
-  if (localDigits.length < 6) {
-    return { ok: false, error: 'Please enter a valid mobile number.' };
-  }
   if (cleanEmail && !isValidEmailAddress(cleanEmail)) {
     return { ok: false, error: 'Please enter a valid email address.' };
+  }
+  if (!cleanEmail && localDigits.length < 6) {
+    return { ok: false, error: 'Please enter a valid Gmail or mobile number.' };
+  }
+  if (hasMobileInput && localDigits.length < 6) {
+    return { ok: false, error: 'Please enter a valid mobile number or leave it blank.' };
   }
   if (password.length < 4) return { ok: false, error: 'Password must be at least 4 characters.' };
 
   const duplicateConflict = findDuplicateAccountConflict({
     country,
-    mobile: localMobile,
+    mobile: localDigits.length >= 6 ? localMobile : '',
     email: cleanEmail,
   });
   if (duplicateConflict.conflict) {
     return {
       ok: false,
-      error: ALREADY_REGISTERED_ERROR,
+      error: duplicateConflict.error || ALREADY_REGISTERED_ERROR,
     };
   }
 
-  const mobileKey = buildMobileKey(country, localMobile);
-  const fullMobile = formatFullMobile(country, localMobile);
+  const mobileKey = localDigits.length >= 6 ? buildMobileKey(country, localMobile) : '';
+  const fullMobile = localDigits.length >= 6 ? formatFullMobile(country, localMobile) : '';
 
   const accounts = getCustomerAccounts();
   const currentLang = getCurrentGlobalLanguageFromStorage();
@@ -1757,38 +1870,62 @@ export function loginCustomer(
       rejectReason?: string;
       account?: CustomerAccount;
     } {
-  const localDigits = normalizeLocalDigits(localMobile);
-  if (localDigits.length < 6) {
-    return { ok: false, error: 'Please enter a valid mobile number.' };
+  const cleanIdentifier = localMobile.trim();
+  const isEmailInput = cleanIdentifier.includes('@');
+  const localDigits = isEmailInput ? '' : normalizeLocalDigits(cleanIdentifier);
+  if (!isEmailInput && localDigits.length < 6) {
+    return { ok: false, error: 'Please enter a valid mobile number or email.' };
+  }
+  if (!isEmailInput && country?.code) {
+    const phoneCheck = validatePhoneMatchesCountry(cleanIdentifier, country.code);
+    if (!phoneCheck.ok) {
+      return { ok: false, error: COUNTRY_PHONE_MISMATCH_ERROR };
+    }
   }
   if (!password) return { ok: false, error: 'Please enter your password.' };
 
   const accounts = getCustomerAccounts();
-  const account = accounts.find((acc) =>
-    matchesMobileWithCountry(acc.mobileKey, acc.mobile, country, localMobile, acc.countryCode)
+  let matchedCandidates = accounts.filter((acc) =>
+    isEmailInput
+      ? Boolean(acc.email && acc.email.trim().toLowerCase() === cleanIdentifier.toLowerCase())
+      : matchesMobileWithCountry(acc.mobileKey, acc.mobile, country, cleanIdentifier, acc.countryCode)
   );
+  if (
+    !isEmailInput &&
+    matchedCandidates.length === 0 &&
+    !cleanIdentifier.startsWith('+') &&
+    !cleanIdentifier.startsWith('00')
+  ) {
+    matchedCandidates = accounts.filter((acc) =>
+      matchesMobileLocalFallback(acc.mobileKey, acc.mobile, country, cleanIdentifier, acc.countryCode)
+    );
+  }
+  const hashedInput = hashPassword(password);
+  const account =
+    matchedCandidates.find((acc) => acc.passwordHash === hashedInput) ?? matchedCandidates[0];
   if (!account) {
-    return { ok: false, error: 'No customer account found with this mobile. Please Sign Up first.' };
+    return {
+      ok: false,
+      error: isEmailInput
+        ? 'No customer account found with this email. Please Sign Up first.'
+        : 'No customer account found with this mobile. Please Sign Up first.',
+    };
   }
 
-  if (account.passwordHash !== hashPassword(password)) {
+  if (account.passwordHash !== hashedInput) {
     return { ok: false, error: 'Incorrect password. Please try again.' };
+  }
+  if (account.countryCode && account.mobile && !isPlaceholderMobileValue(account.mobile)) {
+    const storedCheck = validatePhoneMatchesCountry(account.mobile, account.countryCode);
+    if (!storedCheck.ok) {
+      return { ok: false, error: COUNTRY_PHONE_MISMATCH_ERROR };
+    }
   }
 
   const snapshot = getCustomerApprovalSnapshot(account.id);
   const effectiveStatus: CustomerApprovalStatus = snapshot?.status ?? account.approvalStatus ?? 'approved';
   const effectiveReason = snapshot?.rejectReason ?? account.rejectReason;
 
-  if (effectiveStatus === 'pending') {
-    return {
-      ok: false,
-      pendingApproval: true,
-      approvalStatus: 'pending',
-      account,
-      error:
-        'Your new customer account is Pending Admin Approval. Please wait until Admin approves your account.',
-    };
-  }
   if (effectiveStatus === 'rejected') {
     return {
       ok: false,
@@ -1881,26 +2018,27 @@ export function signInOrLinkCustomerFromFirebase(params: {
     params.name.trim() ||
     (cleanEmail ? cleanEmail.split('@')[0] : '') ||
     'Smart Choice Customer';
-  const rawPhone = (params.phone || '').trim() || `${params.country.dialCode} 50 000 0000`;
+  const rawPhone =
+    params.phone && !isPlaceholderMobileValue(params.phone) ? params.phone.trim() : '';
   const accounts = getCustomerAccounts();
   const existingIdx = accounts.findIndex(
     (a) =>
       a.id === cleanUid ||
       (cleanEmail && a.email && a.email.trim().toLowerCase() === cleanEmail.toLowerCase()) ||
-      (params.phone && matchesMobileWithCountry(a.mobileKey, a.mobile, params.country, params.phone, a.countryCode))
+      (rawPhone && matchesMobileWithCountry(a.mobileKey, a.mobile, params.country, rawPhone, a.countryCode))
   );
   const existingAcc = existingIdx >= 0 ? accounts[existingIdx] : undefined;
 
   const partnerConflict = findDuplicateAccountConflict({
     country: params.country,
-    mobile: params.phone,
+    mobile: rawPhone || undefined,
     email: cleanEmail,
     ignoreSameCustomerId: existingAcc?.id || cleanUid,
   });
   if (partnerConflict.conflict) {
     return {
       ok: false,
-      error: ALREADY_REGISTERED_ERROR,
+      error: partnerConflict.error || ALREADY_REGISTERED_ERROR,
     };
   }
 
@@ -1916,13 +2054,19 @@ export function signInOrLinkCustomerFromFirebase(params: {
       : 'approved';
 
   const cleanCity = params.city?.trim() || existingAcc?.city;
+  const existingRealMobile =
+    existingAcc?.mobile && !isPlaceholderMobileValue(existingAcc.mobile) ? existingAcc.mobile : '';
+  const resolvedMobile = existingRealMobile || rawPhone;
   const updatedAccount: CustomerAccount = {
     ...(existingAcc ?? {}),
     id: existingAcc?.id || cleanUid,
     name: cleanName,
     ...(cleanEmail ? { email: cleanEmail } : existingAcc?.email ? { email: existingAcc.email } : {}),
-    mobile: existingAcc?.mobile || rawPhone,
-    mobileKey: existingAcc?.mobileKey || buildMobileKey(baseCountry, rawPhone),
+    mobile: resolvedMobile,
+    mobileKey:
+      existingRealMobile && existingAcc?.mobileKey
+        ? existingAcc.mobileKey
+        : buildMobileKey(baseCountry, resolvedMobile),
     countryCode: baseCountry.code,
     dialCode: baseCountry.dialCode,
     customerCountry: existingAcc?.customerCountry || baseCountry.name,
@@ -2355,9 +2499,13 @@ export function updatePartnerAccountFromAdmin(
     name?: string;
     email?: string;
     mobile?: string;
+    whatsappNumber?: string;
     partnerCity?: string;
     countryCode?: string;
     partnerCountry?: string;
+    partnerCountryCode?: string;
+    dialCode?: string;
+    currency?: string;
     photoUrl?: string;
     photoFilePath?: string;
     approvalStatus?: PartnerApprovalStatus;
@@ -2472,9 +2620,15 @@ export function updatePartnerAccountFromAdmin(
             mobileKey: normalizeMobile(patch.mobile).replace(/\D/g, '') || prev.mobileKey,
           }
         : {}),
+      ...(patch.whatsappNumber !== undefined ? { whatsappNumber: patch.whatsappNumber } : {}),
       ...(patch.partnerCity !== undefined ? { partnerCity: patch.partnerCity } : {}),
       ...(patch.countryCode !== undefined ? { countryCode: patch.countryCode } : {}),
       ...(patch.partnerCountry !== undefined ? { partnerCountry: patch.partnerCountry } : {}),
+      ...(patch.partnerCountryCode !== undefined
+        ? { partnerCountryCode: patch.partnerCountryCode }
+        : {}),
+      ...(patch.dialCode !== undefined ? { dialCode: patch.dialCode } : {}),
+      ...(patch.currency !== undefined ? { currency: patch.currency } : {}),
       ...(patch.photoUrl !== undefined ? { photoUrl: patch.photoUrl } : {}),
       ...(patch.photoFilePath !== undefined ? { photoFilePath: patch.photoFilePath } : {}),
       ...(patch.approvalStatus !== undefined ? { approvalStatus: patch.approvalStatus } : {}),
@@ -2513,8 +2667,6 @@ export function updatePartnerAccountFromAdmin(
       patch.approvalStatus === 'pending' ||
       patch.approvalStatus === 'rejected' ||
       patch.approvalStatus === 'cancelled' ||
-      patch.approvalStatus === 'blocked' ||
-      patch.approvalStatus === 'suspended' ||
       patch.approvalStatus === 'more_docs_requested';
     for (const [svcKey, partnerSess] of Object.entries(nextPartners)) {
       if (partnerSess.id === partnerId) {
@@ -2527,6 +2679,7 @@ export function updatePartnerAccountFromAdmin(
             ...(patch.name !== undefined ? { name: patch.name } : {}),
             ...(patch.email !== undefined ? { email: patch.email } : {}),
             ...(patch.mobile !== undefined ? { mobile: patch.mobile } : {}),
+            ...(patch.whatsappNumber !== undefined ? { whatsappNumber: patch.whatsappNumber } : {}),
             ...(patch.partnerCity !== undefined ? { partnerCity: patch.partnerCity } : {}),
             ...(patch.countryCode !== undefined ? { countryCode: patch.countryCode } : {}),
             ...(patch.partnerCountry !== undefined ? { partnerCountry: patch.partnerCountry } : {}),
@@ -2549,6 +2702,90 @@ export function updatePartnerAccountFromAdmin(
     syncDeliveryStoreRiderApprovalIfPresent(partnerId, patch.approvalStatus);
   }
   window.dispatchEvent(new CustomEvent('sc-partner-account-updated'));
+}
+
+export function handleRemotePartnerDeleted(partnerId: string): void {
+  if (typeof window === 'undefined' || !partnerId) return;
+  const accounts = getPartnerAccounts();
+  const nextAccounts = accounts.filter((a) => a.id !== partnerId);
+  if (nextAccounts.length !== accounts.length) {
+    safeWriteJson(PARTNERS_STORAGE_KEY, nextAccounts);
+  }
+
+  try {
+    const rawPanel = window.localStorage.getItem('sc_super_admin_panel_v1');
+    if (rawPanel) {
+      const parsed = JSON.parse(rawPanel) as {
+        providers?: Array<{ id?: string }>;
+        [k: string]: unknown;
+      };
+      if (Array.isArray(parsed.providers)) {
+        const nextProviders = parsed.providers.filter((p) => p?.id !== partnerId);
+        if (nextProviders.length !== parsed.providers.length) {
+          window.localStorage.setItem(
+            'sc_super_admin_panel_v1',
+            JSON.stringify({ ...parsed, providers: nextProviders })
+          );
+          window.dispatchEvent(new CustomEvent('sc-admin-panel-updated'));
+        }
+      }
+    }
+  } catch {
+    // ignore storage read error
+  }
+
+  try {
+    const rawDel = window.localStorage.getItem('sc_delivery_boy_store_v1');
+    if (rawDel) {
+      const parsedDel = JSON.parse(rawDel) as {
+        riders?: Record<string, unknown>;
+        [k: string]: unknown;
+      };
+      if (parsedDel.riders && partnerId in parsedDel.riders) {
+        const nextRiders = { ...parsedDel.riders };
+        delete nextRiders[partnerId];
+        window.localStorage.setItem(
+          'sc_delivery_boy_store_v1',
+          JSON.stringify({ ...parsedDel, riders: nextRiders })
+        );
+        window.dispatchEvent(new CustomEvent('sc-delivery-boy-store-updated'));
+      }
+    }
+  } catch {
+    // ignore storage read error
+  }
+
+  const sess = getAuthSession();
+  if (sess.activeRole === 'partner') {
+    let changed = false;
+    const nextPartners = { ...sess.partnersByService };
+    for (const [svcKey, partnerSess] of Object.entries(nextPartners)) {
+      if (partnerSess.id === partnerId) {
+        delete nextPartners[svcKey];
+        changed = true;
+      }
+    }
+    if (changed) {
+      const hasRemaining = Object.keys(nextPartners).length > 0;
+      saveAuthSession(
+        hasRemaining
+          ? { ...sess, partnersByService: nextPartners }
+          : { activeRole: null, customer: null, partnersByService: {} }
+      );
+    }
+  }
+  window.dispatchEvent(new CustomEvent('sc-partner-account-updated'));
+}
+
+export function updatePartnerWhatsAppNumber(
+  partnerId: string,
+  whatsappNumber: string
+): void {
+  const clean = whatsappNumber.trim().slice(0, 32);
+  updatePartnerAccountFromAdmin(partnerId, {
+    whatsappNumber: clean,
+    registrationProfilePatch: { whatsappNumber: clean },
+  });
 }
 
 export function updatePartnerDocumentStatusInLocalStorage(
@@ -2641,7 +2878,16 @@ export function upsertPartnerAccountsBatchFromServer(
   if (!Array.isArray(remotes) || remotes.length === 0) return [];
   let accounts = [...getPartnerAccounts()];
   const byId = new Map<string, number>();
-  accounts.forEach((a, i) => byId.set(a.id, i));
+  accounts.forEach((a, i) => {
+    byId.set(a.id, i);
+    if (a.partnerUid) byId.set(a.partnerUid, i);
+    if (Array.isArray(a.aliases)) {
+      for (const al of a.aliases) {
+        const cleanAl = String(al || '').trim();
+        if (cleanAl && !byId.has(cleanAl)) byId.set(cleanAl, i);
+      }
+    }
+  });
   const nowIso = new Date().toISOString();
 
   let anyPartnerChanged = false;
@@ -2649,9 +2895,53 @@ export function upsertPartnerAccountsBatchFromServer(
   const results: PartnerAccount[] = [];
 
   for (const remote of remotes) {
-    if (!remote?.id || !remote?.name || remote.serviceId === 'marketplace') continue;
-    const idx = byId.get(remote.id) ?? -1;
+    if (!remote?.id || !remote?.name) continue;
+    const remoteAny = remote as { aliases?: unknown[]; partnerUid?: string; phone?: string; city?: string };
+    let idx = byId.get(remote.id) ?? -1;
+    if (idx === -1 && remoteAny.partnerUid) {
+      idx = byId.get(String(remoteAny.partnerUid).trim()) ?? -1;
+    }
+    if (idx === -1 && Array.isArray(remoteAny.aliases)) {
+      for (const al of remoteAny.aliases) {
+        const foundIdx = byId.get(String(al || '').trim());
+        if (foundIdx !== undefined) {
+          idx = foundIdx;
+          break;
+        }
+      }
+    }
+    if (idx === -1) {
+      const remEmail = (remote.email || '').trim().toLowerCase();
+      const remDigits = String(remote.mobile || remoteAny.phone || '').replace(/\D/g, '').slice(-8);
+      idx = accounts.findIndex((a) => {
+        if (a.serviceId !== normalizePartnerServiceKey(remote.originalServiceId || remote.serviceId)) {
+          return false;
+        }
+        const aEmail = (a.email || '').trim().toLowerCase();
+        const aDigits = (a.mobile || '').replace(/\D/g, '').slice(-8);
+        return Boolean((remEmail && aEmail === remEmail) || (remDigits.length >= 7 && aDigits === remDigits));
+      });
+    }
     const prev = idx !== -1 ? accounts[idx] : undefined;
+    const canonicalAccountId =
+      prev && !prev.id.startsWith('part_') && !prev.id.startsWith('u_drv_') && (remote.id.startsWith('part_') || remote.id.startsWith('u_drv_'))
+        ? prev.id
+        : remote.id;
+    const mergedAliases = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(prev?.aliases) ? prev.aliases : []),
+          ...(Array.isArray(remoteAny.aliases) ? remoteAny.aliases : []),
+          prev?.id,
+          prev?.partnerUid,
+          remote.id,
+          remoteAny.partnerUid,
+        ]
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+      )
+    );
+    const mergedPartnerUid = String(remoteAny.partnerUid || prev?.partnerUid || '').trim();
     const rawMobile = String(remote.mobile || (remote as { phone?: string }).phone || '').trim();
     const inferredFromPhone = rawMobile ? inferCountryFromPhone(rawMobile)?.code : undefined;
     const countryCode = (
@@ -2684,30 +2974,130 @@ export function upsertPartnerAccountsBatchFromServer(
         prev.approvalStatus === 'approved' && remote.approvalStatus === 'pending'
           ? 'approved'
           : remote.approvalStatus || prev.approvalStatus;
+      const prevShopTs = Date.parse(String(prev.registrationProfile?.shopProfileUpdatedAt || '')) || 0;
+      const remoteShopTs = Date.parse(String(remote.registrationProfile?.shopProfileUpdatedAt || '')) || 0;
+      const keepLocalShopProfile = prevShopTs > 0 && prevShopTs > remoteShopTs;
+
+      const prevRp = prev.registrationProfile;
+      const remRp = remote.registrationProfile;
       const mergedRemoteRp =
-        remote.registrationProfile || prev.registrationProfile
+        remRp || prevRp
           ? ({
-              ...(prev.registrationProfile || {}),
-              ...(remote.registrationProfile || {}),
+              ...(prevRp || {}),
+              ...(remRp || {}),
               bankDetails:
-                remote.registrationProfile?.hasBankAccount === false
-                  ? remote.registrationProfile.bankDetails
+                remRp?.hasBankAccount === false
+                  ? remRp.bankDetails
                   : {
-                      ...(prev.registrationProfile?.bankDetails || {}),
-                      ...(remote.registrationProfile?.bankDetails || {}),
+                      ...(prevRp?.bankDetails || {}),
+                      ...(remRp?.bankDetails || {}),
                     },
-              ...(Array.isArray(remote.registrationProfile?.savedPayoutAccounts)
-                ? { savedPayoutAccounts: remote.registrationProfile.savedPayoutAccounts }
-                : prev.registrationProfile?.savedPayoutAccounts
-                  ? { savedPayoutAccounts: prev.registrationProfile.savedPayoutAccounts }
+              ...(Array.isArray(remRp?.savedPayoutAccounts)
+                ? { savedPayoutAccounts: remRp.savedPayoutAccounts }
+                : prevRp?.savedPayoutAccounts
+                  ? { savedPayoutAccounts: prevRp.savedPayoutAccounts }
                   : {}),
+              ...(remRp?.eatsDetails || prevRp?.eatsDetails
+                ? {
+                    eatsDetails: {
+                      ...(prevRp?.eatsDetails || {}),
+                      ...(remRp?.eatsDetails || {}),
+                      ...(keepLocalShopProfile && prevRp?.eatsDetails
+                        ? {
+                            restaurantName: prevRp.eatsDetails.restaurantName,
+                            address: prevRp.eatsDetails.address,
+                            openTime: prevRp.eatsDetails.openTime,
+                            closeTime: prevRp.eatsDetails.closeTime,
+                          }
+                        : {}),
+                    },
+                  }
+                : {}),
+              ...(remRp?.martDetails || prevRp?.martDetails
+                ? {
+                    martDetails: {
+                      ...(prevRp?.martDetails || {}),
+                      ...(remRp?.martDetails || {}),
+                      ...(keepLocalShopProfile && prevRp?.martDetails
+                        ? {
+                            storeName: prevRp.martDetails.storeName,
+                            address: prevRp.martDetails.address,
+                            openTime: prevRp.martDetails.openTime,
+                            closeTime: prevRp.martDetails.closeTime,
+                          }
+                        : {}),
+                    },
+                  }
+                : {}),
+              ...(remRp?.spaDetails || prevRp?.spaDetails
+                ? {
+                    spaDetails: {
+                      ...(prevRp?.spaDetails || {}),
+                      ...(remRp?.spaDetails || {}),
+                      ...(keepLocalShopProfile && prevRp?.spaDetails
+                        ? {
+                            spaName: prevRp.spaDetails.spaName,
+                            address: prevRp.spaDetails.address,
+                            openTime: prevRp.spaDetails.openTime,
+                            closeTime: prevRp.spaDetails.closeTime,
+                          }
+                        : {}),
+                    },
+                  }
+                : {}),
+              ...(remRp?.marketplaceDetails || prevRp?.marketplaceDetails
+                ? {
+                    marketplaceDetails: {
+                      ...(prevRp?.marketplaceDetails || {}),
+                      ...(remRp?.marketplaceDetails || {}),
+                      ...(keepLocalShopProfile && prevRp?.marketplaceDetails
+                        ? {
+                            shopName: prevRp.marketplaceDetails.shopName,
+                            shopAddress: prevRp.marketplaceDetails.shopAddress,
+                          }
+                        : {}),
+                    },
+                  }
+                : {}),
+              ...(keepLocalShopProfile && prevRp
+                ? {
+                    businessName: prevRp.businessName,
+                    fullAddress: prevRp.fullAddress,
+                    shopAddress: prevRp.shopAddress,
+                    city: prevRp.city,
+                    area: prevRp.area,
+                    workingHours: prevRp.workingHours,
+                    shopProfileUpdatedAt: prevRp.shopProfileUpdatedAt,
+                  }
+                : {}),
             } as PartnerRegistrationProfile)
           : undefined;
       const nextAcc: PartnerAccount = {
         ...prev,
+        id: canonicalAccountId,
+        idAccountNumber:
+          remote.idAccountNumber ||
+          prev.idAccountNumber ||
+          buildPartnerIdAccountNumber({
+            partnerId: canonicalAccountId,
+            idNumber:
+              mergedRemoteRp?.idNumber ||
+              remote.vehicleDetails?.idNumber ||
+              prev.vehicleDetails?.idNumber,
+            serviceId: resolvedServiceId,
+            countryCode: lockedCountry.code,
+          }),
         serviceId: resolvedServiceId,
-        name: remote.name || prev.name,
+        name: keepLocalShopProfile ? prev.name : remote.name || prev.name,
         ...(remote.email || prev.email ? { email: remote.email || prev.email } : {}),
+        ...(remote.whatsappNumber || remote.registrationProfile?.whatsappNumber || prev.whatsappNumber
+          ? {
+              whatsappNumber:
+                remote.whatsappNumber ||
+                remote.registrationProfile?.whatsappNumber ||
+                prev.whatsappNumber,
+            }
+          : {}),
         ...(rawMobile ? { mobile: rawMobile } : {}),
         countryCode: lockedCountry.code,
         dialCode: prev.dialCode || remote.dialCode || lockedCountry.dialCode,
@@ -2768,11 +3158,15 @@ export function upsertPartnerAccountsBatchFromServer(
               },
             }
           : {}),
+        ...(mergedPartnerUid ? { partnerUid: mergedPartnerUid } : {}),
+        ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
         ...(mergedRemoteRp ? { registrationProfile: mergedRemoteRp } : {}),
       };
       if (JSON.stringify(prev) !== JSON.stringify(nextAcc)) {
         anyPartnerChanged = true;
         accounts[idx] = nextAcc;
+        byId.set(nextAcc.id, idx);
+        for (const al of mergedAliases) byId.set(al, idx);
         touchedAccounts.push(nextAcc);
       }
       results.push(nextAcc);
@@ -2805,9 +3199,20 @@ export function upsertPartnerAccountsBatchFromServer(
 
     const createdAcc: PartnerAccount = {
       id: remote.id,
+      idAccountNumber:
+        remote.idAccountNumber ||
+        buildPartnerIdAccountNumber({
+          partnerId: remote.id,
+          idNumber: remote.registrationProfile?.idNumber || createdVehicleDetails?.idNumber,
+          serviceId: resolvedServiceId,
+          countryCode: country.code,
+        }),
       serviceId: resolvedServiceId,
       name: remote.name,
       ...(remote.email ? { email: remote.email } : {}),
+      ...(remote.whatsappNumber || remote.registrationProfile?.whatsappNumber
+        ? { whatsappNumber: remote.whatsappNumber || remote.registrationProfile?.whatsappNumber }
+        : {}),
       mobile: rawMobile || `${country.dialCode} 50 000 0000`,
       mobileKey: rawMobile.replace(/\D/g, '') || remote.id,
       countryCode: country.code,
@@ -2819,7 +3224,10 @@ export function upsertPartnerAccountsBatchFromServer(
       passwordHash: remote.passwordHash || '',
       ...(remote.photoUrl ? { photoUrl: remote.photoUrl } : {}),
       ...(remote.photoFilePath ? { photoFilePath: remote.photoFilePath } : {}),
-      approvalStatus: remote.approvalStatus || 'pending',
+      approvalStatus:
+        remote.approvalStatus && remote.approvalStatus !== 'pending'
+          ? remote.approvalStatus
+          : 'approved',
       ...(remote.autoVerified !== undefined ? { autoVerified: Boolean(remote.autoVerified) } : {}),
       ...(remote.autoVerifyCheckedAt ? { autoVerifyCheckedAt: remote.autoVerifyCheckedAt } : {}),
       ...(remote.rejectReason ? { rejectReason: remote.rejectReason } : {}),
@@ -2835,12 +3243,23 @@ export function upsertPartnerAccountsBatchFromServer(
         ? { currentLng: remote.currentLng }
         : {}),
       ...(createdVehicleDetails ? { vehicleDetails: createdVehicleDetails } : {}),
+      ...(mergedPartnerUid ? { partnerUid: mergedPartnerUid } : {}),
+      ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
       ...(remote.registrationProfile ? { registrationProfile: remote.registrationProfile } : {}),
       createdAt: remote.createdAt || nowIso,
     };
     accounts = [createdAcc, ...accounts];
     byId.clear();
-    accounts.forEach((a, i) => byId.set(a.id, i));
+    accounts.forEach((a, i) => {
+      byId.set(a.id, i);
+      if (a.partnerUid) byId.set(a.partnerUid, i);
+      if (Array.isArray(a.aliases)) {
+        for (const al of a.aliases) {
+          const cleanAl = String(al || '').trim();
+          if (cleanAl && !byId.has(cleanAl)) byId.set(cleanAl, i);
+        }
+      }
+    });
     touchedAccounts.push(createdAcc);
     results.push(createdAcc);
   }
@@ -3102,13 +3521,63 @@ export function updatePartnerShopProfile(
   }
 ): PartnerAccount | null {
   const cleanName = patch.businessName.trim();
-  const cleanAddr = patch.fullAddress?.trim();
-  const cleanCity = patch.city?.trim();
-  const cleanArea = patch.area?.trim();
+  const cleanAddr = patch.fullAddress !== undefined ? patch.fullAddress.trim() : undefined;
+  const cleanCity = patch.city !== undefined ? patch.city.trim() : undefined;
+  const cleanArea = patch.area !== undefined ? patch.area.trim() : undefined;
+  const nowIso = new Date().toISOString();
+  const cleanPartnerId = String(partnerId || '').trim();
   const accounts = getPartnerAccounts();
-  const existing =
-    accounts.find((a) => a.id === partnerId) ??
+  let existing =
+    accounts.find(
+      (a) =>
+        a.id === cleanPartnerId ||
+        a.partnerUid === cleanPartnerId ||
+        (Array.isArray(a.aliases) && a.aliases.includes(cleanPartnerId))
+    ) ??
     accounts.find((a) => isRideServiceAliasMatch(a.serviceId, serviceId));
+
+  // Ensure a local PartnerAccount exists even for fresh/unhydrated sessions so edits always persist
+  if (!existing && cleanPartnerId) {
+    const sess = getAuthSession();
+    const pSess =
+      sess.partnersByService[serviceId] ||
+      Object.values(sess.partnersByService).find((p) => p?.id === cleanPartnerId);
+    const ccUpper = (pSess?.countryCode || 'AE').toUpperCase();
+    const country = findCountryByCode(ccUpper) ?? findCountryByCode('AE')!;
+    const rawMobile = pSess?.mobile || '';
+    const created: PartnerAccount = {
+      id: pSess?.id || cleanPartnerId,
+      idAccountNumber: buildPartnerIdAccountNumber({
+        partnerId: pSess?.id || cleanPartnerId,
+        serviceId,
+        countryCode: country.code,
+      }),
+      serviceId: normalizePartnerServiceKey(serviceId) || serviceId,
+      name: cleanName || pSess?.name || 'Partner',
+      mobile: rawMobile,
+      mobileKey: rawMobile.replace(/\D/g, '') || cleanPartnerId,
+      countryCode: country.code,
+      dialCode: country.dialCode,
+      partnerCountry: country.name,
+      partnerCountryCode: country.dialCode,
+      ...(cleanCity ? { partnerCity: cleanCity } : {}),
+      currency: country.currency,
+      passwordHash: '',
+      approvalStatus: 'approved',
+      isOnline: true,
+      registrationProfile: {
+        email: '',
+        city: cleanCity || '',
+        area: cleanArea || '',
+        businessName: cleanName,
+        ...(cleanAddr !== undefined ? { fullAddress: cleanAddr, shopAddress: cleanAddr } : {}),
+        shopProfileUpdatedAt: nowIso,
+      } as PartnerRegistrationProfile,
+      createdAt: nowIso,
+    };
+    safeWriteJson(PARTNERS_STORAGE_KEY, [created, ...accounts]);
+    existing = created;
+  }
 
   let updatedAccount: PartnerAccount | null = null;
   if (existing) {
@@ -3121,6 +3590,7 @@ export function updatePartnerShopProfile(
       ...(patch.openTime && patch.closeTime
         ? { workingHours: { openTime: patch.openTime, closeTime: patch.closeTime } }
         : {}),
+      shopProfileUpdatedAt: nowIso,
     };
 
     if (rp?.eatsDetails || serviceId === 'eats') {
@@ -3174,7 +3644,8 @@ export function updatePartnerShopProfile(
       for (const [key, entry] of Object.entries(updatedPartners)) {
         if (
           key === serviceId ||
-          entry.id === partnerId ||
+          entry.id === cleanPartnerId ||
+          (updatedAccount && entry.id === updatedAccount.id) ||
           isRideServiceAliasMatch(entry.serviceId, serviceId)
         ) {
           updatedPartners[key] = { ...entry, name: cleanName };
@@ -3687,7 +4158,8 @@ function isValidEmailAddress(value: string): boolean {
 export function matchesPartnerIdentifier(
   acc: PartnerAccount,
   country: CountryItem | null,
-  identifier: string
+  identifier: string,
+  allowCrossCountryLocalFallback = false
 ): boolean {
   const clean = identifier.trim();
   if (!clean) return false;
@@ -3696,7 +4168,13 @@ export function matchesPartnerIdentifier(
     const accEmail = (acc.email || acc.registrationProfile?.email || '').trim().toLowerCase();
     return Boolean(accEmail && accEmail === cleanLower);
   }
-  return matchesMobileWithCountry(acc.mobileKey, acc.mobile, country, clean, acc.countryCode);
+  if (matchesMobileWithCountry(acc.mobileKey, acc.mobile, country, clean, acc.countryCode)) {
+    return true;
+  }
+  if (allowCrossCountryLocalFallback) {
+    return matchesMobileLocalFallback(acc.mobileKey, acc.mobile, country, clean, acc.countryCode);
+  }
+  return false;
 }
 
 export function createPartnerSession(
@@ -3750,9 +4228,20 @@ export function createPartnerSession(
     partnersByService: {
       [account.serviceId]: {
         id: account.id,
+        idAccountNumber:
+          account.idAccountNumber ||
+          buildPartnerIdAccountNumber({
+            partnerId: account.id,
+            idNumber: account.registrationProfile?.idNumber || account.vehicleDetails?.idNumber,
+            serviceId: account.serviceId,
+            countryCode: resolvedCountry.code,
+          }),
         serviceId: account.serviceId,
         name: account.name,
         ...(account.email ? { email: account.email } : {}),
+        ...(account.whatsappNumber || account.registrationProfile?.whatsappNumber
+          ? { whatsappNumber: account.whatsappNumber || account.registrationProfile?.whatsappNumber }
+          : {}),
         mobile: account.mobile,
         countryCode: resolvedCountry.code,
         dialCode: resolvedCountry.dialCode,
@@ -3781,10 +4270,10 @@ export function registerPartner(
 ):
   | {
       ok: true;
-      pendingApproval: true;
+      pendingApproval: false;
       account: PartnerAccount;
       country: CountryItem;
-      session?: undefined;
+      session: AuthSession;
     }
   | { ok: false; error: string } {
   if (!country) {
@@ -3875,13 +4364,35 @@ export function registerPartner(
       registrationProfile?.homeServiceDetails?.serviceAreaCity ||
       ''
     ).trim();
+  const canonicalUid = (firebaseUid || auth.currentUser?.uid || '').trim();
+  const rawWa = (registrationProfile?.whatsappNumber || '').trim();
+  const resolvedWhatsappNumber = rawWa
+    ? rawWa.startsWith('+')
+      ? rawWa
+      : formatFullMobile(country, normalizeLocalDigits(rawWa, country))
+    : fullMobile;
+  const resolvedRegistrationProfile: PartnerRegistrationProfile | undefined = registrationProfile
+    ? {
+        ...registrationProfile,
+        whatsappNumber: resolvedWhatsappNumber,
+      }
+    : undefined;
+  const generatedPartnerId =
+    canonicalUid ||
+    `part_${cleanServiceId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
   const newAccount: PartnerAccount = {
-    id:
-      firebaseUid?.trim() ||
-      `part_${cleanServiceId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    id: generatedPartnerId,
+    idAccountNumber: buildPartnerIdAccountNumber({
+      partnerId: generatedPartnerId,
+      idNumber: resolvedRegistrationProfile?.idNumber || normalizedVehicleDetails?.idNumber,
+      serviceId: cleanServiceId,
+      countryCode: country.code,
+    }),
     serviceId: cleanServiceId,
     name: cleanName,
     email: cleanEmailRaw,
+    whatsappNumber: resolvedWhatsappNumber,
     mobile: fullMobile,
     mobileKey,
     countryCode: country.code,
@@ -3893,10 +4404,14 @@ export function registerPartner(
     passwordHash: hashPassword(password),
     ...(photoUrl ? { photoUrl } : {}),
     ...(photoFilePath ? { photoFilePath } : {}),
-    approvalStatus: 'pending',
+    approvalStatus: 'approved',
+    autoVerified: true,
+    autoVerifyCheckedAt: nowIso,
+    approvedAt: nowIso,
+    isOnline: true,
     termsAcceptedAt: nowIso,
     ...(normalizedVehicleDetails ? { vehicleDetails: normalizedVehicleDetails } : {}),
-    ...(registrationProfile ? { registrationProfile } : {}),
+    ...(resolvedRegistrationProfile ? { registrationProfile: resolvedRegistrationProfile } : {}),
     createdAt: nowIso,
   };
 
@@ -3912,12 +4427,13 @@ export function registerPartner(
   clearPartnerExplicitSignOut();
   pushPartnerNotification(newAccount.id, {
     channel: 'system',
-    title: 'Registration Submitted — Pending Admin Approval',
-    message: `Thank you ${cleanName}! Your ${cleanServiceId.toUpperCase()} Partner account is waiting for Admin approval before activation.`,
+    title: 'Partner Account Active',
+    message: `Welcome ${cleanName}! Your ${cleanServiceId.toUpperCase()} Partner account is active and ready immediately.`,
   });
+  const session = createPartnerSession(newAccount, country);
   window.dispatchEvent(new CustomEvent('sc-partner-account-updated'));
 
-  return { ok: true, pendingApproval: true, account: newAccount, country };
+  return { ok: true, pendingApproval: false, account: newAccount, country, session };
 }
 
 export function signInOrLinkPartnerFromFirebase(params: {
@@ -3957,43 +4473,50 @@ export function signInOrLinkPartnerFromFirebase(params: {
     params.name.trim() ||
     (cleanEmail ? cleanEmail.split('@')[0] : '') ||
     `${sid.toUpperCase()} Partner`;
-  const rawPhone = (params.phone || '').trim() || `${params.country.dialCode} 50 000 0000`;
+  const rawPhone =
+    params.phone && !isPlaceholderMobileValue(params.phone) ? params.phone.trim() : '';
 
   const accounts = getPartnerAccounts();
+  const matchedSamePartner = accounts.find((acc) => {
+    if (!isRideServiceAliasMatch(acc.serviceId, sid)) return false;
+    const accEmail = (acc.email || acc.registrationProfile?.email || '').trim().toLowerCase();
+    return (
+      acc.id === cleanUid ||
+      (Array.isArray(acc.aliases) && acc.aliases.includes(cleanUid)) ||
+      (cleanEmail && accEmail === cleanEmail.toLowerCase()) ||
+      (rawPhone && matchesMobileWithCountry(acc.mobileKey, acc.mobile, params.country, rawPhone, acc.countryCode))
+    );
+  });
   const customerConflict = findDuplicateAccountConflict({
     country: params.country,
-    mobile: params.phone,
+    mobile: rawPhone || undefined,
     email: cleanEmail,
-    ignoreSamePartnerId: cleanUid,
+    ignoreSamePartnerId: matchedSamePartner?.id || cleanUid,
   });
-  const matchedSamePartner = accounts.find(
-    (acc) =>
-      acc.serviceId === sid &&
-      (acc.id === cleanUid ||
-        (cleanEmail && acc.email?.trim().toLowerCase() === cleanEmail.toLowerCase()) ||
-        (params.phone && matchesMobileWithCountry(acc.mobileKey, acc.mobile, params.country, params.phone, acc.countryCode)))
-  );
   if (
     customerConflict.conflict &&
     (customerConflict.role === 'customer' || !matchedSamePartner)
   ) {
     return {
       ok: false,
-      error: ALREADY_REGISTERED_ERROR,
+      error: customerConflict.error || ALREADY_REGISTERED_ERROR,
     };
   }
 
-  const matchedOtherService = accounts.find(
-    (acc) =>
-      acc.serviceId !== sid &&
-      (acc.id === cleanUid ||
-        (cleanEmail && acc.email?.trim().toLowerCase() === cleanEmail.toLowerCase()) ||
-        (params.phone && matchesMobileWithCountry(acc.mobileKey, acc.mobile, params.country, params.phone, acc.countryCode)))
-  );
+  const matchedOtherService = accounts.find((acc) => {
+    if (isRideServiceAliasMatch(acc.serviceId, sid)) return false;
+    const accEmail = (acc.email || acc.registrationProfile?.email || '').trim().toLowerCase();
+    return (
+      acc.id === cleanUid ||
+      (Array.isArray(acc.aliases) && acc.aliases.includes(cleanUid)) ||
+      (cleanEmail && accEmail === cleanEmail.toLowerCase()) ||
+      (rawPhone && matchesMobileWithCountry(acc.mobileKey, acc.mobile, params.country, rawPhone, acc.countryCode))
+    );
+  });
   if (matchedOtherService) {
     return {
       ok: false,
-      error: ALREADY_REGISTERED_ERROR,
+      error: `Already Registered — This email/mobile is already registered as a ${(matchedOtherService.serviceId || 'Partner').toUpperCase()} Partner account.`,
     };
   }
 
@@ -4005,25 +4528,40 @@ export function signInOrLinkPartnerFromFirebase(params: {
   const nowIso = new Date().toISOString();
 
   const snapshot = prevAcc ? getPartnerApprovalSnapshot(prevAcc.id) : null;
-  const effectiveStatus: PartnerApprovalStatus = prevAcc
-    ? snapshot?.status ?? prevAcc.approvalStatus ?? 'pending'
-    : 'pending';
+  const rawPrevStatus = prevAcc ? snapshot?.status ?? prevAcc.approvalStatus : undefined;
+  const effectiveStatus: PartnerApprovalStatus =
+    rawPrevStatus === 'rejected' ||
+    rawPrevStatus === 'cancelled' ||
+    rawPrevStatus === 'blocked' ||
+    rawPrevStatus === 'suspended'
+      ? rawPrevStatus
+      : 'approved';
 
+  const canonicalPartnerId = prevAcc?.id || cleanUid;
+  const prevRealMobile =
+    prevAcc?.mobile && !isPlaceholderMobileValue(prevAcc.mobile) ? prevAcc.mobile : '';
+  const resolvedMobile = prevRealMobile || rawPhone;
   const updatedAccount: PartnerAccount = {
     ...(prevAcc ?? {}),
-    id: prevAcc?.id || cleanUid,
-    serviceId: sid,
-    name: cleanName,
+    id: canonicalPartnerId,
+    aliases: Array.from(
+      new Set([...(prevAcc?.aliases || []), canonicalPartnerId, cleanUid].filter(Boolean))
+    ),
+    serviceId: prevAcc?.serviceId || sid,
+    name: cleanName || prevAcc?.name || `${sid.toUpperCase()} Partner`,
     ...(cleanEmail ? { email: cleanEmail } : prevAcc?.email ? { email: prevAcc.email } : {}),
-    mobile: prevAcc?.mobile || rawPhone,
-    mobileKey: prevAcc?.mobileKey || buildMobileKey(resolvedCountry, rawPhone),
+    mobile: resolvedMobile,
+    mobileKey:
+      prevRealMobile && prevAcc?.mobileKey
+        ? prevAcc.mobileKey
+        : buildMobileKey(resolvedCountry, resolvedMobile),
     countryCode: resolvedCountry.code,
     dialCode: resolvedCountry.dialCode,
     partnerCountry: prevAcc?.partnerCountry || resolvedCountry.name,
     partnerCountryCode: prevAcc?.partnerCountryCode || resolvedCountry.dialCode,
     ...(prevAcc?.partnerCity ? { partnerCity: prevAcc.partnerCity } : {}),
     currency: resolvedCountry.currency,
-    passwordHash: prevAcc?.passwordHash || hashPassword(cleanUid),
+    passwordHash: prevAcc?.passwordHash || hashPassword(canonicalPartnerId),
     ...(params.photoUrl
       ? { photoUrl: params.photoUrl }
       : prevAcc?.photoUrl
@@ -4088,15 +4626,6 @@ export function signInOrLinkPartnerFromFirebase(params: {
       error: `Your partner account is currently ${effectiveStatus}. Contact Admin support.`,
     };
   }
-  if (effectiveStatus === 'pending' || effectiveStatus === 'more_docs_requested') {
-    return {
-      ok: true,
-      pendingApproval: true,
-      account: updatedAccount,
-      country: resolvedCountry,
-    };
-  }
-
   const session = createPartnerSession(updatedAccount, resolvedCountry);
   return { ok: true, pendingApproval: false, session, account: updatedAccount, country: resolvedCountry };
 }
@@ -4132,22 +4661,55 @@ export function loginPartner(
     }
   } else if (localDigits.length < 6) {
     return { ok: false, error: 'Please enter a valid mobile number or email address.' };
+  } else if (country?.code) {
+    const phoneCheck = validatePhoneMatchesCountry(cleanIdentifier, country.code);
+    if (!phoneCheck.ok) {
+      return { ok: false, error: COUNTRY_PHONE_MISMATCH_ERROR };
+    }
   }
   if (!password) return { ok: false, error: 'Please enter your password.' };
 
   const accounts = getPartnerAccounts();
-  const account = accounts.find(
+  let matchingServicePartners = accounts.filter(
     (acc) =>
       isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
       matchesPartnerIdentifier(acc, country, cleanIdentifier)
   );
+  if (
+    !isEmail &&
+    matchingServicePartners.length === 0 &&
+    !cleanIdentifier.startsWith('+') &&
+    !cleanIdentifier.startsWith('00')
+  ) {
+    matchingServicePartners = accounts.filter(
+      (acc) =>
+        isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
+        matchesPartnerIdentifier(acc, country, cleanIdentifier, true)
+    );
+  }
+  const hashedInput = hashPassword(password);
+  const account =
+    matchingServicePartners.find((acc) => acc.passwordHash === hashedInput) ??
+    matchingServicePartners[0];
 
   if (!account) {
-    const otherServiceAccounts = accounts.filter(
+    let otherServiceAccounts = accounts.filter(
       (acc) =>
         !isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
         matchesPartnerIdentifier(acc, country, cleanIdentifier)
     );
+    if (
+      !isEmail &&
+      otherServiceAccounts.length === 0 &&
+      !cleanIdentifier.startsWith('+') &&
+      !cleanIdentifier.startsWith('00')
+    ) {
+      otherServiceAccounts = accounts.filter(
+        (acc) =>
+          !isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
+          matchesPartnerIdentifier(acc, country, cleanIdentifier, true)
+      );
+    }
     if (otherServiceAccounts.length > 0) {
       const otherNames = otherServiceAccounts
         .map((acc) => getServiceTitleById(acc.serviceId))
@@ -4164,6 +4726,13 @@ export function loginPartner(
     };
   }
 
+  if (account.countryCode && account.mobile && !isPlaceholderMobileValue(account.mobile)) {
+    const storedCheck = validatePhoneMatchesCountry(account.mobile, account.countryCode);
+    if (!storedCheck.ok) {
+      return { ok: false, error: COUNTRY_PHONE_MISMATCH_ERROR };
+    }
+  }
+
   const accountCountry =
     findCountryByCode(account.countryCode) ??
     inferCountryFromPhone(account.mobile, account.countryCode) ??
@@ -4175,7 +4744,7 @@ export function loginPartner(
     saveAppCountryCode(accountCountry.code);
   }
 
-  if (account.passwordHash !== hashPassword(password)) {
+  if (account.passwordHash !== hashedInput) {
     return {
       ok: false,
       account,
@@ -4191,17 +4760,6 @@ export function loginPartner(
   const effectiveMoreDocsNote =
     snapshot?.moreDocsRequestNote ?? account.moreDocsRequestNote;
 
-  if (effectiveStatus === 'pending') {
-    return {
-      ok: false,
-      approvalStatus: 'pending',
-      account,
-      country: accountCountry,
-      docStatuses: snapshot?.documents ?? [],
-      error:
-        'Your new partner account is Pending Admin Approval. Please wait until Admin accepts your account on the Admin front screen.',
-    };
-  }
   if (effectiveStatus === 'cancelled') {
     return {
       ok: false,
@@ -4266,9 +4824,14 @@ export function verifyCustomerMobileForReset(
     return { ok: false, error: 'Please enter a valid mobile number.' };
   }
   const accounts = getCustomerAccounts();
-  const matched = accounts.find((acc) =>
-    matchesMobileWithCountry(acc.mobileKey, acc.mobile, country, localMobile)
+  let matched = accounts.find((acc) =>
+    matchesMobileWithCountry(acc.mobileKey, acc.mobile, country, localMobile, acc.countryCode)
   );
+  if (!matched && !localMobile.trim().startsWith('+') && !localMobile.trim().startsWith('00')) {
+    matched = accounts.find((acc) =>
+      matchesMobileLocalFallback(acc.mobileKey, acc.mobile, country, localMobile, acc.countryCode)
+    );
+  }
   if (!matched) {
     return {
       ok: false,
@@ -4294,9 +4857,14 @@ export function resetCustomerPassword(
     return { ok: false, error: 'Password must be at least 4 characters.' };
   }
   const accounts = getCustomerAccounts();
-  const index = accounts.findIndex((acc) =>
-    matchesMobileWithCountry(acc.mobileKey, acc.mobile, country, localMobile)
+  let index = accounts.findIndex((acc) =>
+    matchesMobileWithCountry(acc.mobileKey, acc.mobile, country, localMobile, acc.countryCode)
   );
+  if (index === -1 && !localMobile.trim().startsWith('+') && !localMobile.trim().startsWith('00')) {
+    index = accounts.findIndex((acc) =>
+      matchesMobileLocalFallback(acc.mobileKey, acc.mobile, country, localMobile, acc.countryCode)
+    );
+  }
   if (index === -1) {
     return { ok: false, error: 'Customer account not found.' };
   }
@@ -4328,17 +4896,41 @@ export function verifyPartnerMobileForReset(
     return { ok: false, error: 'Please enter a valid mobile number or email address.' };
   }
   const accounts = getPartnerAccounts();
-  const matched = accounts.find(
+  let matched = accounts.find(
     (acc) =>
       isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
       matchesPartnerIdentifier(acc, country, cleanIdentifier)
   );
+  if (
+    !matched &&
+    !isEmail &&
+    !cleanIdentifier.startsWith('+') &&
+    !cleanIdentifier.startsWith('00')
+  ) {
+    matched = accounts.find(
+      (acc) =>
+        isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
+        matchesPartnerIdentifier(acc, country, cleanIdentifier, true)
+    );
+  }
   if (!matched) {
-    const otherServiceAccounts = accounts.filter(
+    let otherServiceAccounts = accounts.filter(
       (acc) =>
         !isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
         matchesPartnerIdentifier(acc, country, cleanIdentifier)
     );
+    if (
+      otherServiceAccounts.length === 0 &&
+      !isEmail &&
+      !cleanIdentifier.startsWith('+') &&
+      !cleanIdentifier.startsWith('00')
+    ) {
+      otherServiceAccounts = accounts.filter(
+        (acc) =>
+          !isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
+          matchesPartnerIdentifier(acc, country, cleanIdentifier, true)
+      );
+    }
     if (otherServiceAccounts.length > 0) {
       const otherNames = otherServiceAccounts
         .map((acc) => getServiceTitleById(acc.serviceId))
@@ -4375,11 +4967,23 @@ export function resetPartnerPassword(
   const cleanServiceId = normalizePartnerServiceKey(serviceId);
   const cleanIdentifier = identifier.trim();
   const accounts = getPartnerAccounts();
-  const index = accounts.findIndex(
+  let index = accounts.findIndex(
     (acc) =>
       isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
       matchesPartnerIdentifier(acc, country, cleanIdentifier)
   );
+  if (
+    index === -1 &&
+    !cleanIdentifier.includes('@') &&
+    !cleanIdentifier.startsWith('+') &&
+    !cleanIdentifier.startsWith('00')
+  ) {
+    index = accounts.findIndex(
+      (acc) =>
+        isRideServiceAliasMatch(acc.serviceId, cleanServiceId) &&
+        matchesPartnerIdentifier(acc, country, cleanIdentifier, true)
+    );
+  }
   if (index === -1) {
     return { ok: false, error: 'Partner account not found for this service.' };
   }
@@ -4571,9 +5175,7 @@ export async function registerCustomerViaServer(params: {
       customer?: Partial<CustomerAccount> & { id: string; name: string };
     } | null;
     if (!res.ok) {
-      // Allow offline fallback when status >= 500
-      if (res.status >= 500) return { ok: true };
-      return { ok: false, error: data?.error || 'Could not register customer account.' };
+      return { ok: false, error: data?.error || 'Could not register customer account on server.' };
     }
     if (data?.customer?.id) {
       upsertCustomerAccountFromServer(data.customer);
@@ -4581,6 +5183,109 @@ export async function registerCustomerViaServer(params: {
     return { ok: true, customer: data?.customer };
   } catch {
     // Network unreachable or timed out -> local registration already persisted
+    return { ok: true };
+  }
+}
+
+export async function syncCustomerFirebaseLoginToServer(params: {
+  firebaseIdToken: string;
+  countryCode?: string;
+  name?: string;
+  phone?: string;
+  city?: string;
+  photoUrl?: string;
+  verifiedPassword?: string;
+}): Promise<
+  | { ok: true; customer?: Partial<CustomerAccount> }
+  | { ok: false; error: string; approvalStatus?: CustomerApprovalStatus; rejectReason?: string }
+> {
+  try {
+    const res = await fetchAuthWithTimeout('/api/auth/customer-firebase-sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      approvalStatus?: CustomerApprovalStatus;
+      rejectReason?: string;
+      customer?: Partial<CustomerAccount> & { id: string; name: string };
+    } | null;
+    if (data?.customer?.id) {
+      upsertCustomerAccountFromServer({
+        ...data.customer,
+        ...(params.verifiedPassword ? { passwordHash: hashPassword(params.verifiedPassword) } : {}),
+      });
+    }
+    if (!res.ok) {
+      if (res.status >= 500) return { ok: true };
+      return {
+        ok: false,
+        approvalStatus: data?.approvalStatus,
+        rejectReason: data?.rejectReason,
+        error: data?.error || 'Could not sync Firebase login with server.',
+      };
+    }
+    return { ok: true, customer: data?.customer };
+  } catch {
+    return { ok: true };
+  }
+}
+
+export async function syncPartnerFirebaseLoginToServer(params: {
+  firebaseIdToken: string;
+  serviceId?: string;
+  countryCode?: string;
+  name?: string;
+  phone?: string;
+  photoUrl?: string;
+  city?: string;
+  verifiedPassword?: string;
+  createIfMissing?: boolean;
+}): Promise<
+  | { ok: true; existing?: boolean; partner?: Partial<PartnerAccount> }
+  | {
+      ok: false;
+      error: string;
+      approvalStatus?: PartnerApprovalStatus;
+      rejectReason?: string;
+      partner?: Partial<PartnerAccount>;
+    }
+> {
+  try {
+    const res = await fetchAuthWithTimeout('/api/auth/partner-firebase-sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      existing?: boolean;
+      error?: string;
+      approvalStatus?: PartnerApprovalStatus;
+      rejectReason?: string;
+      partner?: Partial<PartnerAccount> & { id: string; serviceId?: string; name: string };
+    } | null;
+    if (data?.partner?.id) {
+      upsertPartnerAccountFromServer({
+        ...data.partner,
+        serviceId: data.partner.serviceId || params.serviceId || 'drive',
+        ...(params.verifiedPassword ? { passwordHash: hashPassword(params.verifiedPassword) } : {}),
+      });
+    }
+    if (!res.ok) {
+      if (res.status >= 500) return { ok: true };
+      return {
+        ok: false,
+        approvalStatus: data?.approvalStatus,
+        rejectReason: data?.rejectReason,
+        partner: data?.partner,
+        error: data?.error || 'Could not sync partner Firebase login with server.',
+      };
+    }
+    return { ok: true, existing: data?.existing, partner: data?.partner };
+  } catch {
     return { ok: true };
   }
 }
@@ -4594,6 +5299,7 @@ export async function authenticateCustomerViaServer(params: {
   | {
       ok: false;
       error: string;
+      missingCredential?: boolean;
       pendingApproval?: boolean;
       approvalStatus?: CustomerApprovalStatus;
       rejectReason?: string;
@@ -4608,11 +5314,17 @@ export async function authenticateCustomerViaServer(params: {
   if (!params.password) {
     return { ok: false, error: 'Please enter your password.' };
   }
+  if (!isEmail && params.country?.code) {
+    const phoneCheck = validatePhoneMatchesCountry(cleanId, params.country.code);
+    if (!phoneCheck.ok) {
+      return { ok: false, error: COUNTRY_PHONE_MISMATCH_ERROR };
+    }
+  }
+  const hasIntlPrefix = !isEmail && (cleanId.startsWith('+') || cleanId.startsWith('00'));
   const effectiveLookupCountry =
-    (!isEmail && cleanId.startsWith('+') ? inferCountryFromPhone(cleanId) : null) ??
-    params.country;
+    params.country ?? (hasIntlPrefix ? inferCountryFromPhone(cleanId) : null);
   const fullOrRawIdentifier =
-    !isEmail && effectiveLookupCountry && !cleanId.startsWith('+')
+    !isEmail && effectiveLookupCountry && !hasIntlPrefix
       ? formatFullMobile(effectiveLookupCountry, cleanId)
       : cleanId;
 
@@ -4623,6 +5335,7 @@ export async function authenticateCustomerViaServer(params: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         identifier: fullOrRawIdentifier,
+        rawIdentifier: cleanId,
         countryCode: effectiveLookupCountry?.code,
         dialCode: effectiveLookupCountry?.dialCode,
         password: params.password,
@@ -4631,6 +5344,7 @@ export async function authenticateCustomerViaServer(params: {
     const data = (await res.json().catch(() => null)) as {
       ok?: boolean;
       error?: string;
+      missingCredential?: boolean;
       approvalStatus?: CustomerApprovalStatus;
       rejectReason?: string;
       customer?: Partial<CustomerAccount> & { id: string; name: string };
@@ -4643,6 +5357,12 @@ export async function authenticateCustomerViaServer(params: {
       });
 
       if (res.ok && data.ok) {
+        if (syncedAcc.countryCode && syncedAcc.mobile && !isPlaceholderMobileValue(syncedAcc.mobile)) {
+          const storedCheck = validatePhoneMatchesCountry(syncedAcc.mobile, syncedAcc.countryCode);
+          if (!storedCheck.ok) {
+            return { ok: false, error: COUNTRY_PHONE_MISMATCH_ERROR };
+          }
+        }
         const resolvedCountry =
           findCountryByCode(syncedAcc.countryCode) ??
           inferCountryFromPhone(syncedAcc.mobile, syncedAcc.countryCode) ??
@@ -4686,6 +5406,7 @@ export async function authenticateCustomerViaServer(params: {
     if (res.status === 400 || res.status === 401 || res.status === 403) {
       return {
         ok: false,
+        missingCredential: Boolean(data?.missingCredential),
         approvalStatus: data?.approvalStatus,
         rejectReason: data?.rejectReason,
         pendingApproval: data?.approvalStatus === 'pending',
@@ -4736,11 +5457,12 @@ export async function resetCustomerPasswordViaServer(params: {
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const cleanId = params.identifier.trim();
   const isEmail = cleanId.includes('@');
+  const hasIntlPrefix = !isEmail && (cleanId.startsWith('+') || cleanId.startsWith('00'));
   const effectiveLookupCountry =
-    (!isEmail && cleanId.startsWith('+') ? inferCountryFromPhone(cleanId) : null) ??
+    (hasIntlPrefix ? inferCountryFromPhone(cleanId) : null) ??
     params.country;
   const fullOrRaw =
-    !isEmail && effectiveLookupCountry && !cleanId.startsWith('+')
+    !isEmail && effectiveLookupCountry && !hasIntlPrefix
       ? formatFullMobile(effectiveLookupCountry, cleanId)
       : cleanId;
   const localRes = !isEmail ? resetCustomerPassword(effectiveLookupCountry, cleanId, params.newPassword) : null;
@@ -4750,6 +5472,7 @@ export async function resetCustomerPasswordViaServer(params: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         identifier: fullOrRaw,
+        rawIdentifier: cleanId,
         countryCode: effectiveLookupCountry?.code,
         dialCode: effectiveLookupCountry?.dialCode,
         newPassword: params.newPassword,
@@ -4770,6 +5493,7 @@ export async function registerPartnerViaServer(params: {
   originalServiceId?: string;
   name: string;
   phone: string;
+  whatsappNumber?: string;
   email?: string;
   password: string;
   countryCode: string;
@@ -4839,6 +5563,7 @@ export async function authenticatePartnerViaServer(params: {
   | {
       ok: false;
       error: string;
+      missingCredential?: boolean;
       approvalStatus?: PartnerApprovalStatus;
       rejectReason?: string;
       moreDocsRequestNote?: string;
@@ -4857,21 +5582,26 @@ export async function authenticatePartnerViaServer(params: {
   if (!params.password) {
     return { ok: false, error: 'Please enter your password.' };
   }
+  if (!isEmail && params.country?.code) {
+    const phoneCheck = validatePhoneMatchesCountry(cleanId, params.country.code);
+    if (!phoneCheck.ok) {
+      return { ok: false, error: COUNTRY_PHONE_MISMATCH_ERROR };
+    }
+  }
   const matchedLocal = findMatchingPartnerAccount(canonicalServiceId, cleanId, params.country);
   const hasIntlPrefix = !isEmail && (cleanId.startsWith('+') || cleanId.startsWith('00'));
   const explicitIntlCountry = hasIntlPrefix ? inferCountryFromPhone(cleanId) : null;
   const effectiveLookupCountry =
+    (!isEmail && params.country ? params.country : null) ??
     explicitIntlCountry ??
-    (!isEmail && params.country
-      ? params.country
-      : matchedLocal
-        ? findCountryByCode(matchedLocal.countryCode) ??
-          inferCountryFromPhone(matchedLocal.mobile, matchedLocal.countryCode)
-        : null) ??
+    (matchedLocal
+      ? findCountryByCode(matchedLocal.countryCode) ??
+        inferCountryFromPhone(matchedLocal.mobile, matchedLocal.countryCode)
+      : null) ??
     params.country;
 
   const fullOrRawIdentifier =
-    !isEmail && effectiveLookupCountry
+    !isEmail && effectiveLookupCountry && !hasIntlPrefix
       ? formatFullMobile(effectiveLookupCountry, cleanId)
       : cleanId;
 
@@ -4925,6 +5655,12 @@ export async function authenticatePartnerViaServer(params: {
       });
 
       if (res.ok && data.ok) {
+        if (syncedAcc.countryCode && syncedAcc.mobile && !isPlaceholderMobileValue(syncedAcc.mobile)) {
+          const storedCheck = validatePhoneMatchesCountry(syncedAcc.mobile, syncedAcc.countryCode);
+          if (!storedCheck.ok) {
+            return { ok: false, error: COUNTRY_PHONE_MISMATCH_ERROR };
+          }
+        }
         const session = createPartnerSession(syncedAcc, resolvedCountry);
         return { ok: true, session, country: resolvedCountry, account: syncedAcc };
       }
@@ -4948,6 +5684,7 @@ export async function authenticatePartnerViaServer(params: {
     if (res.status === 400 || res.status === 401 || res.status === 403) {
       return {
         ok: false,
+        missingCredential: Boolean(data?.missingCredential),
         approvalStatus: data?.approvalStatus,
         rejectReason: data?.rejectReason ?? data?.rejectionReason,
         moreDocsRequestNote: data?.moreDocsRequestNote,

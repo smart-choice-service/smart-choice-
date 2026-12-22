@@ -86,6 +86,7 @@ interface LiveMapWidgetProps {
   activePartnerName?: string | null;
   pinDropEnabled?: boolean;
   showNavigateButton?: boolean;
+  showSatelliteBar?: boolean;
   compact?: boolean;
   onSelectLocation?: (loc: { label: string; lat: number; lng: number }) => void;
 }
@@ -105,6 +106,7 @@ export function LiveMapWidget({
   activePartnerName,
   pinDropEnabled = false,
   showNavigateButton = false,
+  showSatelliteBar = false,
   compact = false,
   onSelectLocation,
 }: LiveMapWidgetProps) {
@@ -507,7 +509,7 @@ export function LiveMapWidget({
       )}
 
       <div
-        className={`relative w-full ${heightClass} rounded-xl overflow-hidden border border-outline-variant bg-[#E6EFF6] select-none`}
+        className={`relative isolate z-0 w-full ${heightClass} rounded-xl overflow-hidden border border-outline-variant bg-[#E6EFF6] select-none`}
       >
         <GoogleMapCanvas
           region={activeCountry?.isoCode}
@@ -529,26 +531,28 @@ export function LiveMapWidget({
           }
         />
 
-        {/* Top-left live map controls */}
-        <div
-          onClick={(e) => e.stopPropagation()}
-          className="absolute top-2 left-2 flex flex-wrap items-center gap-1 z-[400]"
-        >
-          <button
-            type="button"
-            onClick={() => setMapType((m) => (m === 'roadmap' ? 'hybrid' : 'roadmap'))}
-            className="rounded bg-white/95 hover:bg-white border border-outline-variant px-2 py-0.5 font-label text-[10px] font-bold text-slate-900 shadow-xs flex items-center gap-1 cursor-pointer"
+        {/* Top-left live map controls — shown ONLY on active tracking / map page */}
+        {showSatelliteBar && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute top-2 left-2 flex flex-wrap items-center gap-1 z-[400]"
           >
-            <span className="material-symbols-outlined text-[12px] text-primary" aria-hidden="true">
-              {mapType === 'roadmap' ? 'satellite_alt' : 'map'}
+            <button
+              type="button"
+              onClick={() => setMapType((m) => (m === 'roadmap' ? 'hybrid' : 'roadmap'))}
+              className="rounded bg-white/95 hover:bg-white border border-outline-variant px-2 py-0.5 font-label text-[10px] font-bold text-slate-900 shadow-xs flex items-center gap-1 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[12px] text-primary" aria-hidden="true">
+                {mapType === 'roadmap' ? 'satellite_alt' : 'map'}
+              </span>
+              <span>{mapType === 'roadmap' ? 'Satellite' : 'Streets'}</span>
+            </button>
+            <span className="rounded bg-emerald-600/95 text-white px-2 py-0.5 font-mono text-[9px] font-bold shadow-xs flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+              <span>LIVE MAP</span>
             </span>
-            <span>{mapType === 'roadmap' ? 'Satellite' : 'Streets'}</span>
-          </button>
-          <span className="rounded bg-emerald-600/95 text-white px-2 py-0.5 font-mono text-[9px] font-bold shadow-xs flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
-            <span>LIVE MAP</span>
-          </span>
-        </div>
+          </div>
+        )}
 
         {pinDropEnabled && (
           <span className="absolute top-2 right-2 rounded-full bg-white/95 border border-outline-variant px-2 py-0.5 font-label text-[9px] font-bold text-primary shadow-xs pointer-events-none z-[400] hidden sm:inline-flex">

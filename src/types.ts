@@ -11,7 +11,7 @@ export type UserRole = 'customer' | 'driver' | 'admin';
 
 export type VehicleTypeId = 'bike' | 'car' | 'pickup1ton' | 'pickup3ton' | 'recovery' | 'pickup15ton';
 
-export type PaymentMethodType = 'cash' | 'card' | 'apple' | 'wallet' | 'mobile_account' | 'company_bank' | 'company_mobile' | 'company_global';
+export type PaymentMethodType = 'cash' | 'card' | 'online' | 'apple' | 'wallet' | 'mobile_account' | 'company_bank' | 'company_mobile' | 'company_global';
 
 export type LanguageCode =
   | 'en'
@@ -118,6 +118,12 @@ export interface AppMasterConfig {
   autoApproveDocs6Hours?: boolean;
   autoApproveHours?: number;
   headerMedia?: HeaderMediaConfig;
+  balanceVisibility?: {
+    showPartnerBalance: boolean;
+    showCustomerBalance: boolean;
+    showCompanyBalance?: boolean;
+    updatedAt?: string;
+  };
 }
 
 export interface SavedCard {
@@ -305,6 +311,8 @@ export interface UserProfile {
   completedTrips: number;
   tripBonusProgress: number;
   cashInHand: number;
+  companyDue?: number;
+  totalCompanyDeducted?: number;
   cardTotal: number;
   cashTotal: number;
   walletTotal: number;

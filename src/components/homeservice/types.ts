@@ -6,6 +6,7 @@ export type ScreenId =
   | 'payouts'
   | 'ads'
   | 'countries'
+  | 'manage-home-services'
   | 'hs-commission'
   | 'others-requests';
 
@@ -163,6 +164,7 @@ export interface BookingItem {
   area: string;
   customerLat?: number;
   customerLng?: number;
+  hasUserPinnedLocation?: boolean;
   service: string;
   subService?: string;
   description?: string;

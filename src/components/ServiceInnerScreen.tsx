@@ -1,6 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { SubAppMenuButton } from './SubAppMenuButton';
 import { useGlobalCurrency } from '../context/CurrencyContext';
 import { CountryItem } from '../data/countriesData';
+import { getCitiesForCountry } from '../data/countryCityAreasData';
 import { ServiceCatalogItem, ServiceItem } from '../data/servicesData';
 import {
   getApprovedProvidersForService,
@@ -13,7 +15,8 @@ import {
   setPartnerNotificationsEnabled,
   usePartnerPortal,
 } from '../utils/partnerPortalStore';
-import { AuthSession, getAuthSession } from '../utils/authStorage';
+import { AuthSession, getAuthSession, getPartnerAccounts } from '../utils/authStorage';
+import { auth } from '../firebase';
 import {
   getNotificationModeForService,
   playIncomingAlertForService,
@@ -21,9 +24,11 @@ import {
   syncPartnerOrderRingLoop,
 } from '../utils/notificationSound';
 import {
+  buildPartnerIdAliasSet,
   doesPendingOrderMatchPartner,
   findLatestUnalertedPendingOrder,
   getPartnerCoordinatesForKmCheck,
+  hydratePartnerRegistrationsFromServer,
   hydrateServiceOrdersFromServer,
   markPartnerOrderAlerted,
   resolveAssignedPartner,
@@ -35,13 +40,14 @@ import {
   type AppServiceId,
   BOOKINGS_SYNCED_EVENT,
   cancelFinanceOrder,
-  checkCountryPartnerAvailability,
   type CustomerBookingStatusInfo,
+  ensureCountryPartnerAvailabilityWithServer,
   getServiceFinanceState,
   recordServiceOrderToFinanceLedger,
   useServiceFinance,
 } from '../utils/serviceFinanceStore';
 import {
+  extractCityFromText,
   getCustomerOrdersCountryBanner,
   getShowingOrdersForCountryBanner,
   isSameCountry,
@@ -49,13 +55,13 @@ import {
 } from '../utils/countryMatching';
 import {
   reconcileSuperAppCustomerWallet,
-  saveSuperAppWalletState,
   SUPERAPP_WALLET_UPDATED_EVENT,
   type SuperAppWalletTx,
 } from '../utils/customerWalletLedger';
 import { SERVICE_ORDERS_STORAGE_KEY, StoredServiceOrder } from './AppSecondaryTabs';
 import { CompanyPaymentBanner } from './CompanyPaymentBanner';
 import { CountrySelector } from './CountrySelector';
+import { CustomerRangeDebugBanner } from './CustomerRangeDebugBanner';
 import {
   BookingDecisionBadge,
   type BookingStatusFilter,
@@ -63,8 +69,11 @@ import {
 } from './CustomerBookingsStatusSection';
 import { CustomerBonusReferralCard } from './CustomerBonusReferralCard';
 import { CustomerPaymentProofBox } from './CustomerPaymentProofBox';
+import { PartnerAccountShell } from './PartnerAccountShell';
+import { AppUpdateNotificationCard } from './PWAStatusBar';
 import { ResilientImage } from './ResilientImage';
 import { activateDeliveryBoyFirestoreSync } from '../utils/deliveryBoyStore';
+import { getHomeTranslation } from '../utils/homeTranslations';
 
 const EatsScreen = lazy(() =>
   import('./EatsScreen').then((m) => ({ default: m.EatsScreen }))
@@ -98,6 +107,7 @@ import {
   useGoogleMapsClientConfig,
 } from './GoogleMapsWidgets';
 import { ServiceInvoiceModal } from './ServiceInvoiceModal';
+import { WalletAddFundsModal, WalletTopUpHistoryList } from './WalletAddFundsModal';
 import type { ServiceBillData } from '../utils/pdfGenerator';
 
 interface ServiceInnerScreenProps {
@@ -188,12 +198,18 @@ function getStandardOrderStatusInfo(order: PlacedOrder): CustomerBookingStatusIn
 
 const DELIVERY_SERVICE_FEE = 20.0;
 
-const ScreenLoadingFallback = (
-  <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-slate-950 text-white">
-    <div className="w-8 h-8 rounded-full border-2 border-orange-500 border-t-transparent animate-spin" />
-    <span className="text-xs font-semibold text-slate-300">Loading service...</span>
-  </div>
-);
+function ScreenLoadingFallbackView() {
+  const { language } = useGlobalCurrency();
+  const ht = getHomeTranslation(language);
+  return (
+    <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-slate-950 text-white">
+      <div className="w-8 h-8 rounded-full border-2 border-orange-500 border-t-transparent animate-spin" />
+      <span className="text-xs font-semibold text-slate-300">{ht.loadingService}</span>
+    </div>
+  );
+}
+
+const ScreenLoadingFallback = <ScreenLoadingFallbackView />;
 
 export function ServiceInnerScreen({
   service,
@@ -348,6 +364,7 @@ function StandardServiceScreen({
     lockedMessage,
     notifyLockedCountry,
     formatPrice,
+    language,
   } = useGlobalCurrency();
   const { panel } = useSuperAdminPanel();
   const portal = usePartnerPortal();
@@ -417,7 +434,10 @@ function StandardServiceScreen({
     const first = countryCatalog[0];
     return first ? { [first.id]: 1 } : {};
   });
-  const [address, setAddress] = useState('Gulshan Block 13D, Street 4');
+  const [address, setAddress] = useState(() => {
+    const firstCity = getCitiesForCountry(selectedCountry.code)[0]?.name || selectedCountry.name;
+    return `${firstCity}, ${selectedCountry.name}`;
+  });
   const [notes, setNotes] = useState('');
   const [activeView, setActiveView] = useState<'catalog' | 'orders' | 'wallet'>('catalog');
   const stdViewHistRef = useRef<Array<'catalog' | 'orders' | 'wallet'>>([]);
@@ -440,6 +460,10 @@ function StandardServiceScreen({
   const mapsConfig = useGoogleMapsClientConfig();
   const [checkoutPin, setCheckoutPin] = useState<{ lat: number; lng: number } | null>(null);
   const [invoiceBill, setInvoiceBill] = useState<ServiceBillData | null>(null);
+  const checkoutLockRef = useRef(false);
+  useEffect(() => {
+    void hydratePartnerRegistrationsFromServer({ summary: true });
+  }, []);
   const stdBackRef = useRef({
     activeView,
     showProvidersMap,
@@ -489,47 +513,35 @@ function StandardServiceScreen({
     return () => window.removeEventListener('sc-hardware-back', onHwBack);
   }, [handleStdBack]);
   const balanceVisibility = useBalanceVisibilityControl();
-  const [walletBalance, setWalletBalance] = useState<number>(() => reconcileSuperAppCustomerWallet().balance);
-  const [walletTxs, setWalletTxs] = useState<SuperAppWalletTx[]>(() => reconcileSuperAppCustomerWallet().txs);
+  const [walletBalance, setWalletBalance] = useState<number>(() => reconcileSuperAppCustomerWallet(service.id).balance);
+  const [walletTxs, setWalletTxs] = useState<SuperAppWalletTx[]>(() => reconcileSuperAppCustomerWallet(service.id).txs);
   const [customTopUp, setCustomTopUp] = useState('');
+  const [isAddFundsOpen, setIsAddFundsOpen] = useState(false);
 
   useEffect(() => {
     const syncWallet = () => {
-      const rec = reconcileSuperAppCustomerWallet();
+      const rec = reconcileSuperAppCustomerWallet(service.id);
       setWalletBalance(rec.balance);
       setWalletTxs(rec.txs);
     };
+    syncWallet();
     window.addEventListener(SUPERAPP_WALLET_UPDATED_EVENT, syncWallet);
     window.addEventListener('storage', syncWallet);
     return () => {
       window.removeEventListener(SUPERAPP_WALLET_UPDATED_EVENT, syncWallet);
       window.removeEventListener('storage', syncWallet);
     };
-  }, []);
+  }, [service.id]);
 
-  const handleWalletTopUp = (amt: number) => {
-    if (!Number.isFinite(amt) || amt <= 0) return;
-    const rec = reconcileSuperAppCustomerWallet();
-    const nextBal = Number((rec.balance + amt).toFixed(2));
-    const newTx: SuperAppWalletTx = {
-      id: `tx-topup-${Date.now()}`,
-      title: `${service.title} Wallet Add Funds`,
-      type: 'credit',
-      category: 'add_funds',
-      amount: amt,
-      date: `Just now · ${selectedCurrency}`,
-    };
-    const nextTxs = [newTx, ...rec.txs].slice(0, 30);
-    saveSuperAppWalletState(nextBal, nextTxs);
-    setWalletBalance(nextBal);
-    setWalletTxs(nextTxs);
-    onOrderConfirmed(`Added ${formatPrice(amt)} to Wallet.`);
+  const handleOpenAddFunds = () => {
+    setIsAddFundsOpen(true);
   };
   const [statusFilter, setStatusFilter] = useState<BookingStatusFilter>('all');
   const [incomingStdAlert, setIncomingStdAlert] = useState<{
     id: string;
     customerName: string;
     summary: string;
+    amount: number;
     partnerEarningAmount: number;
     orderPhoto?: string;
     customerPhoto?: string;
@@ -643,6 +655,7 @@ function StandardServiceScreen({
           id: unalerted.id,
           customerName: unalerted.customerName || 'Customer',
           summary: unalerted.summary || `${service.title} Order`,
+          amount: unalerted.amount,
           partnerEarningAmount: unalerted.partnerEarningAmount,
         });
         onOrderConfirmed(
@@ -678,12 +691,29 @@ function StandardServiceScreen({
             activePartner?.countryCode || selectedCountry.code,
             'AE'
           );
+          const matchedStdAcc = activePartner?.id
+            ? getPartnerAccounts().find(
+                (a) =>
+                  a.id === activePartner.id ||
+                  a.partnerUid === activePartner.id ||
+                  a.aliases?.includes(activePartner.id)
+              )
+            : undefined;
+          const stdAliases = Array.from(
+            buildPartnerIdAliasSet(activePartner?.id, [
+              auth.currentUser?.uid,
+              matchedStdAcc?.id,
+              matchedStdAcc?.partnerUid,
+              ...(matchedStdAcc?.aliases || []),
+            ])
+          );
           const pCoords = getPartnerCoordinatesForKmCheck(activePartner, partnerCountryIso);
           if (
             !doesPendingOrderMatchPartner(ord, {
               serviceIds: [service.id],
               partnerCountryCode: partnerCountryIso,
               partnerId: activePartner?.id,
+              partnerAliases: stdAliases,
               partnerCoords: pCoords,
               partnerCity: pCoords?.city || activePartner?.partnerCity,
             })
@@ -700,6 +730,7 @@ function StandardServiceScreen({
             id: ord.id,
             customerName: ord.customerName || 'Customer',
             summary: ord.summary || `${service.title} Order`,
+            amount: ord.amount,
             partnerEarningAmount: ord.partnerEarningAmount,
           });
           onOrderConfirmed(
@@ -758,6 +789,20 @@ function StandardServiceScreen({
       partnerSession.countryCode || selectedCountry.code,
       'AE'
     );
+    const matchedStdAcc = getPartnerAccounts().find(
+      (a) =>
+        a.id === partnerSession.id ||
+        a.partnerUid === partnerSession.id ||
+        a.aliases?.includes(partnerSession.id)
+    );
+    const stdAliases = Array.from(
+      buildPartnerIdAliasSet(partnerSession.id, [
+        auth.currentUser?.uid,
+        matchedStdAcc?.id,
+        matchedStdAcc?.partnerUid,
+        ...(matchedStdAcc?.aliases || []),
+      ])
+    );
     const pCoords = getPartnerCoordinatesForKmCheck(partnerSession, partnerCountryIso);
     const mode = getNotificationModeForService(service.id);
     const pendingStdTargets = finance.orders
@@ -766,6 +811,7 @@ function StandardServiceScreen({
           serviceIds: [service.id],
           partnerCountryCode: partnerCountryIso,
           partnerId: partnerSession.id,
+          partnerAliases: stdAliases,
           partnerCoords: pCoords,
           partnerCity: pCoords?.city || partnerSession.partnerCity,
         })
@@ -792,94 +838,106 @@ function StandardServiceScreen({
     });
   };
 
-  const handleCheckoutSubmit = (e: React.FormEvent) => {
+  const handleCheckoutSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (cartLines.length === 0) return;
-
-    const normalizedFinanceId: AppServiceId = ALL_SERVICE_IDS.includes(service.id as AppServiceId)
-      ? (service.id as AppServiceId)
-      : 'eats';
-    const availability = checkCountryPartnerAvailability({
-      serviceId: normalizedFinanceId,
-      countryCode: session.customer?.countryCode || selectedCountry.code,
-      address: address.trim(),
-      preferredPartnerId: partnerSession?.id,
-      preferredPartnerName: partnerSession?.name || `${service.title} Partner`,
-    });
-    if (!availability.matched) {
-      onOrderConfirmed(availability.message);
-      return;
-    }
-
-    const summary = cartLines.map((l) => `${l.qty}x ${l.item.name}`).join(', ');
-    const resolvedItemPhotos = cartLines
-      .map((l) => ({
-        name: l.item.name,
-        photoUrl: l.item.imageUrl || service.imageUrl || '',
-        qty: l.qty,
-      }))
-      .filter((x) => Boolean(x.photoUrl));
-    const resolvedOrderPhoto =
-      cartLines[0]?.item.imageUrl || service.imageUrl || resolvedItemPhotos[0]?.photoUrl;
-    const newOrder: PlacedOrder = {
-      id: `${service.id.toUpperCase()}-${Math.floor(1000 + Math.random() * 8999)}`,
-      itemsSummary: summary,
-      address: address.trim() || 'Default Service Address',
-      total: totalBill,
-      timestamp: 'Just now',
-      status: 'Pending',
-      orderPhoto: resolvedOrderPhoto,
-      customerPhoto: session.customer?.photoUrl,
-    };
-
-    setPlacedOrders((prev) => [newOrder, ...prev]);
-    const resolvedStdPartner = resolveAssignedPartner({
-      serviceId: normalizedFinanceId,
-      preferredPartnerId: availability.partnerId ?? partnerSession?.id,
-      preferredPartnerName: availability.partnerName ?? partnerSession?.name ?? `${service.title} Partner`,
-      countryCode: availability.countryCode,
-      address: newOrder.address,
-    });
-    recordServiceOrderToFinanceLedger({
-      id: newOrder.id,
-      serviceId: normalizedFinanceId,
-      rawServiceId: service.id,
-      serviceName: service.title,
-      customerName: session.customer?.name || 'Customer',
-      customerPhone: session.customer?.mobile,
-      customerPhoto: session.customer?.photoUrl,
-      customerAddress: newOrder.address,
-      partnerId: resolvedStdPartner.partnerId ?? availability.partnerId ?? partnerSession?.id,
-      partnerName: resolvedStdPartner.partnerName || availability.partnerName || partnerSession?.name || `${service.title} Partner`,
-      summary: newOrder.itemsSummary,
-      orderPhoto: resolvedOrderPhoto,
-      itemPhotos: resolvedItemPhotos.length > 0 ? resolvedItemPhotos : undefined,
-      amount: newOrder.total,
-      paymentMethod: 'Card',
-      countryCode: availability.countryCode,
-      orderCountry: availability.orderCountry,
-      meta: { serviceTitle: service.title },
-    });
+    if (cartLines.length === 0 || checkoutLockRef.current) return;
+    checkoutLockRef.current = true;
     try {
-      const raw = localStorage.getItem(SERVICE_ORDERS_STORAGE_KEY);
-      const existing: StoredServiceOrder[] = raw ? (JSON.parse(raw) as StoredServiceOrder[]) : [];
-      const storedEntry: StoredServiceOrder = {
-        id: newOrder.id,
+      const normalizedFinanceId: AppServiceId = ALL_SERVICE_IDS.includes(service.id as AppServiceId)
+        ? (service.id as AppServiceId)
+        : 'eats';
+      const availability = await ensureCountryPartnerAvailabilityWithServer({
         serviceId: service.id,
-        serviceTitle: service.title,
-        itemsSummary: newOrder.itemsSummary,
-        address: newOrder.address,
-        total: newOrder.total,
-        timestamp: newOrder.timestamp,
+        countryCode: session.customer?.countryCode || selectedCountry.code,
+        address: address.trim(),
+        customerLat: checkoutPin?.lat,
+        customerLng: checkoutPin?.lng,
+        preferredPartnerId: partnerSession?.id,
+        preferredPartnerName: partnerSession?.name || `${service.title} Partner`,
+      });
+      if (!availability.matched) {
+        onOrderConfirmed(availability.message);
+        return;
+      }
+
+      const summary = cartLines.map((l) => `${l.qty}x ${l.item.name}`).join(', ');
+      const resolvedItemPhotos = cartLines
+        .map((l) => ({
+          name: l.item.name,
+          photoUrl: l.item.imageUrl || service.imageUrl || '',
+          qty: l.qty,
+        }))
+        .filter((x) => Boolean(x.photoUrl));
+      const resolvedOrderPhoto =
+        cartLines[0]?.item.imageUrl || service.imageUrl || resolvedItemPhotos[0]?.photoUrl;
+      const newOrder: PlacedOrder = {
+        id: `${service.id.toUpperCase()}-${Math.floor(1000 + Math.random() * 8999)}`,
+        itemsSummary: summary,
+        address: address.trim() || `${selectedCountry.name}`,
+        total: totalBill,
+        timestamp: 'Just now',
         status: 'Pending',
+        orderPhoto: resolvedOrderPhoto,
+        customerPhoto: session.customer?.photoUrl,
       };
-      localStorage.setItem(SERVICE_ORDERS_STORAGE_KEY, JSON.stringify([storedEntry, ...existing]));
-      window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
-    } catch {
-      // ignore storage quota errors
+
+      setPlacedOrders((prev) => [newOrder, ...prev]);
+      const resolvedStdPartner = resolveAssignedPartner({
+        serviceId: service.id,
+        preferredPartnerId: availability.partnerId ?? partnerSession?.id,
+        preferredPartnerName: availability.partnerName ?? partnerSession?.name ?? `${service.title} Partner`,
+        countryCode: availability.countryCode,
+        address: newOrder.address,
+        customerLat: checkoutPin?.lat,
+        customerLng: checkoutPin?.lng,
+      });
+      recordServiceOrderToFinanceLedger({
+        id: newOrder.id,
+        serviceId: normalizedFinanceId,
+        rawServiceId: service.id,
+        serviceName: service.title,
+        customerName: session.customer?.name || 'Customer',
+        customerPhone: session.customer?.mobile,
+        customerPhoto: session.customer?.photoUrl,
+        customerAddress: newOrder.address,
+        partnerId: resolvedStdPartner.partnerId ?? availability.partnerId ?? partnerSession?.id,
+        partnerName: resolvedStdPartner.partnerName || availability.partnerName || partnerSession?.name || `${service.title} Partner`,
+        summary: newOrder.itemsSummary,
+        orderPhoto: resolvedOrderPhoto,
+        itemPhotos: resolvedItemPhotos.length > 0 ? resolvedItemPhotos : undefined,
+        amount: newOrder.total,
+        paymentMethod: 'Card',
+        countryCode: availability.countryCode,
+        orderCountry: availability.orderCountry,
+        orderCity: extractCityFromText(newOrder.address, availability.countryCode) || undefined,
+        customerLat: checkoutPin?.lat,
+        customerLng: checkoutPin?.lng,
+        hasExplicitLocation: Boolean(checkoutPin),
+        meta: { serviceTitle: service.title },
+      });
+      try {
+        const raw = localStorage.getItem(SERVICE_ORDERS_STORAGE_KEY);
+        const existing: StoredServiceOrder[] = raw ? (JSON.parse(raw) as StoredServiceOrder[]) : [];
+        const storedEntry: StoredServiceOrder = {
+          id: newOrder.id,
+          serviceId: service.id,
+          serviceTitle: service.title,
+          itemsSummary: newOrder.itemsSummary,
+          address: newOrder.address,
+          total: newOrder.total,
+          timestamp: newOrder.timestamp,
+          status: 'Pending',
+        };
+        localStorage.setItem(SERVICE_ORDERS_STORAGE_KEY, JSON.stringify([storedEntry, ...existing]));
+        window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
+      } catch {
+        // ignore storage quota errors
+      }
+      setActiveView('orders');
+      onOrderConfirmed(`${service.title} booking placed (${formatPrice(totalBill)}) — waiting for acceptance`);
+    } finally {
+      checkoutLockRef.current = false;
     }
-    setActiveView('orders');
-    onOrderConfirmed(`${service.title} booking placed (${formatPrice(totalBill)}) — waiting for acceptance`);
   };
 
   const handleCancelStandardOrder = (orderId: string) => {
@@ -904,21 +962,30 @@ function StandardServiceScreen({
     onOrderConfirmed(`Booking #${orderId} cancelled`);
   };
 
+  if (session.activeRole === 'partner' && partnerSession) {
+    return (
+      <PartnerAccountShell
+        serviceId={service.id}
+        serviceTitle={service.title}
+        session={session}
+        onBack={onBack}
+        onOrderConfirmed={onOrderConfirmed}
+        theme="dark"
+      />
+    );
+  }
+
   return (
     <div className="min-h-[100dvh] w-full overflow-x-clip flex flex-col bg-[#0a122a] text-on-surface">
       {/* Top Bar with Back -> Main Home & Global Currency */}
       <header className="sticky top-0 z-40 bg-[#050d25] border-b border-outline-variant/40 pt-safe">
         <div className="max-w-4xl mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <button
-              type="button"
-              onClick={handleStdBack}
-              aria-label="Back to Previous Screen"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-surface-container-high hover:bg-surface-container-highest border border-outline-variant/50 text-white text-xs font-bold transition-colors cursor-pointer shrink-0"
-            >
-              <span className="material-symbols-outlined text-[16px]">arrow_back</span>
-              <span>Back</span>
-            </button>
+            <SubAppMenuButton
+              currentServiceId={service.id}
+              onGoHome={handleStdBack}
+              variant="dark"
+            />
             <div className="flex items-center gap-2 min-w-0">
               <div className="w-8 h-8 rounded-lg bg-primary-container/20 border border-primary-container/40 flex items-center justify-center text-primary shrink-0">
                 <span className="material-symbols-outlined text-[18px]">{service.iconName}</span>
@@ -973,12 +1040,16 @@ function StandardServiceScreen({
             <span className="material-symbols-outlined text-[15px]">public</span>
             <span>
               {session.activeRole === 'partner' && partnerSession
-                ? getShowingOrdersForCountryBanner(partnerSession.countryCode || selectedCountry.code)
-                : getCustomerOrdersCountryBanner(session.customer?.countryCode || selectedCountry.code)}
+                ? getShowingOrdersForCountryBanner(partnerSession.countryCode || selectedCountry.code, language)
+                : getCustomerOrdersCountryBanner(session.customer?.countryCode || selectedCountry.code, language)}
             </span>
           </span>
           <span className="text-[10px] font-mono opacity-90">{selectedCountry.code}</span>
         </div>
+        <AppUpdateNotificationCard
+          audienceRole={session.activeRole}
+          tone="dark"
+        />
         {session.activeRole === 'partner' && incomingStdAlert && (
           <div className="rounded-2xl bg-gradient-to-r from-amber-500 to-orange-600 text-white p-3.5 shadow-lg flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -1004,8 +1075,8 @@ function StandardServiceScreen({
                     />
                   )}
                   <span className="truncate">
-                    #{incomingStdAlert.id} · {incomingStdAlert.customerName} · Your Earning:{' '}
-                    {formatPrice(incomingStdAlert.partnerEarningAmount)}
+                    #{incomingStdAlert.id} · {incomingStdAlert.customerName} · Collect from Customer:{' '}
+                    {formatPrice(incomingStdAlert.amount)}
                   </span>
                 </div>
                 <div className="text-[11px] text-amber-50 truncate">{incomingStdAlert.summary}</div>
@@ -1379,6 +1450,17 @@ function StandardServiceScreen({
                 </div>
               </div>
 
+              <CustomerRangeDebugBanner
+                serviceId={service.id}
+                countryCode={session.customer?.countryCode || selectedCountry.code}
+                address={address.trim()}
+                lat={checkoutPin?.lat}
+                lng={checkoutPin?.lng}
+                preferredPartnerId={partnerSession?.id}
+                preferredPartnerName={partnerSession?.name || `${service.title} Partner`}
+                theme="dark"
+              />
+
               <button
                 type="submit"
                 disabled={cartLines.length === 0}
@@ -1445,26 +1527,29 @@ function StandardServiceScreen({
               )}
 
               <div className="grid grid-cols-3 gap-2">
-                {[100, 250, 500].map((amt) => (
-                  <button
-                    key={amt}
-                    type="button"
-                    onClick={() => handleWalletTopUp(amt)}
-                    className="py-2 rounded-xl bg-white/10 hover:bg-primary-container border border-white/15 text-xs font-bold text-white transition-colors cursor-pointer"
-                  >
-                    + {formatPrice(amt)}
-                  </button>
-                ))}
+                {[100, 250, 500].map((amt) => {
+                  const selected = Number(customTopUp) === amt;
+                  return (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => setCustomTopUp(String(amt))}
+                      className={`py-2 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-[#FF6B35] border-[#FF6B35] text-white shadow'
+                          : 'bg-white/10 hover:bg-white/20 border-white/15 text-white'
+                      }`}
+                    >
+                      + {formatPrice(amt)}
+                    </button>
+                  );
+                })}
               </div>
 
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const val = Number(customTopUp);
-                  if (val > 0) {
-                    handleWalletTopUp(val);
-                    setCustomTopUp('');
-                  }
+                  handleOpenAddFunds();
                 }}
                 className="flex gap-2"
               >
@@ -1474,7 +1559,7 @@ function StandardServiceScreen({
                   step="any"
                   value={customTopUp}
                   onChange={(e) => setCustomTopUp(e.target.value)}
-                  placeholder="Enter custom top-up..."
+                  placeholder="Select or enter amount..."
                   className="flex-1 bg-black/30 border border-white/20 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-400 focus:outline-none focus:border-primary-container"
                 />
                 <button
@@ -1486,8 +1571,15 @@ function StandardServiceScreen({
               </form>
             </div>
 
+            <WalletTopUpHistoryList
+              ownerRole="customer"
+              variant="dark"
+              onNotify={onOrderConfirmed}
+            />
+
             <CustomerBonusReferralCard
               variant="dark"
+              serviceScope={service.id}
               session={session}
               customerName={session.customer?.name}
               customerPhone={session.customer?.mobile}
@@ -1756,6 +1848,16 @@ function StandardServiceScreen({
         open={Boolean(invoiceBill)}
         onClose={() => setInvoiceBill(null)}
         bill={invoiceBill}
+        onNotify={onOrderConfirmed}
+      />
+      <WalletAddFundsModal
+        isOpen={isAddFundsOpen}
+        onClose={() => setIsAddFundsOpen(false)}
+        ownerRole="customer"
+        ownerId={session.customer?.id}
+        serviceId={service.id}
+        serviceTitle={service.title}
+        initialAmount={Number(customTopUp) > 0 ? Number(customTopUp) : 100}
         onNotify={onOrderConfirmed}
       />
     </div>

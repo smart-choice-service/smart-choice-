@@ -14,18 +14,19 @@ export const AdminBalanceVisibilityControlCard: React.FC<AdminBalanceVisibilityC
   compact = false,
 }) => {
   const vis = useBalanceVisibilityControl();
-  const bothVisible = vis.showPartnerBalance && vis.showCustomerBalance;
-  const bothHidden = !vis.showPartnerBalance && !vis.showCustomerBalance;
+  const allVisible = vis.showPartnerBalance && vis.showCustomerBalance && vis.showCompanyBalance;
+  const allHidden = !vis.showPartnerBalance && !vis.showCustomerBalance && !vis.showCompanyBalance;
 
   const handleToggleAll = (nextVisible: boolean) => {
     setBalanceVisibilityControl({
       showPartnerBalance: nextVisible,
       showCustomerBalance: nextVisible,
+      showCompanyBalance: nextVisible,
     });
     onNotify?.(
       nextVisible
-        ? 'Balance Visibility Control: Partner & Customer Balance set to SHOW.'
-        : 'Balance Visibility Control: Partner & Customer Balance set to HIDE.'
+        ? 'Balance Visibility Control: All balances set to SHOW across all sub-apps.'
+        : 'Balance Visibility Control: All balances set to HIDE across all sub-apps.'
     );
   };
 
@@ -41,6 +42,12 @@ export const AdminBalanceVisibilityControlCard: React.FC<AdminBalanceVisibilityC
     onNotify?.(`Customer Balance visibility set to ${next ? 'SHOW' : 'HIDE'}.`);
   };
 
+  const handleToggleCompany = () => {
+    const next = !vis.showCompanyBalance;
+    setBalanceVisibilityControl({ showCompanyBalance: next });
+    onNotify?.(`Company Balance (Auto-Cut) visibility set to ${next ? 'SHOW' : 'HIDE'}.`);
+  };
+
   return (
     <section
       aria-label="Balance Visibility Control"
@@ -52,12 +59,12 @@ export const AdminBalanceVisibilityControlCard: React.FC<AdminBalanceVisibilityC
         <div>
           <h3 className="text-sm sm:text-base font-black text-slate-950 flex items-center gap-1.5">
             <span className="material-symbols-outlined text-[18px] text-indigo-600">
-              visibility
+              {allHidden ? 'visibility_off' : 'visibility'}
             </span>
-            <span>Balance Visibility Control</span>
+            <span>Balance Visibility Control (All Sub-Apps)</span>
           </h3>
           <p className="text-xs text-slate-600 mt-0.5">
-            Show / Hide Partner and Customer Balance in Partner &amp; Customer accounts (Phase 1 UI Only).
+            Admin can Show / Hide Partner, Customer &amp; Company Balance amounts in all sub-apps.
           </p>
         </div>
         <div className="flex items-center gap-1.5">
@@ -65,7 +72,7 @@ export const AdminBalanceVisibilityControlCard: React.FC<AdminBalanceVisibilityC
             type="button"
             onClick={() => handleToggleAll(true)}
             className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border cursor-pointer transition-colors ${
-              bothVisible
+              allVisible
                 ? 'bg-emerald-600 border-emerald-700 text-white'
                 : 'bg-white border-slate-300 text-slate-800 hover:bg-emerald-50'
             }`}
@@ -76,7 +83,7 @@ export const AdminBalanceVisibilityControlCard: React.FC<AdminBalanceVisibilityC
             type="button"
             onClick={() => handleToggleAll(false)}
             className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border cursor-pointer transition-colors ${
-              bothHidden
+              allHidden
                 ? 'bg-rose-600 border-rose-700 text-white'
                 : 'bg-white border-slate-300 text-slate-800 hover:bg-rose-50'
             }`}
@@ -86,14 +93,14 @@ export const AdminBalanceVisibilityControlCard: React.FC<AdminBalanceVisibilityC
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
         <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 flex items-center justify-between gap-2">
           <div>
             <div className="text-xs font-extrabold text-slate-900">Partner Balance</div>
             <div className="text-[11px] font-semibold text-slate-600">
               {vis.showPartnerBalance
-                ? 'Shown as "Your Balance: [Total]"'
-                : 'Hidden in Partner account'}
+                ? 'Shown in Partner sub-apps'
+                : 'Hidden in Partner sub-apps'}
             </div>
           </div>
           <button
@@ -116,8 +123,8 @@ export const AdminBalanceVisibilityControlCard: React.FC<AdminBalanceVisibilityC
             <div className="text-xs font-extrabold text-slate-900">Customer Balance</div>
             <div className="text-[11px] font-semibold text-slate-600">
               {vis.showCustomerBalance
-                ? 'Shown as "Your Balance: [Total]"'
-                : 'Hidden in Customer account'}
+                ? 'Shown in Customer sub-apps'
+                : 'Hidden in Customer sub-apps'}
             </div>
           </div>
           <button
@@ -132,6 +139,30 @@ export const AdminBalanceVisibilityControlCard: React.FC<AdminBalanceVisibilityC
             }`}
           >
             {vis.showCustomerBalance ? 'SHOW' : 'HIDE'}
+          </button>
+        </div>
+
+        <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-extrabold text-slate-900">Company Balance</div>
+            <div className="text-[11px] font-semibold text-slate-600">
+              {vis.showCompanyBalance
+                ? 'Auto-Cut shown in sub-apps'
+                : 'Auto-Cut amount hidden'}
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={vis.showCompanyBalance}
+            onClick={handleToggleCompany}
+            className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border cursor-pointer transition-colors ${
+              vis.showCompanyBalance
+                ? 'bg-emerald-600 border-emerald-700 text-white'
+                : 'bg-rose-100 border-rose-300 text-rose-800'
+            }`}
+          >
+            {vis.showCompanyBalance ? 'SHOW' : 'HIDE'}
           </button>
         </div>
       </div>

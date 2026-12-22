@@ -39,6 +39,7 @@ interface AdminSectionRolesProps {
   services: ManagedServiceItem[];
   onNotify: (msg: string) => void;
   onOpenManageServices?: () => void;
+  onOpenManagersSection?: () => void;
 }
 
 const PERMISSION_LABELS: Array<{ key: keyof SubAdminPermissions; title: string; detail: string }> = [
@@ -139,6 +140,7 @@ export function AdminSectionRoles({
   services,
   onNotify,
   onOpenManageServices,
+  onOpenManagersSection,
 }: AdminSectionRolesProps) {
   const { taxiService, deliveryService } = useAdminPlatformData();
   const isSuperAdmin = activeStaff.role === 'super_admin';
@@ -281,8 +283,12 @@ export function AdminSectionRoles({
     const cleanEmail = editEmail.trim().toLowerCase();
     const cleanPin = editPinCode.trim();
 
-    if (!cleanName || !cleanIdNum || !cleanMobile || !cleanEmail) {
-      setEditError('Name, ID Number, Mobile Number, and Email are required.');
+    if (!cleanName || !cleanIdNum || !cleanEmail) {
+      setEditError('Name, ID Number, and Email are required.');
+      return;
+    }
+    if (editTarget.role === 'super_admin' && !cleanMobile) {
+      setEditError('Mobile Number is required for Super Admin.');
       return;
     }
     if (!/^\d{4,8}$/.test(cleanPin)) {
@@ -290,13 +296,14 @@ export function AdminSectionRoles({
       return;
     }
 
+    const isSuperAdminEditingOther = isSuperAdmin && editTarget.id !== activeStaff.id;
     const wantsPasswordChange =
       editOldPassword.trim() !== '' ||
       editNewPassword.trim() !== '' ||
       editConfirmPassword.trim() !== '';
 
     if (wantsPasswordChange) {
-      if (!editOldPassword.trim()) {
+      if (!isSuperAdminEditingOther && !editOldPassword.trim()) {
         setEditError('Please enter Old Password to change your password.');
         return;
       }
@@ -326,8 +333,9 @@ export function AdminSectionRoles({
           ...(isSuperAdmin ? { role: editRole, designation: editDesignation.trim() } : {}),
           ...(wantsPasswordChange
             ? {
-                requireOldPassword: true,
-                oldPassword: editOldPassword.trim(),
+                ...(isSuperAdminEditingOther
+                  ? {}
+                  : { requireOldPassword: true, oldPassword: editOldPassword.trim() }),
                 newPassword: editNewPassword.trim(),
               }
             : {}),
@@ -1384,6 +1392,27 @@ export function AdminSectionRoles({
       {/* Create New Staff / Admin Account (Manager, Clerk, Supervisor, Sub-Admin) */}
       {canCreateStaff && (
         <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-4 sm:p-5 space-y-4">
+          {onOpenManagersSection && (
+            <div className="rounded-xl bg-indigo-50 border border-indigo-200 p-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-indigo-950">
+                  Dedicated Company Managers Section Available
+                </div>
+                <div className="text-[11px] text-indigo-800">
+                  Want to quickly add a Company Manager with just Email &amp; Password? Use the separate 01a. Company Managers section.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenManagersSection}
+                className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer shrink-0 inline-flex items-center gap-1.5 shadow-xs"
+              >
+                <span className="material-symbols-outlined text-[16px]">manage_accounts</span>
+                <span>Open Company Managers →</span>
+              </button>
+            </div>
+          )}
+
           <div className="border-b border-slate-200 pb-2.5 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm sm:text-base font-bold text-slate-950">
@@ -2163,23 +2192,25 @@ export function AdminSectionRoles({
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-bold text-slate-700">Old Password</label>
-                    <input
-                      type="text"
-                      name="sc-admin-edit-old-secret"
-                      value={editOldPassword}
-                      onChange={(e) => setEditOldPassword(e.target.value)}
-                      placeholder="Current password"
-                      autoComplete="off"
-                      aria-autocomplete="none"
-                      data-lpignore="true"
-                      data-1p-ignore="true"
-                      data-bwignore="true"
-                      data-form-type="other"
-                      className={`w-full bg-white border border-slate-300 focus:border-amber-500 focus:outline-none rounded-xl px-3 py-2 text-xs text-slate-900 ${!showEditPasswords ? 'sc-secret-mask' : ''}`}
-                    />
-                  </div>
+                  {!(isSuperAdmin && editTarget.id !== activeStaff.id) && (
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700">Old Password</label>
+                      <input
+                        type="text"
+                        name="sc-admin-edit-old-secret"
+                        value={editOldPassword}
+                        onChange={(e) => setEditOldPassword(e.target.value)}
+                        placeholder="Current password"
+                        autoComplete="off"
+                        aria-autocomplete="none"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        data-bwignore="true"
+                        data-form-type="other"
+                        className={`w-full bg-white border border-slate-300 focus:border-amber-500 focus:outline-none rounded-xl px-3 py-2 text-xs text-slate-900 ${!showEditPasswords ? 'sc-secret-mask' : ''}`}
+                      />
+                    </div>
+                  )}
                   <div className="space-y-1">
                     <label className="block text-[11px] font-bold text-slate-700">New Password</label>
                     <input

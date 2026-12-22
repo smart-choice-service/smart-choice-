@@ -30,12 +30,14 @@ import {
   updateCompanyWhatsAppNumber,
 } from '../utils/adminPanelStore';
 import { safeVibrate } from '../utils/safeVibrate';
-import { subscribeSseEvents } from '../utils/sharedSseClient';
+import { subscribeSseEvents, subscribeSseReconnect } from '../utils/sharedSseClient';
 import {
   auth,
   DEFAULT_FIREBASE_WEB_CONFIG,
+  saveOrderOrRequestToFirestore,
   signOutFirebase,
   subscribeFirebaseAuthState,
+  updateOrderStatusInFirestore,
 } from '../firebase';
 import { findCountryByCode } from '../data/countriesData';
 import {
@@ -78,8 +80,15 @@ import {
 } from '../utils/notificationSound';
 import { setPartnerNotificationsEnabled } from '../utils/partnerPortalStore';
 import {
+  buildPartnerIdAliasSet,
+  isOrderAcceptedLocally,
+  isOrderAlertSnoozed,
+  isOrderPassedLocally,
   isVerifiedFirebaseUser,
+  markOrderAcceptedLocally,
+  markOrderPassedLocally,
   resolveAssignedPartner,
+  snoozeOrderAlertFor60s,
   subscribeIncomingServiceOrders,
   syncCustomerAccountToServer,
   syncPartnerAccountToServer,
@@ -100,11 +109,12 @@ import {
   getServiceRadiusKm,
 } from '../utils/zoneControlStore';
 import {
-  acceptFinanceOrder,
+  acceptFinanceOrderTransaction,
   advanceFinanceOrderFlow,
   BOOKINGS_SYNCED_EVENT,
   cancelFinanceOrder,
   completeFinanceOrderWithPayment,
+  declineAndReassignServiceOrder,
   findActiveIncompleteRideOrder,
   getServiceFinanceState,
   getServiceRule,
@@ -515,11 +525,13 @@ function financeRecordToDriveOrderRecord(
     driverNet: Number(rec.partnerEarningAmount ?? embedded.driverNet ?? 0),
     paymentMethod:
       (embedded.paymentMethod as PaymentMethodType) ||
-      (rec.paymentMethod?.toLowerCase() === 'cash'
+      (rec.paymentMethod?.toLowerCase() === 'cash' || rec.paymentMethod?.toLowerCase().includes('cash')
         ? 'cash'
-        : rec.paymentMethod?.toLowerCase() === 'wallet'
+        : rec.paymentMethod?.toLowerCase().includes('wallet')
           ? 'wallet'
-          : 'card'),
+          : rec.paymentMethod?.toLowerCase().includes('online')
+            ? 'online'
+            : 'card'),
     paymentLabel: embedded.paymentLabel || rec.paymentMethod || 'Card',
     status: mapFinanceBookingStatusToDriveStatus(rec),
     pickupPhoto: embedded.pickupPhoto || IMAGES.pickup1Ton,
@@ -608,17 +620,19 @@ export const SmartDriveProvider: React.FC<{
   });
   const [language, setLanguageState] = useState<LanguageCode>(() => {
     try {
+      const saved = (
+        localStorage.getItem('app_language') ||
+        localStorage.getItem('sc_app_language_v1') ||
+        localStorage.getItem('smartdrive_lang') ||
+        localStorage.getItem('smartChoiceLanguageCode')
+      ) as LanguageCode | null;
+      if (saved && VALID_LANGUAGE_CODES.includes(saved)) return saved;
       const session = getStoredAuthSession();
       if (session.activeRole === 'customer' && session.customer) {
         const custLang = getSavedLanguageForCustomer(session.customer);
         if (custLang && VALID_LANGUAGE_CODES.includes(custLang)) return custLang;
       }
-      const saved = (
-        localStorage.getItem('sc_app_language_v1') ||
-        localStorage.getItem('smartdrive_lang') ||
-        localStorage.getItem('smartChoiceLanguageCode')
-      ) as LanguageCode | null;
-      return saved && VALID_LANGUAGE_CODES.includes(saved) ? saved : 'en';
+      return 'en';
     } catch {
       return 'en';
     }
@@ -1026,6 +1040,17 @@ export const SmartDriveProvider: React.FC<{
       void refreshBootstrap();
     };
     document.addEventListener('visibilitychange', handleVisibility);
+    const handleOnline = () => {
+      if ((window as unknown as { __SC_ADMIN_MODAL_OPEN__?: boolean }).__SC_ADMIN_MODAL_OPEN__) return;
+      lastVisSyncAt = Date.now();
+      void refreshBootstrap();
+    };
+    window.addEventListener('online', handleOnline);
+    const unsubSseReconnect = subscribeSseReconnect(() => {
+      if ((window as unknown as { __SC_ADMIN_MODAL_OPEN__?: boolean }).__SC_ADMIN_MODAL_OPEN__) return;
+      lastVisSyncAt = Date.now();
+      void refreshBootstrap();
+    });
     const unsubscribeAuth = subscribeFirebaseAuthState(() => {
       // Keeps Firebase Auth session synchronized with client state
     });
@@ -1039,10 +1064,25 @@ export const SmartDriveProvider: React.FC<{
     return () => {
       cleanupAudioUnlock();
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      unsubSseReconnect();
       unsubscribeAuth();
       window.removeEventListener(COMPANY_WHATSAPP_UPDATED_EVENT, syncWa);
     };
   }, [refreshBootstrap]);
+
+  const hasActiveDriveOrderNow =
+    role === 'driver' ||
+    orders.some((o) => o.status === 'pending' || o.status === 'accepted' || o.status === 'in_transit');
+  useEffect(() => {
+    if (!hasActiveDriveOrderNow) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      if ((window as unknown as { __SC_ADMIN_MODAL_OPEN__?: boolean }).__SC_ADMIN_MODAL_OPEN__) return;
+      void refreshBootstrap();
+    }, 6_000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveDriveOrderNow, refreshBootstrap]);
 
   // Listen for Case A Google Maps Quota errors & sync Drive commission/VAT from serviceFinanceStore
   useEffect(() => {
@@ -1411,6 +1451,7 @@ export const SmartDriveProvider: React.FC<{
       if (!VALID_LANGUAGE_CODES.includes(lang)) return;
       setLanguageState(lang);
       try {
+        localStorage.setItem('app_language', lang);
         localStorage.setItem('sc_app_language_v1', lang);
         localStorage.setItem('smartdrive_lang', lang);
         localStorage.setItem('smartChoiceLanguageCode', lang);
@@ -1421,6 +1462,7 @@ export const SmartDriveProvider: React.FC<{
       document.documentElement.dir = isRtlLanguage(lang) ? 'rtl' : 'ltr';
       document.documentElement.lang = lang;
       window.dispatchEvent(new CustomEvent('sc-language-change', { detail: lang }));
+      window.dispatchEvent(new CustomEvent('sc-sync-translation'));
       const targetUserId = role === 'driver' ? activeDriver.id : activeCustomer.id;
       fetch(`/api/users/${targetUserId}`, {
         method: 'PATCH',
@@ -1722,7 +1764,10 @@ export const SmartDriveProvider: React.FC<{
             regionCode: upperCountry,
             pickupCity,
             ...(resolvedLiveDriver.matched && resolvedLiveDriver.partnerId
-              ? { driverId: resolvedLiveDriver.partnerId }
+              ? {
+                  driverId: resolvedLiveDriver.partnerId,
+                  preferredDriverId: resolvedLiveDriver.partnerId,
+                }
               : {}),
             ...payload,
           }),
@@ -1932,7 +1977,12 @@ export const SmartDriveProvider: React.FC<{
       );
       if (patch.action === 'driver_decline') {
         silencePartnerOrderRing(orderId);
+        markOrderPassedLocally(orderId, aliasIds);
         setDeclinedOrderIds((prev) => (prev.includes(orderId) ? prev : [...prev, orderId]));
+        void declineAndReassignServiceOrder(orderId, claimingDriverId || activeDriver.id, {
+          partnerAliases: aliasIds,
+          reason: 'decline',
+        });
       }
       const isAcceptAttempt =
         patch.action !== 'driver_decline' &&
@@ -1966,6 +2016,17 @@ export const SmartDriveProvider: React.FC<{
           showToast('Active Order Chal Raha Hai', msg, 'error');
           return { error: msg };
         }
+        const txAccept = await acceptFinanceOrderTransaction({
+          orderId,
+          partnerName: patch.driverName || existingOrder?.driverName || activeDriver.name,
+          partnerId: aliasIds,
+          partnerMeta: { serviceId: 'drive' },
+        });
+        if (!txAccept.ok) {
+          setOrders((prev) => prev.filter((o) => o.id !== orderId));
+          showToast('Order Unavailable', txAccept.error || `Order #${orderId} already accepted.`, 'warning');
+          return { error: txAccept.error || `Order #${orderId} already accepted.` };
+        }
       }
 
       let data: {
@@ -1984,8 +2045,16 @@ export const SmartDriveProvider: React.FC<{
         const parsed = (await res.json().catch(() => ({}))) as typeof data;
         if (!res.ok) {
           const errMsg = parsed.error || SINGLE_ACTIVE_ORDER_LOCK_ERROR;
-          if (res.status === 409 || parsed.code === 'ACTIVE_ORDER_IN_PROGRESS') {
-            showToast('Active Order Chal Raha Hai', errMsg, 'error');
+          if (
+            res.status === 409 ||
+            parsed.code === 'ACTIVE_ORDER_IN_PROGRESS' ||
+            parsed.code === 'ORDER_ALREADY_ACCEPTED' ||
+            parsed.code === 'ORDER_EXPIRED_OR_CANCELLED'
+          ) {
+            if (parsed.code === 'ORDER_EXPIRED_OR_CANCELLED' || parsed.code === 'ORDER_ALREADY_ACCEPTED') {
+              setOrders((prev) => prev.filter((o) => o.id !== orderId));
+            }
+            showToast('Order Unavailable', errMsg, 'error');
             return { error: errMsg };
           }
         } else {
@@ -2052,16 +2121,7 @@ export const SmartDriveProvider: React.FC<{
           return { error: stageRes.error };
         }
       } else if (resolvedStatus === 'accepted') {
-        const acceptRes = acceptFinanceOrder(
-          orderId,
-          patch.driverName || targetOrder?.driverName || activeDriver.name,
-          aliasIds,
-          { serviceId: 'drive' }
-        );
-        if (!acceptRes.ok && acceptRes.error) {
-          showToast('Active Order Chal Raha Hai', acceptRes.error, 'error');
-          return { error: acceptRes.error };
-        }
+        markOrderAcceptedLocally(orderId);
       } else if (patch.status === 'in_transit') {
         if (targetOrder) ensureDriveOrderInFinance(targetOrder);
         const transitRes = setOrderLiveTrackingStage(orderId, 3, {
@@ -2134,10 +2194,37 @@ export const SmartDriveProvider: React.FC<{
         showToast('Withdraw Error', err.error || 'Could not process withdraw.', 'error');
         return false;
       }
+      const data = (await res.json().catch(() => null)) as {
+        tx?: { id?: string; status?: string; createdAt?: string };
+      } | null;
+      const actor = payload.roleScope === 'driver' ? activeDriver : activeCustomer;
+      const nowIso = data?.tx?.createdAt || new Date().toISOString();
+      const rawTxStatus = data?.tx?.status === 'Instant Paid' ? 'Paid' : 'Pending';
+      void saveOrderOrRequestToFirestore({
+        orderId: data?.tx?.id || `tx_wd_${Date.now()}`,
+        userRole: payload.roleScope === 'driver' ? 'driver' : 'customer',
+        orderType: 'withdrawal',
+        withdrawScope: 'smartdrive_withdraw',
+        userName: actor.name || (payload.roleScope === 'driver' ? 'Driver' : 'Customer'),
+        userMobile: actor.phone || auth.currentUser?.phoneNumber || '',
+        amount: Number(payload.amountAed || 0),
+        status: rawTxStatus,
+        time: nowIso,
+        serviceId: 'drive',
+        serviceName: payload.fromBonus ? 'Bonus Withdraw' : 'Smart Drive Withdraw',
+        summary: `Withdraw · ${payload.bank} (${payload.iban})`,
+        countryCode: actor.countryCode || countryCode || 'AE',
+        destinationType: 'Bank',
+        providerName: payload.bank,
+        accountDetail: payload.iban,
+        paymentMethod: payload.bank,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      });
       await refreshBootstrap();
       return true;
     },
-    [refreshBootstrap, showToast]
+    [activeCustomer, activeDriver, countryCode, refreshBootstrap, showToast]
   );
 
   const sendMobileAccountMoney: SmartDriveContextValue['sendMobileAccountMoney'] = useCallback(
@@ -2152,10 +2239,36 @@ export const SmartDriveProvider: React.FC<{
         showToast('Mobile Send Error', err.error || 'Could not send Mobile Account money.', 'error');
         return false;
       }
+      const data = (await res.json().catch(() => null)) as {
+        tx?: { id?: string; createdAt?: string };
+      } | null;
+      const actor = payload.roleScope === 'driver' ? activeDriver : activeCustomer;
+      const nowIso = data?.tx?.createdAt || new Date().toISOString();
+      void saveOrderOrRequestToFirestore({
+        orderId: data?.tx?.id || `tx_mob_${Date.now()}`,
+        userRole: payload.roleScope === 'driver' ? 'driver' : 'customer',
+        orderType: 'withdrawal',
+        withdrawScope: 'smartdrive_mobile_send',
+        userName: actor.name || payload.recipientName || 'User',
+        userMobile: actor.phone || payload.recipientMobile || auth.currentUser?.phoneNumber || '',
+        amount: Number(payload.amountAed || 0),
+        status: 'Paid',
+        time: nowIso,
+        serviceId: 'drive',
+        serviceName: 'Mobile Account Transfer',
+        summary: `Mobile Send · ${payload.provider} ➜ ${payload.recipientName || payload.recipientMobile}`,
+        countryCode: payload.countryCode || actor.countryCode || countryCode || 'AE',
+        destinationType: 'Mobile Account',
+        providerName: payload.provider,
+        accountDetail: payload.recipientMobile,
+        paymentMethod: payload.provider,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      });
       await refreshBootstrap();
       return true;
     },
-    [refreshBootstrap, showToast]
+    [activeCustomer, activeDriver, countryCode, refreshBootstrap, showToast]
   );
 
   const markDriverCashDeposited = useCallback(async () => {
@@ -2356,6 +2469,11 @@ export const SmartDriveProvider: React.FC<{
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
       });
+      const firestoreStatus = status === 'Transferred' ? 'Accepted' : status;
+      void updateOrderStatusInFirestore(txId, {
+        status: firestoreStatus,
+        payoutStatus: status === 'Paid' ? 'Paid to Bank' : status,
+      });
       await refreshBootstrap();
     },
     [refreshBootstrap]
@@ -2364,6 +2482,7 @@ export const SmartDriveProvider: React.FC<{
   const submitRefundRequest: SmartDriveContextValue['submitRefundRequest'] = useCallback(
     async (payload) => {
       const requesterId = payload.requesterRole === 'driver' ? activeDriver.id : activeCustomer.id;
+      const actor = payload.requesterRole === 'driver' ? activeDriver : activeCustomer;
       const res = await fetch('/api/refunds', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2376,10 +2495,32 @@ export const SmartDriveProvider: React.FC<{
       if (!res.ok) {
         return { ok: false, error: data.error || 'Could not submit refund request.' };
       }
+      const refundId =
+        typeof data?.refund?.id === 'string' && data.refund.id
+          ? data.refund.id
+          : `ref_${Date.now()}`;
+      const nowIso = new Date().toISOString();
+      void saveOrderOrRequestToFirestore({
+        orderId: refundId,
+        userRole: payload.requesterRole === 'driver' ? 'driver' : 'customer',
+        orderType: 'request',
+        userName: actor.name || 'Customer',
+        userMobile: actor.phone || auth.currentUser?.phoneNumber || '',
+        amount: Number(payload.amountAed || 0),
+        status: 'Pending',
+        time: nowIso,
+        serviceId: 'drive',
+        serviceName: 'Refund Request',
+        summary: `Refund Request · Order ${payload.orderId || refundId}`,
+        countryCode: actor.countryCode || countryCode || 'AE',
+        paymentMethod: 'Refund Request',
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      });
       await refreshBootstrap();
       return { ok: true, refund: data.refund };
     },
-    [activeCustomer.id, activeDriver.id, refreshBootstrap]
+    [activeCustomer, activeDriver, countryCode, refreshBootstrap]
   );
 
   const rejectRefundRequest: SmartDriveContextValue['rejectRefundRequest'] = useCallback(
@@ -2523,6 +2664,15 @@ export const SmartDriveProvider: React.FC<{
 
   const triggerIncomingOrderAlert = useCallback(
     (order: OrderRecord, meta?: IncomingAlertMeta) => {
+      if (order.status !== 'pending') return;
+      const myAliases = [order.driverId, activeDriverIdRef.current, auth.currentUser?.uid];
+      if (
+        isOrderAcceptedLocally(order.id) ||
+        isOrderAlertSnoozed(order.id) ||
+        isOrderPassedLocally(order.id, myAliases)
+      ) {
+        return;
+      }
       const alertKey = `${order.id}:${order.driverId}:${order.matchedRadiusKm ?? 0}`;
       const isAlreadySeen = seenAlertKeysRef.current.has(alertKey);
       const isReplayUnmute = isAlreadySeen && incomingOrderAlertRef.current?.id === order.id;
@@ -2574,12 +2724,13 @@ export const SmartDriveProvider: React.FC<{
 
   const dismissIncomingOrderAlert = useCallback((orderId?: string) => {
     if (orderId) {
+      snoozeOrderAlertFor60s(orderId);
+      silencePartnerOrderRing(orderId);
       const cur = incomingOrderAlertRef.current;
       if (cur && cur.id === orderId) {
         seenAlertKeysRef.current.add(`${cur.id}:${cur.driverId}:${cur.matchedRadiusKm ?? 0}`);
       }
     }
-    // Only minimize the popup — continuous ringtone stays active until Accept, Reject, Cancel, Offline, or Mute
     setIncomingOrderAlert(null);
   }, []);
 
@@ -2660,15 +2811,16 @@ export const SmartDriveProvider: React.FC<{
                 extractPartnerVehicleType(currentDriver) || currentDriver.vehicleLabel,
                 'drive'
               ));
+          const myUid = auth.currentUser?.uid;
+          const driverAliasSet = buildPartnerIdAliasSet(activeDriverIdRef.current, [myUid]);
           const hasActiveDriveNow = Boolean(
             findActiveIncompleteRideOrder(
               getServiceFinanceState().orders,
               'drive',
-              [activeDriverIdRef.current, auth.currentUser?.uid || ''].filter(Boolean),
+              Array.from(driverAliasSet),
               currentDriver?.name
             )
           );
-          const myUid = auth.currentUser?.uid;
           const driveKmOk = isOrderWithinKmRange({
             maxRadiusKm: getServiceRadiusKm('drive'),
             orderCountryCode: ord.regionCode || driverCountryIso,
@@ -2680,6 +2832,12 @@ export const SmartDriveProvider: React.FC<{
             partnerLng: currentDriver?.currentLng,
             partnerCity: currentDriver?.city,
           }).allowed;
+          const ordAliases = Array.isArray((ord as { partnerAliases?: unknown[] }).partnerAliases)
+            ? ((ord as { partnerAliases?: unknown[] }).partnerAliases || []).map((a) => String(a || '').trim())
+            : [];
+          const ordAssignedToMe =
+            (ord.driverId && driverAliasSet.has(ord.driverId)) ||
+            ordAliases.some((a) => driverAliasSet.has(a));
           if (
             !hasActiveDriveNow &&
             sameCountryOk &&
@@ -2687,7 +2845,7 @@ export const SmartDriveProvider: React.FC<{
             driveKmOk &&
             roleRef.current === 'driver' &&
             ord.status === 'pending' &&
-            (ord.driverId === activeDriverIdRef.current || (Boolean(myUid) && ord.driverId === myUid)) &&
+            ordAssignedToMe &&
             (!currentDriver || (currentDriver.approvalStatus === 'approved' && currentDriver.isOnline))
           ) {
             triggerIncomingOrderAlert(ord, alertMetaByOrderIdRef.current[ord.id]);
@@ -2712,11 +2870,17 @@ export const SmartDriveProvider: React.FC<{
           setOrders((prev) => prev.map((o) => (o.id === ord.id ? ord : o)));
           const openAlert = incomingOrderAlertRef.current;
           const myUid = auth.currentUser?.uid;
+          const driverAliasSet = buildPartnerIdAliasSet(activeDriverIdRef.current, [myUid]);
+          const ordAliases = Array.isArray((ord as { partnerAliases?: unknown[] }).partnerAliases)
+            ? ((ord as { partnerAliases?: unknown[] }).partnerAliases || []).map((a) => String(a || '').trim())
+            : [];
+          const ordAssignedToMe =
+            (ord.driverId && driverAliasSet.has(ord.driverId)) ||
+            ordAliases.some((a) => driverAliasSet.has(a));
           if (
             openAlert &&
             openAlert.id === ord.id &&
-            (ord.status !== 'pending' ||
-              (ord.driverId !== activeDriverIdRef.current && (!myUid || ord.driverId !== myUid)))
+            (ord.status !== 'pending' || !ordAssignedToMe)
           ) {
             dismissIncomingOrderAlert(ord.id);
           }
@@ -2745,12 +2909,112 @@ export const SmartDriveProvider: React.FC<{
       }
     };
 
-    return subscribeSseEvents({
+    const mergeIncomingChatMessage = (msg: ChatMessageRecord) => {
+      if (!msg?.id) return;
+      const isKnown = knownChatIdsRef.current.has(msg.id);
+      knownChatIdsRef.current.add(msg.id);
+      setChats((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+      if (!isKnown) {
+        const mySenderRole = roleRef.current === 'driver' ? 'driver' : 'customer';
+        if (msg.senderRole !== mySenderRole) {
+          playIphoneBellSound();
+          fireNativePushBanner(
+            `New Message from ${msg.senderName}`,
+            msg.text || 'Sent an attachment',
+            `smartdrive-chat-${msg.id}`
+          );
+          showToast(
+            `New Message — ${msg.senderName}`,
+            msg.text || 'New attachment received',
+            'info'
+          );
+        }
+      }
+    };
+
+    const refreshChatsFromServer = async () => {
+      try {
+        const res = await fetch('/api/chats', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as { chats?: ChatMessageRecord[] };
+        if (!Array.isArray(data.chats)) return;
+        const freshList = data.chats;
+        if (freshList.length === 0) return;
+        const newlyReceived: ChatMessageRecord[] = [];
+        for (const c of freshList) {
+          if (!c?.id) continue;
+          if (!knownChatIdsRef.current.has(c.id)) {
+            knownChatIdsRef.current.add(c.id);
+            const mySenderRole = roleRef.current === 'driver' ? 'driver' : 'customer';
+            if (c.senderRole !== mySenderRole) newlyReceived.push(c);
+          }
+        }
+        setChats((prev) => {
+          const byId = new Map<string, ChatMessageRecord>();
+          for (const m of prev) byId.set(m.id, m);
+          let changed = false;
+          for (const m of freshList) {
+            if (!m?.id) continue;
+            if (!byId.has(m.id)) {
+              byId.set(m.id, m);
+              changed = true;
+            }
+          }
+          if (!changed) return prev;
+          return Array.from(byId.values()).sort(
+            (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '')
+          );
+        });
+        if (newlyReceived.length > 0 && knownChatIdsRef.current.size > newlyReceived.length) {
+          const latest = newlyReceived[newlyReceived.length - 1];
+          playIphoneBellSound();
+          fireNativePushBanner(
+            `New Message from ${latest.senderName}`,
+            latest.text || 'Sent an attachment',
+            `smartdrive-chat-${latest.id}`
+          );
+          showToast(
+            `New Message — ${latest.senderName}`,
+            latest.text || 'New attachment received',
+            'info'
+          );
+        }
+      } catch {
+        // ignore transient chat poll failures
+      }
+    };
+
+    const handleChatMessage = (evt: MessageEvent) => {
+      try {
+        const payload = JSON.parse(evt.data) as { message?: ChatMessageRecord };
+        if (payload?.message) {
+          mergeIncomingChatMessage(payload.message);
+        }
+      } catch {
+        // ignore malformed SSE event
+      }
+    };
+
+    const unsubEvents = subscribeSseEvents({
       'order:dispatched': handleDispatched,
       'order:updated': handleUpdated,
       'service-order:updated': handleServiceOrderUpdated,
+      'chat:message': handleChatMessage,
     });
-  }, [dismissIncomingOrderAlert, notifyOrderStatusChange, refreshBootstrap, triggerIncomingOrderAlert]);
+    const unsubReconnect = subscribeSseReconnect(() => {
+      void refreshChatsFromServer();
+    });
+    const pollTimer = window.setInterval(() => {
+      if (document.hidden) return;
+      void refreshChatsFromServer();
+    }, 4000);
+
+    return () => {
+      unsubEvents();
+      unsubReconnect();
+      window.clearInterval(pollTimer);
+    };
+  }, [dismissIncomingOrderAlert, fireNativePushBanner, notifyOrderStatusChange, refreshBootstrap, showToast, triggerIncomingOrderAlert]);
 
   // Real-time Firestore `bookings` listener for Smart Drive across separate mobile devices
   useEffect(() => {
@@ -2803,14 +3067,23 @@ export const SmartDriveProvider: React.FC<{
             'drive'
           ));
       const myUid = auth.currentUser?.uid || activeDriverIdRef.current;
+      const aliasSet = buildPartnerIdAliasSet(activeDriverIdRef.current, [myUid, sessionPartner?.id]);
+      const aliasList = Array.from(aliasSet);
       const hasActiveDriveNow = Boolean(
         findActiveIncompleteRideOrder(
           getServiceFinanceState().orders,
           'drive',
-          [activeDriverIdRef.current, myUid].filter(Boolean),
+          aliasList,
           currentDriver?.name
         )
       );
+      const recAliases = Array.isArray(rec.partnerAliases)
+        ? rec.partnerAliases.map((a) => String(a || '').trim())
+        : [];
+      const mappedAssignedToMe =
+        !mapped.driverId ||
+        aliasSet.has(mapped.driverId) ||
+        recAliases.some((a) => aliasSet.has(a));
       if (
         !hasActiveDriveNow &&
         sameCountryOk &&
@@ -2818,7 +3091,7 @@ export const SmartDriveProvider: React.FC<{
         roleRef.current === 'driver' &&
         mapped.status === 'pending' &&
         (!currentDriver || (currentDriver.approvalStatus === 'approved' && currentDriver.isOnline)) &&
-        (!mapped.driverId || mapped.driverId === myUid || mapped.driverId === activeDriverIdRef.current)
+        mappedAssignedToMe
       ) {
         triggerIncomingOrderAlert(mapped);
       } else if (
@@ -2847,7 +3120,8 @@ export const SmartDriveProvider: React.FC<{
       return;
     }
     const myUid = auth.currentUser?.uid;
-    const aliasIds = [activeDriver.id, myUid].filter(Boolean) as string[];
+    const aliasSet = buildPartnerIdAliasSet(activeDriver.id, [myUid, sessionPartner?.id]);
+    const aliasIds = Array.from(aliasSet);
     const activeRideNow =
       orders.find(
         (o) =>
@@ -2877,7 +3151,14 @@ export const SmartDriveProvider: React.FC<{
     const pendingIds = orders
       .filter((o) => {
         if (o.status !== 'pending') return false;
-        if (declinedOrderIds.includes(o.id)) return false;
+        if (
+          declinedOrderIds.includes(o.id) ||
+          isOrderAcceptedLocally(o.id) ||
+          isOrderAlertSnoozed(o.id) ||
+          isOrderPassedLocally(o.id, aliasIds)
+        ) {
+          return false;
+        }
         const ordIso = inferCountryIso({ countryCode: o.regionCode, address: o.pickup });
         if (driverIso && ordIso && !isSameCountry(driverIso, ordIso)) return false;
         const ordRawVeh = o.vehicleType || o.vehicleLabel;
@@ -2927,16 +3208,18 @@ export const SmartDriveProvider: React.FC<{
     }
     if (activeDriver.approvalStatus !== 'approved' || !activeDriver.isOnline) return;
     const myUid = auth.currentUser?.uid;
+    const aliasSet = buildPartnerIdAliasSet(activeDriver.id, [myUid, sessionPartner?.id]);
+    const aliasIds = Array.from(aliasSet);
     const activeRideNow =
       orders.find(
         (o) =>
           (o.status === 'accepted' || o.status === 'in_transit') &&
-          (o.driverId === activeDriver.id || (Boolean(myUid) && o.driverId === myUid))
+          Boolean(o.driverId && aliasSet.has(o.driverId))
       ) ||
       findActiveIncompleteRideOrder(
         getServiceFinanceState().orders,
         'drive',
-        [activeDriver.id, myUid || ''].filter(Boolean),
+        aliasIds,
         activeDriver.name
       );
     if (activeRideNow) {
@@ -2957,7 +3240,14 @@ export const SmartDriveProvider: React.FC<{
     const maxDriveKm = getServiceRadiusKm('drive');
     const pendingForDriver = orders.find((o) => {
       if (o.status !== 'pending') return false;
-      if (declinedOrderIds.includes(o.id)) return false;
+      if (
+        declinedOrderIds.includes(o.id) ||
+        isOrderAcceptedLocally(o.id) ||
+        isOrderAlertSnoozed(o.id) ||
+        isOrderPassedLocally(o.id, aliasIds)
+      ) {
+        return false;
+      }
       const ordIso = inferCountryIso({ countryCode: o.regionCode, address: o.pickup });
       if (driverIso && ordIso && !isSameCountry(driverIso, ordIso)) return false;
       const ordRawVeh = o.vehicleType || o.vehicleLabel;
@@ -2974,7 +3264,13 @@ export const SmartDriveProvider: React.FC<{
         partnerCity: activeDriver.city,
       }).allowed;
       if (!withinDriveKm) return false;
-      return o.driverId === activeDriver.id || (Boolean(myUid) && o.driverId === myUid);
+      const ordAliases = Array.isArray((o as { partnerAliases?: unknown[] }).partnerAliases)
+        ? ((o as { partnerAliases?: unknown[] }).partnerAliases || []).map((a) => String(a || '').trim())
+        : [];
+      return Boolean(
+        (o.driverId && aliasSet.has(o.driverId)) ||
+          ordAliases.some((a) => aliasSet.has(a))
+      );
     });
     if (!pendingForDriver) {
       if (incomingOrderAlertRef.current) {
@@ -3015,29 +3311,21 @@ export const SmartDriveProvider: React.FC<{
         const now = Date.now();
         const parsedDeadline = ord.acceptDeadlineIso ? Date.parse(ord.acceptDeadlineIso) : NaN;
         const parsedDispatch = ord.lastDispatchedAt ? Date.parse(ord.lastDispatchedAt) : NaN;
-        if (
-          Number.isFinite(parsedDeadline) &&
-          parsedDeadline > now + 1000 &&
-          parsedDeadline - now <= 35_000
-        ) {
+        if (Number.isFinite(parsedDeadline)) {
           deadlineMs = parsedDeadline;
-        } else if (
-          Number.isFinite(parsedDispatch) &&
-          now - parsedDispatch >= 0 &&
-          now - parsedDispatch < 29_000
-        ) {
-          deadlineMs = parsedDispatch + 30_000;
+        } else if (Number.isFinite(parsedDispatch)) {
+          deadlineMs = parsedDispatch + 60_000;
         } else {
-          deadlineMs = now + 30_000;
+          deadlineMs = now + 60_000;
         }
         driveOfferDeadlinesRef.current.set(offerKey, deadlineMs);
       }
-      return Math.max(0, Math.min(30, Math.ceil((deadlineMs - driveCountdownTickMs) / 1000)));
+      return Math.max(0, Math.min(60, Math.ceil((deadlineMs - driveCountdownTickMs) / 1000)));
     },
     [driveCountdownTickMs]
   );
 
-  // 1-second tick for Smart Drive 30s alert countdown while pending order(s) exist
+  // 1-second tick for Smart Drive 60s alert countdown while pending order(s) exist
   useEffect(() => {
     if (role !== 'driver' || activeDriver.approvalStatus !== 'approved' || !activeDriver.isOnline) {
       return;
@@ -3169,14 +3457,16 @@ export const SmartDriveProvider: React.FC<{
 
   useEffect(() => {
     const onLangChange = (e: Event) => {
-      const next = (e as CustomEvent<LanguageCode | undefined>).detail;
+      const raw = (e as CustomEvent<LanguageCode | { language?: LanguageCode } | undefined>).detail;
+      const next = typeof raw === 'string' ? raw : raw?.language;
       if (next && VALID_LANGUAGE_CODES.includes(next)) {
         setLanguageState((prev) => (prev === next ? prev : next));
       }
     };
     const onStorageChange = (e: StorageEvent) => {
       if (
-        (e.key === 'sc_app_language_v1' ||
+        (e.key === 'app_language' ||
+          e.key === 'sc_app_language_v1' ||
           e.key === 'smartdrive_lang' ||
           e.key === 'smartChoiceLanguageCode') &&
         e.newValue &&

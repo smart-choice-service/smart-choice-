@@ -2,11 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useGlobalCurrency } from '../context/CurrencyContext';
 import {
   compressGroupChatImage,
-  ensureOrderGroupChatRoom,
+  ensureOrderGroupChatRooms,
+  filterOrderChatRooms,
+  getRoomLastActivityMs,
+  getRoomLatestMessage,
+  normalizeChatRole,
   sendOrderGroupChatMessage,
+  useOrderChatUnreadCounts,
   useOrderGroupChats,
   type OrderGroupChatMessage,
-  type OrderGroupChatRole,
   type OrderGroupChatRoom,
 } from '../utils/orderGroupChatStore';
 import {
@@ -37,46 +41,127 @@ export interface OrderGroupChatViewProps {
   hasBottomNav?: boolean;
 }
 
-function isDeliveredStatus(status?: string): boolean {
-  const low = String(status || '').toLowerCase();
-  return low.includes('delivered') || low.includes('completed');
-}
-
-function isCancelledStatus(status?: string): boolean {
-  return String(status || '').toLowerCase().includes('cancelled');
-}
-
-function getRoleBadgeMeta(role: OrderGroupChatRole, isDark: boolean) {
-  switch (role) {
-    case 'customer':
-      return {
-        label: 'Customer',
-        badgeCls: isDark
-          ? 'bg-sky-500/20 text-sky-300 border-sky-400/30'
-          : 'bg-sky-100 text-sky-900 border-sky-200',
-      };
-    case 'partner':
-      return {
-        label: 'Partner',
-        badgeCls: isDark
-          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30'
-          : 'bg-emerald-100 text-emerald-900 border-emerald-200',
-      };
-    case 'delivery':
-      return {
-        label: 'Delivery Boy',
-        badgeCls: isDark
-          ? 'bg-amber-500/20 text-amber-300 border-amber-400/30'
-          : 'bg-amber-100 text-amber-900 border-amber-300',
-      };
-    default:
-      return {
-        label: 'Support',
-        badgeCls: isDark
-          ? 'bg-purple-500/20 text-purple-300 border-purple-400/30'
-          : 'bg-purple-100 text-purple-900 border-purple-200',
-      };
+function getCounterpartName(
+  room: OrderGroupChatRoom,
+  viewerRole: 'customer' | 'partner' | 'delivery'
+): string {
+  const isTaxi = String(room.serviceId || '').toLowerCase().includes('taxi');
+  if (viewerRole === 'customer') {
+    const partner = String(room.partnerName || '').trim();
+    const rider = String(room.riderName || '').trim();
+    if (isTaxi) return partner || rider || 'Captain';
+    if (partner && partner.toLowerCase() !== 'partner store') return partner;
+    if (rider) return rider;
+    return partner || 'Partner';
   }
+  const customer = String(room.customerName || '').trim();
+  return customer || 'Customer';
+}
+
+function isValidAvatarUrl(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('/')
+  ) {
+    return trimmed;
+  }
+  return '';
+}
+
+function getCounterpartPhoto(
+  room: OrderGroupChatRoom,
+  viewerRole: 'customer' | 'partner' | 'delivery'
+): string {
+  const isTaxi = String(room.serviceId || '').toLowerCase().includes('taxi');
+  if (viewerRole === 'customer') {
+    const partnerPhoto = isValidAvatarUrl(room.partnerPhoto);
+    const riderPhoto = isValidAvatarUrl(room.riderPhoto);
+    if (isTaxi) return partnerPhoto || riderPhoto;
+    const partner = String(room.partnerName || '').trim().toLowerCase();
+    if (partner && partner !== 'partner store' && partnerPhoto) return partnerPhoto;
+    if (riderPhoto) return riderPhoto;
+    return partnerPhoto;
+  }
+  return isValidAvatarUrl(room.customerPhoto);
+}
+
+const AVATAR_COLOR_CLASSES = [
+  'bg-orange-500 text-white',
+  'bg-emerald-600 text-white',
+  'bg-blue-600 text-white',
+  'bg-violet-600 text-white',
+  'bg-rose-600 text-white',
+  'bg-amber-600 text-white',
+  'bg-teal-600 text-white',
+  'bg-indigo-600 text-white',
+];
+
+function ChatAvatar({
+  name,
+  photoUrl,
+  sizeClass = 'w-10 h-10',
+  active = false,
+}: {
+  name: string;
+  photoUrl?: string;
+  sizeClass?: string;
+  active?: boolean;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const cleanUrl = isValidAvatarUrl(photoUrl);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [cleanUrl]);
+  const safeName = String(name || '').trim() || '?';
+  const initial = safeName.charAt(0).toUpperCase();
+  let hash = 0;
+  for (let i = 0; i < safeName.length; i += 1) {
+    hash = (hash * 31 + safeName.charCodeAt(i)) >>> 0;
+  }
+  const colorCls = active
+    ? 'bg-white text-[#FF6B35] border-white/80'
+    : `${AVATAR_COLOR_CLASSES[hash % AVATAR_COLOR_CLASSES.length]} border-black/10`;
+
+  if (cleanUrl && !imgFailed) {
+    return (
+      <img
+        src={cleanUrl}
+        alt={safeName}
+        onError={() => setImgFailed(true)}
+        className={`${sizeClass} rounded-full object-cover shrink-0 border ${
+          active ? 'border-white/80' : 'border-slate-300/70'
+        }`}
+      />
+    );
+  }
+  return (
+    <div
+      aria-hidden="true"
+      className={`${sizeClass} rounded-full shrink-0 border flex items-center justify-center font-black text-sm select-none ${colorCls}`}
+    >
+      {initial}
+    </div>
+  );
+}
+
+function sanitizeChatMessageText(msg: OrderGroupChatMessage): string {
+  const raw = String(msg.text || '').trim();
+  if (!raw) return '';
+  if (msg.msgType === 'image' && /photo shared/i.test(raw)) return '';
+  if (msg.msgType === 'location' && /live location shared/i.test(raw)) return '';
+  return raw
+    .replace(/\s*\bin\s+group\b/gi, '')
+    .replace(/\bgroup\s+chat\b/gi, 'chat')
+    .trim();
+}
+
+function formatOrderLabel(room: OrderGroupChatRoom): string {
+  const isTaxi = String(room.serviceId || '').toLowerCase().includes('taxi');
+  return `${isTaxi ? 'Ride' : 'Order'} #${room.orderId}`;
 }
 
 export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
@@ -93,92 +178,85 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
   customerNameFilter,
   onToast,
   fallbackRooms = [],
-  emptyTitle = 'No Order Group Chats Yet',
-  emptySubtitle = 'Place or accept an order to start messaging in the 3-way Order Group Chat.',
+  emptyTitle = 'No Messages Yet',
+  emptySubtitle = 'Place or accept an order to start a 1-to-1 chat.',
   inModal = false,
   hasBottomNav,
 }) => {
   const showBottomNavOffset = typeof hasBottomNav === 'boolean' ? hasBottomNav : !inModal;
   const { selectedCountry } = useGlobalCurrency();
   const { roomList, messagesByOrderId } = useOrderGroupChats();
+  const fallbackOrderIds = useMemo(
+    () => fallbackRooms.map((r) => String(r?.orderId || '').trim()).filter(Boolean),
+    [fallbackRooms]
+  );
+  const { unreadByOrderId, markRead } = useOrderChatUnreadCounts(
+    viewerRole,
+    viewerId,
+    serviceFilter,
+    {
+      partnerIdFilter,
+      partnerNameFilter,
+      riderIdFilter,
+      riderNameFilter,
+      customerNameFilter,
+      fallbackOrderIds,
+      initialOrderId,
+    }
+  );
   const isDark = theme === 'dark';
 
-  // Ensure any caller-provided orders are present in the group chat store
+  // Batch-ensure caller-provided orders exist in the group chat store without re-render loops
+  const fallbackSignature = useMemo(
+    () =>
+      fallbackRooms
+        .map(
+          (r) =>
+            `${r?.orderId || ''}|${r?.serviceId || ''}|${r?.partnerId || ''}|${r?.partnerName || ''}|${r?.partnerPhoto ? '1' : '0'}|${r?.riderId || ''}|${r?.riderPhoto ? '1' : '0'}|${r?.orderStatus || ''}|${r?.customerName || ''}|${r?.customerPhoto ? '1' : '0'}`
+        )
+        .join(';;'),
+    [fallbackRooms]
+  );
+
   useEffect(() => {
-    for (const r of fallbackRooms) {
-      if (r?.orderId) {
-        ensureOrderGroupChatRoom(r, { skipRemote: true });
-      }
+    const valid = fallbackRooms.filter((r) => Boolean(r?.orderId));
+    if (valid.length > 0) {
+      ensureOrderGroupChatRooms(valid, { skipRemote: true });
     }
-  }, [fallbackRooms]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fallbackSignature]);
 
   const filteredRooms = useMemo(() => {
-    const svcSet = (() => {
-      if (!serviceFilter) return null;
-      const arr = Array.isArray(serviceFilter) ? serviceFilter : [serviceFilter];
-      const cleaned = arr.map((s) => s.trim().toLowerCase()).filter(Boolean);
-      return cleaned.length > 0 && !cleaned.includes('all') ? new Set(cleaned) : null;
-    })();
-
-    const pidLow = (partnerIdFilter || '').trim().toLowerCase();
-    const pnameLow = (partnerNameFilter || '').trim().toLowerCase();
-    const ridLow = (riderIdFilter || '').trim().toLowerCase();
-    const rnameLow = (riderNameFilter || '').trim().toLowerCase();
-    const cnameLow = (customerNameFilter || '').trim().toLowerCase();
-
-    const mergedMap = new Map<string, OrderGroupChatRoom>();
-    for (const r of roomList) {
-      mergedMap.set(r.orderId, r);
-    }
-
-    const baseList = Array.from(mergedMap.values()).filter((r) => {
-      if (svcSet && !svcSet.has((r.serviceId || '').toLowerCase())) return false;
-      if (viewerRole === 'partner') {
-        const matchPid = pidLow && (r.partnerId || '').toLowerCase() === pidLow;
-        const matchPname =
-          pnameLow &&
-          ((r.partnerName || '').toLowerCase().includes(pnameLow) ||
-            pnameLow.includes((r.partnerName || '').toLowerCase()));
-        if (pidLow || pnameLow) {
-          if (!matchPid && !matchPname) return false;
-        }
-      }
-      if (viewerRole === 'delivery') {
-        const matchRid = ridLow && (r.riderId || '').toLowerCase() === ridLow;
-        const matchRname =
-          rnameLow && (r.riderName || '').toLowerCase() === rnameLow;
-        if (ridLow || rnameLow) {
-          if (!matchRid && !matchRname) return false;
-        }
-      }
-      if (viewerRole === 'customer' && cnameLow) {
-        // Prefer customer's own orders, but if none match keep visible ones if single demo session
-        const cName = (r.customerName || '').toLowerCase();
-        if (cName && !cName.includes(cnameLow) && !cnameLow.includes(cName)) {
-          // Keep if this order matches initialOrderId explicitly
-          if (initialOrderId && r.orderId === initialOrderId) return true;
-        }
-      }
-      return true;
+    const list = filterOrderChatRooms(roomList, viewerRole, serviceFilter, {
+      partnerIdFilter,
+      partnerNameFilter,
+      riderIdFilter,
+      riderNameFilter,
+      customerNameFilter,
+      fallbackOrderIds,
+      initialOrderId,
     });
 
-    const list =
-      baseList.length > 0
-        ? baseList
-        : roomList.filter((r) => !svcSet || svcSet.has((r.serviceId || '').toLowerCase()));
+    const withMessagesOnly = list.filter((r) => {
+      if (inModal && initialOrderId && r.orderId === initialOrderId) return true;
+      const msgs = messagesByOrderId[r.orderId];
+      return Array.isArray(msgs) && msgs.length > 0;
+    });
 
-    return list.sort((a, b) => {
+    return [...withMessagesOnly].sort((a, b) => {
+      const aActivity = getRoomLastActivityMs(a, messagesByOrderId[a.orderId] || []);
+      const bActivity = getRoomLastActivityMs(b, messagesByOrderId[b.orderId] || []);
+      if (bActivity !== aActivity) return bActivity - aActivity;
       if (initialOrderId) {
         if (a.orderId === initialOrderId) return -1;
         if (b.orderId === initialOrderId) return 1;
       }
-      return (
-        Date.parse(b.updatedAtIso || b.createdAtIso || '') -
-        Date.parse(a.updatedAtIso || a.createdAtIso || '')
-      );
+      return 0;
     });
   }, [
     roomList,
+    messagesByOrderId,
+    fallbackOrderIds,
     serviceFilter,
     viewerRole,
     partnerIdFilter,
@@ -189,45 +267,52 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
     initialOrderId,
   ]);
 
-  const [selectedOrderId, setSelectedOrderId] = useState<string>(() => initialOrderId || '');
-  const [mobileThreadOpen, setMobileThreadOpen] = useState<boolean>(Boolean(initialOrderId));
-  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedOrderId, setSelectedOrderId] = useState<string>(() =>
+    inModal ? initialOrderId || '' : ''
+  );
+  const [hasUserSelectedRoom, setHasUserSelectedRoom] = useState<boolean>(() =>
+    Boolean(inModal && initialOrderId)
+  );
+  const [mobileThreadOpen, setMobileThreadOpen] = useState<boolean>(() =>
+    Boolean(inModal && initialOrderId)
+  );
 
   useEffect(() => {
-    if (initialOrderId) {
+    if (inModal && initialOrderId) {
       setSelectedOrderId(initialOrderId);
+      setHasUserSelectedRoom(true);
       setMobileThreadOpen(true);
     }
-  }, [initialOrderId]);
+  }, [inModal, initialOrderId]);
 
   const activeRoom = useMemo(() => {
+    if (!hasUserSelectedRoom && !selectedOrderId) return null;
     if (selectedOrderId) {
       const exact = filteredRooms.find((r) => r.orderId === selectedOrderId);
       if (exact) return exact;
     }
-    return filteredRooms[0] || null;
-  }, [filteredRooms, selectedOrderId]);
-
-  const visibleThreads = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return filteredRooms;
-    return filteredRooms.filter((r) =>
-      `${r.orderId} ${r.customerName} ${r.partnerName || ''} ${r.riderName || ''} ${r.orderSummary || ''}`
-        .toLowerCase()
-        .includes(q)
-    );
-  }, [filteredRooms, searchQuery]);
+    return hasUserSelectedRoom ? filteredRooms[0] || null : null;
+  }, [filteredRooms, selectedOrderId, hasUserSelectedRoom]);
 
   const activeMessages = useMemo(() => {
     if (!activeRoom) return [];
     return messagesByOrderId[activeRoom.orderId] || [];
   }, [activeRoom, messagesByOrderId]);
 
+  // Only clear unread badge when the user has actually opened this specific chat room
+  useEffect(() => {
+    if (!activeRoom || !hasUserSelectedRoom) return;
+    const isDesktop = typeof window !== 'undefined' && window.innerWidth >= 768;
+    if (mobileThreadOpen || isDesktop) {
+      const maxMsgMs = getRoomLastActivityMs(activeRoom, activeMessages);
+      markRead(activeRoom.orderId, Date.now(), maxMsgMs);
+    }
+  }, [activeRoom?.orderId, activeMessages.length, mobileThreadOpen, hasUserSelectedRoom]);
+
   const [draftText, setDraftText] = useState('');
   const [locLoading, setLocLoading] = useState(false);
   const [previewPhotoUrl, setPreviewPhotoUrl] = useState<string | null>(null);
   const [activeVoiceId, setActiveVoiceId] = useState<string | null>(null);
-  const [playingTextId, setPlayingTextId] = useState<string | null>(null);
 
   // Voice Recorder state
   const [isRecording, setIsRecording] = useState(false);
@@ -304,30 +389,8 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
         }
       }
       stopMicStream();
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        try {
-          window.speechSynthesis.cancel();
-        } catch {
-          // ignore
-        }
-      }
     };
   }, []);
-
-  const handlePlayTextMsg = (msg: OrderGroupChatMessage) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    if (playingTextId === msg.id) {
-      window.speechSynthesis.cancel();
-      setPlayingTextId(null);
-      return;
-    }
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(msg.text);
-    utter.onend = () => setPlayingTextId(null);
-    utter.onerror = () => setPlayingTextId(null);
-    setPlayingTextId(msg.id);
-    window.speechSynthesis.speak(utter);
-  };
 
   const handleSendText = (textOverride?: string) => {
     if (!activeRoom) return;
@@ -341,6 +404,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
       msgType: 'text',
       text,
       roomMeta: activeRoom,
+      onError: (msg) => notify(msg),
     });
     if (!textOverride) setDraftText('');
   };
@@ -360,11 +424,12 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
         senderId: viewerId,
         senderName: viewerName,
         msgType: 'image',
-        text: `${source} photo shared in group`,
+        text: 'Photo',
         mediaData: dataUrl,
         roomMeta: activeRoom,
+        onError: (msg) => notify(msg),
       });
-      notify(`${source} photo sent to Order #${activeRoom.orderId} group.`);
+      notify('Photo sent.');
     } catch {
       notify('Could not process selected photo.');
     }
@@ -381,33 +446,50 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
           ? { lat: 28.613939, lng: 77.209021 }
           : { lat: 25.204849, lng: 55.270783 };
 
-    const pushLoc = (lat: number, lng: number, note: string) => {
+    let sent = false;
+    let safetyTimer: number | null = null;
+    const pushLoc = (lat: number, lng: number) => {
+      if (sent) return;
+      sent = true;
+      if (safetyTimer !== null) {
+        window.clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
       sendOrderGroupChatMessage({
         orderId: activeRoom.orderId,
         senderRole: viewerRole,
         senderId: viewerId,
         senderName: viewerName,
         msgType: 'location',
-        text: `Live Location Shared (${note})`,
+        text: 'Live Location',
         lat,
         lng,
         address: `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
         roomMeta: activeRoom,
+        onError: (msg) => notify(msg),
       });
       setLocLoading(false);
-      notify(`Location pin shared in Order #${activeRoom.orderId} group.`);
+      notify('Live location sent.');
     };
 
     if (!navigator.geolocation) {
-      pushLoc(fallback.lat, fallback.lng, selectedCountry.name);
+      pushLoc(fallback.lat, fallback.lng);
       return;
     }
 
-    navigator.geolocation.getCurrentPosition(
-      (pos) => pushLoc(pos.coords.latitude, pos.coords.longitude, 'Live GPS Pin'),
-      () => pushLoc(fallback.lat, fallback.lng, selectedCountry.name),
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-    );
+    safetyTimer = window.setTimeout(() => {
+      pushLoc(fallback.lat, fallback.lng);
+    }, 6000);
+
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => pushLoc(pos.coords.latitude, pos.coords.longitude),
+        () => pushLoc(fallback.lat, fallback.lng),
+        { enableHighAccuracy: true, timeout: 5500, maximumAge: 30000 }
+      );
+    } catch {
+      pushLoc(fallback.lat, fallback.lng);
+    }
   };
 
   const handleStartVoice = async () => {
@@ -477,6 +559,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
         mediaData: audioUrl,
         durationSec,
         roomMeta: activeRoom,
+        onError: (msg) => notify(msg),
       });
       notify(`Voice note (${durationSec}s) sent.`);
       return;
@@ -537,6 +620,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
             mediaData: dataUrl,
             durationSec: duration,
             roomMeta: activeRoom,
+            onError: (msg) => notify(msg),
           });
           notify(`Voice note (${duration}s) sent.`);
         }
@@ -596,28 +680,6 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
     };
   });
 
-  const quickReplies =
-    viewerRole === 'delivery'
-      ? [
-          'Picked up order, on the way!',
-          'Reached restaurant, waiting for order.',
-          'I am outside the customer location.',
-          'Please share exact location pin.',
-        ]
-      : viewerRole === 'partner'
-        ? [
-            'Order is being prepared fresh!',
-            'Order packed & ready for Rider pickup.',
-            'Rider has picked up your order.',
-            'Thank you! Please rate us after delivery.',
-          ]
-        : [
-            'Please share order update.',
-            'Sending my live GPS location pin.',
-            'How much time for delivery?',
-            'Order received — need help / rating.',
-          ];
-
   const cardCls = isDark
     ? 'bg-[#09122b] border-slate-800 text-slate-100'
     : 'bg-white border-slate-200 text-slate-900';
@@ -631,7 +693,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
     return (
       <div className={`rounded-2xl border p-8 text-center space-y-2 ${cardCls}`}>
         <div className="w-12 h-12 mx-auto rounded-2xl bg-[#FF6B35]/15 text-[#FF6B35] flex items-center justify-center">
-          <span className="material-symbols-outlined text-[28px]">groups</span>
+          <span className="material-symbols-outlined text-[28px]">chat</span>
         </div>
         <h3 className="text-sm font-black">{emptyTitle}</h3>
         <p className={`text-xs max-w-md mx-auto ${mutedTextCls}`}>{emptySubtitle}</p>
@@ -639,98 +701,117 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
     );
   }
 
+  const activeCounterpartName = activeRoom ? getCounterpartName(activeRoom, viewerRole) : '';
+  const activeCounterpartPhoto = activeRoom ? getCounterpartPhoto(activeRoom, viewerRole) : '';
+
   return (
     <div
       className={`grid grid-cols-1 md:grid-cols-3 gap-3 ${
         inModal ? 'h-full min-h-0 flex-1' : ''
       }`}
     >
-      {/* LEFT: Order Group List */}
+      {/* LEFT: 1-to-1 Chat List */}
       <div
         className={`rounded-2xl border p-3 space-y-2.5 ${cardCls} ${
           mobileThreadOpen ? 'hidden md:block' : 'block'
         } ${inModal ? 'min-h-0 overflow-y-auto' : ''}`}
       >
         <div className="flex items-center justify-between gap-2">
-          <div>
-            <div className="text-xs font-black uppercase tracking-wide flex items-center gap-1.5">
-              <span className="material-symbols-outlined text-[16px] text-[#FF6B35]">groups</span>
-              <span>Order Group Chats ({filteredRooms.length})</span>
-            </div>
-            <div className={`text-[10px] ${mutedTextCls}`}>
-              Customer + Partner + Delivery Boy
-            </div>
+          <div className="text-xs font-black uppercase tracking-wide flex items-center gap-1.5">
+            <span className="material-symbols-outlined text-[16px] text-[#FF6B35]">chat</span>
+            <span>Chats ({filteredRooms.length})</span>
           </div>
           <span className={`text-[10px] font-bold md:hidden ${mutedTextCls}`}>Tap to open</span>
         </div>
 
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search Order ID or name..."
-          className={`w-full rounded-xl border px-3 py-2 text-xs outline-none ${
-            isDark
-              ? 'bg-slate-900 border-slate-700 text-white placeholder-slate-400'
-              : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
-          }`}
-        />
-
         <div className="space-y-1.5 max-h-[62vh] md:max-h-[480px] overflow-y-auto pr-0.5">
-          {visibleThreads.map((room) => {
+          {filteredRooms.map((room) => {
             const active = activeRoom?.orderId === room.orderId;
             const msgs = messagesByOrderId[room.orderId] || [];
-            const lastMsg = msgs[msgs.length - 1];
-            const delivered = isDeliveredStatus(room.orderStatus);
-            const cancelled = isCancelledStatus(room.orderStatus);
+            const lastMsg = getRoomLatestMessage(msgs);
+            const counterpart = getCounterpartName(room, viewerRole);
+            const counterpartPhoto = getCounterpartPhoto(room, viewerRole);
+            const unreadCount = unreadByOrderId[room.orderId] || 0;
+            const lastPreview = lastMsg
+              ? lastMsg.msgType === 'image'
+                ? 'Photo 📷'
+                : lastMsg.msgType === 'voice'
+                  ? 'Voice Note 🎤'
+                  : lastMsg.msgType === 'location'
+                    ? 'Location 📍'
+                    : sanitizeChatMessageText(lastMsg) || 'New message'
+              : 'No messages yet';
+            const lastTime = lastMsg?.time || '';
             return (
               <button
                 key={room.orderId}
                 type="button"
                 onClick={() => {
                   setSelectedOrderId(room.orderId);
+                  setHasUserSelectedRoom(true);
                   setMobileThreadOpen(true);
+                  markRead(room.orderId, Date.now(), getRoomLastActivityMs(room, msgs));
                 }}
-                className={`w-full text-left p-2.5 rounded-xl border transition-colors cursor-pointer space-y-1 ${
+                className={`w-full text-left p-2.5 rounded-xl border transition-colors cursor-pointer flex items-center gap-2.5 ${
                   active
                     ? 'bg-[#FF6B35] border-[#FF6B35] text-white shadow-sm'
                     : `${subtleCls} hover:border-[#FF6B35]/60`
                 }`}
               >
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="text-xs font-black font-mono truncate">
-                    Order #{room.orderId}
-                  </span>
-                  <span
-                    className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0 ${
-                      active
-                        ? 'bg-white/20 text-white'
-                        : delivered
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : cancelled
-                            ? 'bg-rose-100 text-rose-800'
-                            : 'bg-amber-100 text-amber-900'
-                    }`}
-                  >
-                    {delivered ? 'Delivered · Open' : room.orderStatus || 'Active'}
-                  </span>
-                </div>
-                <div
-                  className={`text-[10px] font-bold truncate ${
-                    active ? 'text-orange-50' : mutedTextCls
-                  }`}
-                >
-                  {room.customerName} · {room.partnerName || 'Partner'} ·{' '}
-                  {room.riderName || 'Waiting Rider'}
-                </div>
-                <div
-                  className={`text-[11px] truncate ${
-                    active ? 'text-white/90' : isDark ? 'text-slate-300' : 'text-slate-700'
-                  }`}
-                >
-                  {lastMsg
-                    ? `${lastMsg.senderName}: ${lastMsg.text}`
-                    : room.orderSummary || 'Tap to message in 3-way group'}
+                <ChatAvatar
+                  name={counterpart}
+                  photoUrl={counterpartPhoto}
+                  sizeClass="w-10 h-10"
+                  active={active}
+                />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <span className="text-xs font-black truncate">{counterpart}</span>
+                      <span
+                        className={`text-[10px] font-mono font-bold shrink-0 ${
+                          active ? 'text-orange-100' : mutedTextCls
+                        }`}
+                      >
+                        {formatOrderLabel(room)}
+                      </span>
+                    </div>
+                    {lastTime && (
+                      <span
+                        className={`text-[10px] font-semibold shrink-0 tabular-nums ${
+                          unreadCount > 0 && !active
+                            ? 'text-red-600 font-extrabold'
+                            : active
+                              ? 'text-orange-100'
+                              : mutedTextCls
+                        }`}
+                      >
+                        {lastTime}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`text-[11px] truncate ${
+                        unreadCount > 0 && !active
+                          ? isDark
+                            ? 'text-white font-bold'
+                            : 'text-slate-900 font-bold'
+                          : active
+                            ? 'text-white/95'
+                            : isDark
+                              ? 'text-slate-300'
+                              : 'text-slate-600'
+                      }`}
+                    >
+                      {lastPreview}
+                    </span>
+                    {unreadCount > 0 && (
+                      <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-red-600 text-white text-[10px] font-black flex items-center justify-center shrink-0 tabular-nums shadow-xs">
+                        {unreadCount > 99 ? '99+' : unreadCount}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </button>
             );
@@ -738,148 +819,90 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
         </div>
       </div>
 
-      {/* RIGHT: Active 3-Way Group Chat Room */}
+      {/* RIGHT: Active 1-to-1 Chat Room */}
       <div
         className={`md:col-span-2 rounded-2xl border flex-col overflow-hidden ${cardCls} ${
           mobileThreadOpen ? 'flex' : 'hidden md:flex'
         } ${
           inModal
             ? 'h-full min-h-[320px] flex-1'
-            : 'min-h-[360px] md:h-[calc(100dvh-220px)] md:min-h-[420px] md:max-h-[620px]'
+            : 'min-h-[380px] md:h-[calc(100dvh-220px)] md:min-h-[440px] md:max-h-[640px]'
         }`}
       >
+        {!activeRoom && (
+          <div className="hidden md:flex flex-1 flex-col items-center justify-center p-8 text-center space-y-2">
+            <div className="w-12 h-12 rounded-2xl bg-[#FF6B35]/15 text-[#FF6B35] flex items-center justify-center">
+              <span className="material-symbols-outlined text-[28px]">chat</span>
+            </div>
+            <div className="text-sm font-black">Select a conversation</div>
+            <p className={`text-xs max-w-xs ${mutedTextCls}`}>
+              Tap any order or ride on the left to view messages and reply.
+            </p>
+          </div>
+        )}
         {activeRoom && (
           <>
-            {/* RULE 2 HEADER: Order ID + ALL 3 Participant Names */}
+            {/* TOP: ONLY Partner/Captain Name + Order/Ride ID + Online status */}
             <div
-              className={`px-3.5 py-3 border-b space-y-2 shrink-0 ${
+              className={`px-3.5 py-3 border-b shrink-0 flex items-center justify-between gap-2 ${
                 isDark ? 'border-slate-800 bg-slate-900/60' : 'border-slate-200 bg-white'
               }`}
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setMobileThreadOpen(false)}
-                    className={`md:hidden px-2.5 py-1.5 rounded-xl border text-xs font-extrabold inline-flex items-center gap-1 cursor-pointer shrink-0 ${subtleCls}`}
-                  >
-                    <span className="material-symbols-outlined text-[16px]">arrow_back</span>
-                    <span>Orders</span>
-                  </button>
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-sm font-black font-mono">
-                        Order #{activeRoom.orderId}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
-                          isDeliveredStatus(activeRoom.orderStatus)
-                            ? 'bg-emerald-100 text-emerald-900'
-                            : 'bg-amber-100 text-amber-900'
-                        }`}
-                      >
-                        {activeRoom.orderStatus || 'Active'}
-                      </span>
-                    </div>
-                    {activeRoom.orderSummary && (
-                      <div className={`text-[11px] truncate ${mutedTextCls}`}>
-                        {activeRoom.orderSummary}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <span className="px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 text-[10px] font-black shrink-0">
-                  3-Way Group Open
-                </span>
-              </div>
-
-              {/* 3 Participant Badges: Customer | Partner | Delivery Boy (compact 3-col on mobile) */}
-              <div className="grid grid-cols-3 gap-1.5 text-[10px] sm:text-[11px]">
-                <div
-                  className={`rounded-lg border px-2 py-1 flex items-center gap-1 min-w-0 ${
-                    isDark ? 'bg-sky-500/10 border-sky-500/30' : 'bg-sky-50 border-sky-200'
-                  }`}
+              <div className="flex items-center gap-2.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileThreadOpen(false);
+                    setHasUserSelectedRoom(false);
+                    setSelectedOrderId('');
+                  }}
+                  aria-label="Back to chats"
+                  className={`md:hidden w-9 h-9 rounded-xl border inline-flex items-center justify-center cursor-pointer shrink-0 ${subtleCls}`}
                 >
-                  <span className="material-symbols-outlined text-[14px] text-sky-600 shrink-0 hidden sm:inline">
-                    person
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[8px] sm:text-[9px] font-black uppercase text-sky-600">
-                      Customer
-                    </div>
-                    <div className="font-extrabold truncate">{activeRoom.customerName}</div>
-                  </div>
-                </div>
-                <div
-                  className={`rounded-lg border px-2 py-1 flex items-center gap-1 min-w-0 ${
-                    isDark
-                      ? 'bg-emerald-500/10 border-emerald-500/30'
-                      : 'bg-emerald-50 border-emerald-200'
-                  }`}
-                >
-                  <span className="material-symbols-outlined text-[14px] text-emerald-600 shrink-0 hidden sm:inline">
-                    storefront
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[8px] sm:text-[9px] font-black uppercase text-emerald-600">
-                      Partner
-                    </div>
-                    <div className="font-extrabold truncate">
-                      {activeRoom.partnerName || 'Assigned Partner'}
-                    </div>
-                  </div>
-                </div>
-                <div
-                  className={`rounded-lg border px-2 py-1 flex items-center gap-1 min-w-0 ${
-                    isDark ? 'bg-amber-500/10 border-amber-500/30' : 'bg-amber-50 border-amber-200'
-                  }`}
-                >
-                  <span className="material-symbols-outlined text-[14px] text-amber-600 shrink-0 hidden sm:inline">
-                    two_wheeler
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[8px] sm:text-[9px] font-black uppercase text-amber-600">
-                      Delivery Boy
-                    </div>
-                    <div className="font-extrabold truncate">
-                      {activeRoom.riderName || 'Waiting Rider'}
-                    </div>
+                  <span className="material-symbols-outlined text-[18px]">arrow_back</span>
+                </button>
+                <ChatAvatar
+                  name={activeCounterpartName}
+                  photoUrl={activeCounterpartPhoto}
+                  sizeClass="w-9 h-9"
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-black truncate">{activeCounterpartName}</div>
+                  <div className={`text-[11px] font-mono truncate ${mutedTextCls}`}>
+                    {formatOrderLabel(activeRoom)}
                   </div>
                 </div>
               </div>
-
-              {isDeliveredStatus(activeRoom.orderStatus) && (
-                <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 text-[10px] sm:text-[11px] font-bold text-emerald-700 flex items-center gap-1.5">
-                  <span className="material-symbols-outlined text-[14px]">verified</span>
-                  <span>
-                    Order Delivered — Group chat stays open for ratings, feedback, or support.
-                  </span>
-                </div>
-              )}
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-600 text-[11px] font-extrabold shrink-0">
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                <span>Online</span>
+              </span>
             </div>
 
-            {/* MESSAGE FEED (All 3 roles see every message) */}
+            {/* MIDDLE: ONLY 1-to-1 Messages (Text, Voice Note, Photo, compact Location link) */}
             <div className={`flex-1 p-3.5 space-y-2.5 overflow-y-auto ${feedBgCls}`}>
               {activeMessages.length === 0 ? (
-                <div className="h-full min-h-[180px] flex flex-col items-center justify-center text-center space-y-1.5 px-4">
-                  <span className="material-symbols-outlined text-[32px] text-[#FF6B35]">
-                    forum
+                <div className="h-full min-h-[180px] flex flex-col items-center justify-center text-center space-y-1 px-4">
+                  <span className="material-symbols-outlined text-[30px] text-[#FF6B35]">
+                    chat
                   </span>
-                  <div className="text-xs font-extrabold">
-                    Order #{activeRoom.orderId} Group Chat Ready
-                  </div>
-                  <div className={`text-[11px] max-w-sm ${mutedTextCls}`}>
-                    Customer ({activeRoom.customerName}), Partner (
-                    {activeRoom.partnerName || 'Store'}), and Delivery Boy (
-                    {activeRoom.riderName || 'Rider'}) can send text, voice notes, photos, and live
-                    location here.
+                  <div className="text-xs font-extrabold">{activeCounterpartName}</div>
+                  <div className={`text-[11px] ${mutedTextCls}`}>
+                    Send a message, voice note, photo, or live location.
                   </div>
                 </div>
               ) : (
                 activeMessages.map((m) => {
-                  const isMine = m.senderRole === viewerRole;
-                  const roleMeta = getRoleBadgeMeta(m.senderRole, isDark);
+                  const isMine = normalizeChatRole(m.senderRole) === normalizeChatRole(viewerRole);
                   const isVoice = m.msgType === 'voice' || (m.durationSec ?? 0) > 0;
+                  const cleanText = sanitizeChatMessageText(m);
+                  const hasCoords =
+                    m.msgType === 'location' &&
+                    typeof m.lat === 'number' &&
+                    typeof m.lng === 'number';
+                  const mapsUrl = hasCoords
+                    ? `https://www.google.com/maps?q=${encodeURIComponent(`${m.lat},${m.lng}`)}`
+                    : '';
 
                   if (isVoice) {
                     return (
@@ -887,15 +910,9 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                         key={m.id}
                         className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
                       >
-                        <div className="mb-1 flex items-center gap-1.5 text-[10px] font-extrabold">
-                          <span className={`px-1.5 py-0.5 rounded border ${roleMeta.badgeCls}`}>
-                            {roleMeta.label}
-                          </span>
-                          <span>{m.senderName}</span>
-                        </div>
                         <OriginalVoiceBubble
                           msgId={m.id}
-                          senderLabel={`${roleMeta.label}: ${m.senderName}`}
+                          senderLabel=""
                           audioUrl={m.mediaData || undefined}
                           durationSec={m.durationSec || 1}
                           time={m.time}
@@ -910,13 +927,69 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                     );
                   }
 
+                  if (hasCoords) {
+                    return (
+                      <div
+                        key={m.id}
+                        className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                      >
+                        <a
+                          href={mapsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`block w-52 rounded-2xl overflow-hidden border shadow-2xs transition-opacity hover:opacity-95 ${
+                            isMine
+                              ? 'bg-[#FF6B35] border-[#FF6B35] text-white rounded-br-sm'
+                              : isDark
+                                ? 'bg-slate-800 border-slate-700 text-slate-100 rounded-bl-sm'
+                                : 'bg-white border-slate-200 text-slate-900 rounded-bl-sm'
+                          }`}
+                        >
+                          {/* Mini Map Preview */}
+                          <div className="relative h-20 w-full bg-[#e8eef3] overflow-hidden">
+                            <svg
+                              viewBox="0 0 208 80"
+                              className="w-full h-full"
+                              aria-hidden="true"
+                            >
+                              <rect width="208" height="80" fill="#e5edf5" />
+                              <rect x="14" y="10" width="46" height="24" rx="4" fill="#cde6d0" />
+                              <rect x="142" y="44" width="54" height="26" rx="4" fill="#cde6d0" />
+                              <path d="M0 40 H208" stroke="#ffffff" strokeWidth="6" />
+                              <path d="M68 0 V80" stroke="#ffffff" strokeWidth="5" />
+                              <path d="M132 0 V80" stroke="#ffffff" strokeWidth="4" />
+                              <path d="M0 64 L208 18" stroke="#fde68a" strokeWidth="3" />
+                            </svg>
+                            <span className="absolute inset-0 flex items-center justify-center">
+                              <span className="w-7 h-7 rounded-full bg-red-600/20 flex items-center justify-center">
+                                <span className="material-symbols-outlined text-[24px] text-red-600 drop-shadow-xs">
+                                  location_on
+                                </span>
+                              </span>
+                            </span>
+                          </div>
+                          <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                            <span
+                              className={`font-extrabold underline truncate ${
+                                isMine ? 'text-white' : 'text-emerald-700'
+                              }`}
+                            >
+                              Open in Google Maps
+                            </span>
+                            <span className="text-[10px] opacity-75 shrink-0">{m.time}</span>
+                          </div>
+                        </a>
+                      </div>
+                    );
+                  }
+
                   return (
                     <div
                       key={m.id}
                       className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
                     >
                       <div
-                        className={`max-w-[86%] rounded-2xl px-3.5 py-2.5 text-xs space-y-1.5 shadow-2xs ${
+                        className={`max-w-[82%] rounded-2xl px-3 py-2 text-xs space-y-1.5 shadow-2xs ${
                           isMine
                             ? 'bg-[#FF6B35] text-white rounded-br-sm'
                             : isDark
@@ -924,77 +997,27 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                               : 'bg-white border border-slate-200 text-slate-900 rounded-bl-sm'
                         }`}
                       >
-                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-extrabold">
-                          <span
-                            className={`px-1.5 py-0.5 rounded border ${
-                              isMine ? 'bg-white/20 text-white border-white/30' : roleMeta.badgeCls
-                            }`}
-                          >
-                            {roleMeta.label}
-                          </span>
-                          <span className={isMine ? 'text-white' : ''}>{m.senderName}</span>
-                        </div>
-
                         {m.msgType === 'image' && m.mediaData && (
                           <button
                             type="button"
                             onClick={() => setPreviewPhotoUrl(m.mediaData || null)}
-                            className="block w-48 aspect-[4/3] rounded-xl overflow-hidden bg-black/10 border border-black/10 cursor-pointer"
+                            className="block w-52 aspect-[4/3] rounded-xl overflow-hidden bg-black/10 border border-black/10 cursor-pointer"
                           >
                             <ResilientImage
                               src={m.mediaData}
-                              alt="Shared group photo"
+                              alt="Shared photo"
                               className="w-full h-full object-cover"
                             />
                           </button>
                         )}
 
-                        {m.msgType === 'location' &&
-                          typeof m.lat === 'number' &&
-                          typeof m.lng === 'number' && (
-                            <div className="rounded-xl bg-[#0F172A] text-white p-2.5 space-y-1.5 border border-white/15">
-                              <div className="flex items-center gap-1 text-[11px] font-bold text-[#FBBF24]">
-                                <span className="material-symbols-outlined text-[15px]">
-                                  location_on
-                                </span>
-                                <span>Live GPS Pin</span>
-                              </div>
-                              <div className="text-[10px] font-mono text-slate-300 tabular-nums">
-                                {m.address || `${m.lat.toFixed(5)}, ${m.lng.toFixed(5)}`}
-                              </div>
-                              <a
-                                href={`https://maps.google.com/?q=${m.lat},${m.lng}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white text-[#0F172A] text-[10px] font-extrabold"
-                              >
-                                <span className="material-symbols-outlined text-[13px] text-[#FF6B35]">
-                                  map
-                                </span>
-                                <span>Open in Google Maps</span>
-                              </a>
-                            </div>
-                          )}
+                        {cleanText && (
+                          <p className="leading-relaxed whitespace-pre-wrap break-words">
+                            {cleanText}
+                          </p>
+                        )}
 
-                        <p className="leading-relaxed whitespace-pre-wrap break-words">{m.text}</p>
-
-                        <div className="flex items-center justify-between gap-2 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={() => handlePlayTextMsg(m)}
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold cursor-pointer ${
-                              isMine
-                                ? 'bg-white/20 hover:bg-white/30 text-white'
-                                : isDark
-                                  ? 'bg-slate-700 hover:bg-slate-600 text-white'
-                                  : 'bg-slate-100 hover:bg-slate-200 text-slate-800'
-                            }`}
-                          >
-                            <span className="material-symbols-outlined text-[12px]">
-                              {playingTextId === m.id ? 'stop' : 'play_arrow'}
-                            </span>
-                            <span>{playingTextId === m.id ? 'Stop' : 'Play'}</span>
-                          </button>
+                        <div className="flex items-center justify-end">
                           <span className="text-[10px] opacity-75">{m.time}</span>
                         </div>
                       </div>
@@ -1002,29 +1025,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                   );
                 })
               )}
-              <div ref={feedEndRef} className={!inModal ? 'h-4 md:h-0 scroll-mb-44' : 'scroll-mb-24'} />
-            </div>
-
-            {/* Quick Replies */}
-            <div
-              className={`px-3 py-1.5 border-t flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0 ${
-                isDark ? 'border-slate-800 bg-slate-900/40' : 'border-slate-100 bg-white'
-              } ${!inModal ? 'mb-[72px] md:mb-0' : ''}`}
-            >
-              {quickReplies.map((q) => (
-                <button
-                  key={q}
-                  type="button"
-                  onClick={() => handleSendText(q)}
-                  className={`px-2.5 py-1 rounded-full border text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer ${
-                    isDark
-                      ? 'bg-slate-800 border-slate-700 text-slate-200 hover:border-[#FF6B35]'
-                      : 'bg-orange-50 border-orange-200 text-[#ea580c] hover:bg-orange-100'
-                  }`}
-                >
-                  {q}
-                </button>
-              ))}
+              <div ref={feedEndRef} className={!inModal ? 'h-28 md:h-0 scroll-mb-48' : 'scroll-mb-24'} />
             </div>
 
             {/* Hidden File Inputs for Camera & Gallery */}
@@ -1050,7 +1051,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
               className="hidden"
             />
 
-            {/* UNIFIED ALWAYS-VISIBLE CHAT INPUT BAR (Never hidden on DELIVERED or OPEN; floats above Bottom Nav on mobile & lifts above keyboard) */}
+            {/* BOTTOM: ONLY Type message + Send + Attach Photo + Mic + ONE "Send Live Location" button */}
             <div
               style={
                 !inModal
@@ -1156,7 +1157,6 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                   </div>
                 )}
 
-                {/* Main 1-Row Chat Input Bar: Camera/Gallery | Location | Type a message... | Voice (Hold) | Big Green Send */}
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -1166,14 +1166,14 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                       handleSendText();
                     }
                   }}
-                  className="px-2 sm:px-3 py-2 flex items-center gap-1.5"
+                  className="px-2 sm:px-3 pt-2 pb-1.5 flex items-center gap-1.5"
                 >
-                  {/* 1. Camera / Gallery Button */}
+                  {/* Attach Photo */}
                   <button
                     type="button"
                     onClick={() => setShowPhotoPickerMenu((v) => !v)}
-                    title="Camera or Gallery Photo"
-                    aria-label="Camera or Gallery Photo"
+                    title="Attach Photo"
+                    aria-label="Attach Photo"
                     className={`w-10 h-11 rounded-xl border flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
                       showPhotoPickerMenu
                         ? 'bg-[#FF6B35] border-[#FF6B35] text-white'
@@ -1185,25 +1185,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                     <span className="material-symbols-outlined text-[20px]">photo_camera</span>
                   </button>
 
-                  {/* 2. Live Location Button */}
-                  <button
-                    type="button"
-                    onClick={handleSendLocation}
-                    disabled={locLoading}
-                    title="Send Live Location"
-                    aria-label="Send Live Location"
-                    className={`w-10 h-11 rounded-xl border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-60 transition-colors ${
-                      isDark
-                        ? 'bg-slate-800 border-slate-700 text-emerald-400 hover:border-emerald-500'
-                        : 'bg-slate-100 border-slate-200 text-emerald-600 hover:bg-emerald-50'
-                    }`}
-                  >
-                    <span className="material-symbols-outlined text-[20px]">
-                      {locLoading ? 'my_location' : 'location_on'}
-                    </span>
-                  </button>
-
-                  {/* 3. Type Message Box */}
+                  {/* Type a message */}
                   <input
                     ref={textInputRef}
                     type="text"
@@ -1213,9 +1195,6 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                       window.setTimeout(() => {
                         feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
                       }, 180);
-                      window.setTimeout(() => {
-                        feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-                      }, 400);
                     }}
                     onChange={(e) => setDraftText(e.target.value)}
                     placeholder="Type a message..."
@@ -1226,7 +1205,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                     }`}
                   />
 
-                  {/* 4. Voice Message Button (Press & Hold to Record) */}
+                  {/* Mic */}
                   <button
                     type="button"
                     onPointerDown={handleVoicePointerDown}
@@ -1244,7 +1223,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                     <span className="material-symbols-outlined text-[20px]">mic</span>
                   </button>
 
-                  {/* 5. Big Green Send Button */}
+                  {/* Send */}
                   <button
                     type="submit"
                     aria-label="Send message"
@@ -1254,6 +1233,19 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
                     <span className="material-symbols-outlined text-[18px]">send</span>
                   </button>
                 </form>
+
+                {/* ONE Send Live Location Button */}
+                <div className="px-2 sm:px-3 pb-2">
+                  <button
+                    type="button"
+                    onClick={handleSendLocation}
+                    disabled={locLoading}
+                    className="w-full min-h-[38px] rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
+                  >
+                    <span className="material-symbols-outlined text-[17px]">my_location</span>
+                    <span>{locLoading ? 'Getting GPS Location...' : 'Send Live Location'}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </>
@@ -1276,7 +1268,7 @@ export const OrderGroupChatView: React.FC<OrderGroupChatViewProps> = ({
             </button>
             <img
               src={previewPhotoUrl}
-              alt="Group Chat Full Photo"
+              alt="Chat Photo"
               className="w-full max-h-[80vh] object-contain rounded-2xl"
             />
           </div>

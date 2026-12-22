@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AppServiceId } from './serviceFinanceStore';
+import type { AppServiceId } from './serviceFinanceStore';
 import { createSevenDayWindow } from './newBusinessPromo';
 import { subscribeSseEvent } from './sharedSseClient';
 
@@ -198,48 +198,7 @@ const INITIAL_CATALOG: Record<AppServiceId, PartnerCatalogItem[]> = {
     },
   ],
   drive: [],
-  homeservices: [
-    {
-      id: 'hsp-1',
-      serviceId: 'homeservices',
-      name: 'AC Repair & Gas Refill',
-      price: 150,
-      durationLabel: '60 mins',
-      category: 'AC Technician',
-      photos: ['/assets/services/svc_homeservices.jpg'],
-      available: true,
-    },
-    {
-      id: 'hsp-2',
-      serviceId: 'homeservices',
-      name: 'Plumber Visit & Leak Fix',
-      price: 80,
-      durationLabel: '45 mins',
-      category: 'Plumber',
-      photos: ['/assets/services/ad_homeservices.jpg'],
-      available: true,
-    },
-    {
-      id: 'hsp-3',
-      serviceId: 'homeservices',
-      name: 'Electrical Breaker & Wiring Check',
-      price: 110,
-      durationLabel: '45 mins',
-      category: 'Electrician',
-      photos: ['/assets/services/svc_homeservices.jpg'],
-      available: true,
-    },
-    {
-      id: 'hsp-4',
-      serviceId: 'homeservices',
-      name: 'Wall Plaster & Cement Putty',
-      price: 18,
-      durationLabel: 'Per Sq Ft / Per Room',
-      category: 'Plaster',
-      photos: ['/src/assets/images/wall_plaster_trowel_1795627855197.jpg'],
-      available: true,
-    },
-  ],
+  homeservices: [],
   spa: [
     {
       id: 'spp-0',
@@ -407,25 +366,11 @@ function safeReadPortal(): PartnerPortalState {
       };
     }
     const parsed = JSON.parse(raw) as Partial<PartnerPortalState>;
-    const baseHomeCatalog = parsed.catalogByService?.homeservices ?? INITIAL_CATALOG.homeservices;
-    let mergedHomeCatalog = baseHomeCatalog;
-    if (
-      typeof window !== 'undefined' &&
-      window.localStorage.getItem('sc_partner_plaster_seed_v1') !== '1'
-    ) {
-      const ids = new Set(baseHomeCatalog.map((item) => item.id));
-      const missingPlaster = INITIAL_CATALOG.homeservices.filter(
-        (item) => item.category === 'Plaster' && !ids.has(item.id),
-      );
-      if (missingPlaster.length > 0) {
-        mergedHomeCatalog = [...baseHomeCatalog, ...missingPlaster];
-      }
-      try {
-        window.localStorage.setItem('sc_partner_plaster_seed_v1', '1');
-      } catch {
-        // ignore storage errors
-      }
-    }
+    const REMOVED_HS_DUPLICATE_IDS = new Set(['hsp-1', 'hsp-2', 'hsp-3', 'hsp-4']);
+    const baseHomeCatalog = (parsed.catalogByService?.homeservices ?? INITIAL_CATALOG.homeservices).filter(
+      (item) => item && !REMOVED_HS_DUPLICATE_IDS.has(item.id)
+    );
+    const mergedHomeCatalog = baseHomeCatalog;
     const mergedCatalog: Record<AppServiceId, PartnerCatalogItem[]> = {
       mart: parsed.catalogByService?.mart ?? INITIAL_CATALOG.mart,
       eats: parsed.catalogByService?.eats ?? INITIAL_CATALOG.eats,
@@ -514,11 +459,15 @@ export async function hydratePartnerPortalFromServer(force = false): Promise<voi
       const serverItems = Array.isArray(data.items) ? data.items : [];
       const serverSlots = Array.isArray(data.spaSlots) ? data.spaSlots : [];
       const kv = data.kv || {};
-      const deletedSet = new Set(
-        Array.isArray(kv.deleted_item_ids)
+      const deletedSet = new Set([
+        ...(Array.isArray(kv.deleted_item_ids)
           ? (kv.deleted_item_ids as unknown[]).map((x) => String(x))
-          : []
-      );
+          : []),
+        'hsp-1',
+        'hsp-2',
+        'hsp-3',
+        'hsp-4',
+      ]);
 
       const prev = safeReadPortal();
       const nextCatalog: Record<AppServiceId, PartnerCatalogItem[]> = {
@@ -617,14 +566,17 @@ export function getPartnerKey(serviceId: AppServiceId | string, partnerId?: stri
 
 export function isPartnerOnline(
   state: PartnerPortalState,
-  serviceId: AppServiceId,
+  serviceId: AppServiceId | string,
   partnerId?: string
 ): boolean {
   const key = getPartnerKey(serviceId, partnerId);
   return state.shopOpenByKey[key] ?? true;
 }
 
-export function togglePartnerOnline(serviceId: AppServiceId, partnerId?: string): boolean {
+export function togglePartnerOnline(
+  serviceId: AppServiceId | string,
+  partnerId?: string
+): boolean {
   const key = getPartnerKey(serviceId, partnerId);
   let nextVal = true;
   const nextState = updatePartnerPortalState((prev) => {
@@ -646,7 +598,7 @@ export function togglePartnerOnline(serviceId: AppServiceId, partnerId?: string)
 }
 
 export function setPartnerOnlineStatus(
-  serviceId: AppServiceId,
+  serviceId: AppServiceId | string,
   partnerId: string | undefined,
   online: boolean
 ): void {
@@ -852,6 +804,29 @@ export function togglePartnerSpaStaffAvailability(staffId: string): void {
   postPortalApi('/api/partner-portal/kv', 'POST', {
     key: 'spaStaff',
     value: nextState.spaStaff,
+  });
+}
+
+export function getSpaStaffForPartner(
+  spaStaff: PartnerSpaStaffMember[] | undefined | null,
+  partnerId?: string | null,
+  partnerAliases?: Iterable<string | null | undefined>
+): PartnerSpaStaffMember[] {
+  const allowed = new Set<string>();
+  const addId = (raw?: string | null) => {
+    const val = String(raw || '').trim();
+    if (val) allowed.add(val);
+  };
+  addId(partnerId);
+  if (partnerAliases) {
+    for (const alias of partnerAliases) {
+      addId(alias);
+    }
+  }
+  if (allowed.size === 0) return [];
+  return (Array.isArray(spaStaff) ? spaStaff : []).filter((member) => {
+    const ownerId = String(member?.partnerId || '').trim();
+    return Boolean(ownerId) && allowed.has(ownerId);
   });
 }
 

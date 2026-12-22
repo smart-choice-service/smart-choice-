@@ -54,6 +54,7 @@ interface PartnerProfileRegistrationProps {
   onSubmitted: (result: {
     name: string;
     mobile: string;
+    whatsappNumber?: string;
     password: string;
     photoUrl: string;
     photoFilePath: string;
@@ -778,10 +779,15 @@ export function PartnerProfileRegistration({
   );
   const draftUploadSaltRef = useRef(Math.random().toString(36).slice(2, 7));
 
-  // Common Account + OTP
+  // Common Account + WhatsApp + OTP
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [mobile, setMobile] = useState('');
+  const [whatsappNumber, setWhatsappNumber] = useState('');
+  const [whatsappSameAsMobile, setWhatsappSameAsMobile] = useState(true);
+  const [whatsappCountry, setWhatsappCountry] = useState<CountryItem | null>(selectedCountry);
+  const effectiveWhatsappCountry = (whatsappSameAsMobile ? selectedCountry : whatsappCountry) ?? selectedCountry;
+  const effectiveWhatsappRaw = whatsappSameAsMobile ? mobile : whatsappNumber;
   const [otpCodeSent, setOtpCodeSent] = useState<string | null>(null);
   const [otpInput, setOtpInput] = useState('');
   const [otpVerified, setOtpVerified] = useState(false);
@@ -1026,7 +1032,37 @@ export function PartnerProfileRegistration({
         return;
       }
       if (res.user) {
-        void syncAuthenticatedUserDoc(res.user, 'driver').catch(() => {});
+        const cleanPartnerName = (
+          fullName.trim() ||
+          eatsShopName.trim() ||
+          martShopName.trim() ||
+          mktShopName.trim() ||
+          ''
+        ).trim();
+        const formattedMobile =
+          otpE164Ref.current ||
+          (mobile.trim().startsWith('+')
+            ? mobile.trim()
+            : `${selectedCountry?.dialCode || '+971'} ${normalizeLocalDigits(mobile, selectedCountry)}`);
+        const cleanPartnerEmail = email.trim().toLowerCase();
+        const resolvedPartnerName =
+          cleanPartnerName ||
+          (cleanPartnerEmail ? cleanPartnerEmail.split('@')[0] : '') ||
+          `Partner ${formattedMobile.replace(/\D/g, '').slice(-4) || 'User'}`;
+        void syncAuthenticatedUserDoc(res.user, 'partner', {
+          name: resolvedPartnerName,
+          fullName: resolvedPartnerName,
+          mobileNumber: formattedMobile,
+          ...(cleanPartnerEmail ? { email: cleanPartnerEmail } : {}),
+          country: activeCountryCode.toUpperCase() === 'AE' ? 'UAE' : activeCountryName,
+          countryCode: activeCountryCode,
+          currency: selectedCountry?.currency || 'AED',
+          serviceId: sid,
+          status: 'approved',
+          profileCompleted: true,
+        }).catch((err) => {
+          console.warn('[PartnerProfileRegistration] Firestore users sync warning:', err);
+        });
       }
       setOtpVerified(true);
       setOtpMessage('Mobile Number SMS OTP Verified ✓');
@@ -1067,6 +1103,9 @@ export function PartnerProfileRegistration({
     }
     if (!email.trim() || !email.includes('@')) missing.push('Valid Email Address');
     if (normalizeLocalDigits(mobile, selectedCountry).length < 7) missing.push('Mobile Number');
+    if (normalizeLocalDigits(effectiveWhatsappRaw, effectiveWhatsappCountry).length < 7) {
+      missing.push('WhatsApp Number');
+    }
     if (password.length < 6) missing.push('Password (min 6 characters)');
     if (password !== confirmPassword) missing.push('Confirm Password must match');
 
@@ -1196,6 +1235,10 @@ export function PartnerProfileRegistration({
     fullName,
     email,
     mobile,
+    whatsappNumber,
+    whatsappSameAsMobile,
+    effectiveWhatsappRaw,
+    effectiveWhatsappCountry,
     otpVerified,
     password,
     confirmPassword,
@@ -1330,6 +1373,7 @@ export function PartnerProfileRegistration({
           ? EMPTY_ASSET
           : resolvedDlOrVisa,
       email: email.trim().toLowerCase(),
+      whatsappNumber: `${effectiveWhatsappCountry?.dialCode || selectedCountry?.dialCode || '+971'} ${normalizeLocalDigits(effectiveWhatsappRaw, effectiveWhatsappCountry)}`,
       countryCode: activeCountryCode,
       countryName: activeCountryName,
       district: district.trim(),
@@ -1560,6 +1604,7 @@ export function PartnerProfileRegistration({
           onSubmitted({
             name: displayName,
             mobile: normalizeLocalDigits(mobile, selectedCountry),
+            whatsappNumber: registrationProfile.whatsappNumber,
             password,
             photoUrl: profilePhoto.firebaseUrl || profilePhoto.url || selfiePhoto.url || idFrontPhoto.url,
             photoFilePath: profilePhoto.storagePath || profilePhoto.filePath || selfiePhoto.filePath || idFrontPhoto.filePath,
@@ -1909,6 +1954,80 @@ export function PartnerProfileRegistration({
                 {otpSendingBusy ? 'Sending...' : otpCodeSent ? 'Resend OTP' : 'Send OTP'}
               </button>
             </div>
+          </div>
+
+          <div className="md:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+              <label className="block text-[11px] font-bold text-[#333333]">
+                WhatsApp Number (Automatic New Order Alerts) *
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextSame = !whatsappSameAsMobile;
+                  setWhatsappSameAsMobile(nextSame);
+                  if (nextSame) {
+                    setWhatsappNumber(mobile);
+                    setWhatsappCountry(selectedCountry);
+                  } else if (!whatsappNumber.trim() && mobile.trim()) {
+                    setWhatsappNumber(mobile);
+                    setWhatsappCountry(selectedCountry);
+                  }
+                  setSubmitAttemptError(null);
+                }}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold cursor-pointer transition-colors ${
+                  whatsappSameAsMobile
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                    : 'bg-slate-100 border-slate-300 text-slate-700'
+                }`}
+              >
+                <span className="material-symbols-outlined text-[13px]">
+                  {whatsappSameAsMobile ? 'check_box' : 'check_box_outline_blank'}
+                </span>
+                <span>Same as Mobile Number</span>
+              </button>
+            </div>
+            <div className="flex items-center bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-1.5">
+              <CountrySelector
+                selectedCountry={effectiveWhatsappCountry}
+                onSelect={(next) => {
+                  setWhatsappSameAsMobile(false);
+                  setWhatsappCountry(next);
+                  setSubmitAttemptError(null);
+                }}
+                variant="partner"
+                theme="light"
+                renderTrigger={({ open, country }) => (
+                  <button
+                    type="button"
+                    onClick={open}
+                    aria-label="Select WhatsApp Country Code"
+                    className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-slate-200/70 text-xs font-bold text-slate-800 border-r border-slate-300 shrink-0 cursor-pointer transition-colors"
+                  >
+                    <span>{country.flag}</span>
+                    <span>{country.dialCode}</span>
+                    <span className="material-symbols-outlined text-[14px] text-slate-600">
+                      expand_more
+                    </span>
+                  </button>
+                )}
+              />
+              <input
+                type="tel"
+                value={effectiveWhatsappRaw}
+                onChange={(e) => {
+                  setWhatsappSameAsMobile(false);
+                  setWhatsappNumber(e.target.value);
+                  if (!whatsappCountry) setWhatsappCountry(selectedCountry);
+                  setSubmitAttemptError(null);
+                }}
+                placeholder="Enter WhatsApp Number for automatic order alerts"
+                className="w-full bg-transparent px-2 py-2 text-xs text-black placeholder:text-[#9CA3AF] focus:outline-none"
+              />
+            </div>
+            <p className="mt-1 text-[10px] font-medium text-emerald-700">
+              Every new order is automatically sent to this WhatsApp number — no manual setting required.
+            </p>
           </div>
         </div>
 

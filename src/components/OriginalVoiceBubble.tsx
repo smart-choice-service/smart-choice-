@@ -376,7 +376,11 @@ export const OriginalVoiceBubble: React.FC<OriginalVoiceBubbleProps> = ({
       )}
 
       <div className="flex items-center justify-between gap-2 px-0.5">
-        <span className="text-[10px] font-bold text-[#FF6B35] truncate">{senderLabel}</span>
+        {senderLabel ? (
+          <span className="text-[10px] font-bold text-[#FF6B35] truncate">{senderLabel}</span>
+        ) : (
+          <span className="text-[10px] font-semibold opacity-70">Voice note</span>
+        )}
         <button
           type="button"
           onClick={cycleSpeed}

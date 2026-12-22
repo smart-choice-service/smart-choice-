@@ -10,6 +10,7 @@ import {
   updatePartnerAccountFromAdmin,
 } from './authStorage';
 import { sortWithSevenDayTop } from './newBusinessPromo';
+import { buildPartnerIdAccountNumber } from './partnerIdAccount';
 import {
   AdminStoredServiceOrder,
   getAdminServiceOrders,
@@ -27,6 +28,7 @@ import {
   getCurrencyMeta,
 } from '../data/countriesData';
 import { getCitiesForCountry } from '../data/countryCityAreasData';
+import { inferCountryIso } from './countryMatching';
 
 export type AdminRole =
   | 'super_admin'
@@ -80,12 +82,16 @@ export const ADMIN_SERVICE_ACCESS_ITEMS: AdminAccessItem[] = [
   { id: 'mart', label: '10. MART', group: '8 Services' },
   { id: 'taxi', label: '10b. Taxi Service', group: '8 Services' },
   { id: 'delivery-boys', label: '10c. Delivery Boy (Riders & Rates)', group: '8 Services' },
+  { id: 'owner-live', label: '00. Owner Live Dashboard', group: 'Core & Operations' },
+  { id: 'managers', label: '01a. Company Managers', group: 'Core & Operations' },
   { id: 'dashboard', label: '02. Main Dashboard', group: 'Core & Operations' },
   { id: 'live-orders', label: '02a. Live Orders (All 8)', group: 'Core & Operations' },
   { id: 'delivery-cash', label: 'Delivery > Cash Collection', group: 'Core & Operations' },
   { id: 'delivery-emergency', label: 'Emergency (SOS Alerts)', group: 'Core & Operations' },
   { id: 'delivery-accidents', label: 'Delivery > Accident Reports', group: 'Core & Operations' },
   { id: 'my-commission', label: 'MY COMMISSION EARNING', group: 'Core & Operations' },
+  { id: 'settlement-48h', label: '48h Partner Payment Control', group: 'Core & Operations' },
+  { id: 'partner-warning', label: 'Partner Warning / Announcement Control', group: 'Core & Operations' },
   { id: 'credit-udhar', label: 'Credit / Udhar (1 Month Due)', group: 'Core & Operations' },
   { id: 'company-accounts', label: 'Company Bank Accounts', group: 'Core & Operations' },
   { id: 'payment-proofs', label: 'Customer Payment Photos', group: 'Core & Operations' },
@@ -119,15 +125,15 @@ export function getDefaultAllowedSectionsForRole(role: AdminRole | string): stri
     case 'super_admin':
       return [...ALL_ADMIN_SECTION_IDS];
     case 'manager':
-      return [];
+      return ['dashboard', 'live-orders', 'settlement-48h', 'partner-warning', 'partner-management', 'users-partners'];
     case 'clerk':
       return ['dashboard', 'live-orders', 'eats', 'mart', 'delivery-boys', 'delivery-emergency', 'support'];
     case 'supervisor':
-      return ['dashboard', 'live-orders', 'km-range', 'partner-management', 'delivery-boys', 'delivery-emergency', 'delivery-accidents', 'providers', 'support', 'reviews', 'referral-tracking'];
+      return ['dashboard', 'live-orders', 'km-range', 'settlement-48h', 'partner-warning', 'partner-management', 'delivery-boys', 'delivery-emergency', 'delivery-accidents', 'providers', 'support', 'reviews', 'referral-tracking'];
     case 'support_admin':
       return ['support', 'delivery-emergency', 'delivery-accidents', 'referral-tracking'];
     case 'account_admin':
-      return ['live-orders', 'partner-management', 'delivery-cash', 'delivery-accidents', 'my-commission', 'credit-udhar', 'company-accounts', 'payment-proofs', 'payments', 'payment-settings', 'payouts', 'taxi', 'reports', 'referral-tracking'];
+      return ['live-orders', 'settlement-48h', 'partner-warning', 'partner-management', 'delivery-cash', 'delivery-accidents', 'my-commission', 'credit-udhar', 'company-accounts', 'payment-proofs', 'payments', 'payment-settings', 'payouts', 'taxi', 'reports', 'referral-tracking'];
     case 'bike_admin':
     case 'pickup_admin':
     case 'recovery_admin':
@@ -151,6 +157,10 @@ export function getDefaultAllowedSectionsForRole(role: AdminRole | string): stri
 
 export function formatAdminRoleLabel(role: AdminRole | string, designation?: string): string {
   const custom = (designation || '').trim();
+  if (role === 'manager') {
+    if (custom && /manager/i.test(custom)) return custom;
+    return custom ? `Manager (${custom})` : 'Manager';
+  }
   const found = ADMIN_ROLE_OPTIONS.find((r) => r.value === role);
   const base = found ? found.label : String(role || 'Admin').replace(/_/g, ' ');
   return custom ? `${base} (${custom})` : base;
@@ -248,6 +258,7 @@ export interface ProviderDocument {
 
 export interface AdminProviderRecord {
   id: string;
+  idAccountNumber?: string;
   serviceId: 'spa' | 'drive' | 'eats' | 'marketplace' | 'homeservices' | 'mart' | 'delivery';
   originalServiceId?: string;
   roleLabel: string; // Salon Owner, Driver, Taxi Captain, Restaurant Owner, Seller, Technician, Store Owner
@@ -1547,6 +1558,82 @@ export const FULL_SUB_ADMIN_PERMISSIONS: SubAdminPermissions = {
   canEditPrices: true,
   canEditOrderStatus: true,
 };
+
+export type EightServiceKey =
+  | 'eats'
+  | 'mart'
+  | 'spa'
+  | 'marketplace'
+  | 'taxi'
+  | 'delivery'
+  | 'homeservices'
+  | 'drive';
+
+export type AutoManualMode = 'auto' | 'manual';
+
+export type ServiceControlField =
+  | 'commissionMode'
+  | 'approvalDocsMode'
+  | 'kmRangeMode'
+  | 'paymentMode';
+
+export interface ServiceControlModes {
+  commissionMode: AutoManualMode;
+  approvalDocsMode: AutoManualMode;
+  kmRangeMode: AutoManualMode;
+  paymentMode: AutoManualMode;
+}
+
+export const EIGHT_SERVICES_CATALOG: Array<{
+  id: EightServiceKey;
+  number: number;
+  label: string;
+  shortLabel: string;
+  icon: string;
+  adminTabId: string;
+}> = [
+  { id: 'eats', number: 1, label: 'Eats', shortLabel: 'Eats', icon: 'restaurant', adminTabId: 'eats' },
+  { id: 'mart', number: 2, label: 'Mart', shortLabel: 'Mart', icon: 'shopping_cart', adminTabId: 'mart' },
+  { id: 'spa', number: 3, label: 'Spa Center', shortLabel: 'Spa Center', icon: 'spa', adminTabId: 'spa' },
+  { id: 'marketplace', number: 4, label: 'Marketplace', shortLabel: 'Marketplace', icon: 'storefront', adminTabId: 'marketplace' },
+  { id: 'taxi', number: 5, label: 'Taxi Service', shortLabel: 'Taxi Service', icon: 'local_taxi', adminTabId: 'taxi' },
+  { id: 'delivery', number: 6, label: 'Delivery Boy', shortLabel: 'Delivery Boy', icon: 'delivery_dining', adminTabId: 'delivery-boys' },
+  { id: 'homeservices', number: 7, label: 'Home Service', shortLabel: 'Home Service', icon: 'home_repair_service', adminTabId: 'homeservices' },
+  { id: 'drive', number: 8, label: 'Smart Drive', shortLabel: 'Smart Drive', icon: 'directions_car', adminTabId: 'drive' },
+];
+
+export function normalizeEightServiceKey(raw?: string | null): EightServiceKey {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'mart') return 'mart';
+  if (s === 'spa' || s === 'spa_center' || s === 'spa-center') return 'spa';
+  if (s === 'marketplace') return 'marketplace';
+  if (s === 'taxi' || s === 'taxi_service' || s === 'taxi-service') return 'taxi';
+  if (s === 'delivery' || s === 'delivery-boys' || s === 'delivery_boy' || s === 'delivery-boy' || s === 'rider') return 'delivery';
+  if (s === 'homeservices' || s === 'home_service' || s === 'home-services' || s === 'home_services') return 'homeservices';
+  if (s === 'drive' || s === 'smart_drive' || s === 'smart-drive') return 'drive';
+  return 'eats';
+}
+
+function buildHydratedServiceControlModes(
+  storedModes?: Partial<Record<EightServiceKey, Partial<ServiceControlModes>>> | null,
+  globalAutoDocs = false
+): Record<EightServiceKey, ServiceControlModes> {
+  const defaultDocMode: AutoManualMode = globalAutoDocs ? 'auto' : 'manual';
+  const result = {} as Record<EightServiceKey, ServiceControlModes>;
+  for (const svc of EIGHT_SERVICES_CATALOG) {
+    const s = storedModes?.[svc.id];
+    result[svc.id] = {
+      commissionMode: s?.commissionMode === 'manual' ? 'manual' : 'auto',
+      approvalDocsMode:
+        s?.approvalDocsMode === 'auto' || s?.approvalDocsMode === 'manual'
+          ? s.approvalDocsMode
+          : defaultDocMode,
+      kmRangeMode: s?.kmRangeMode === 'manual' ? 'manual' : 'auto',
+      paymentMode: s?.paymentMode === 'manual' ? 'manual' : 'auto',
+    };
+  }
+  return result;
+}
 
 const PANEL_STORAGE_KEY = 'sc_super_admin_panel_v1';
 const ACTIVE_STAFF_SESSION_KEY = 'sc_admin_active_staff_v1';
@@ -3951,6 +4038,14 @@ export function buildProviderRecordFromPartnerAccount(pt: PartnerAccount): Admin
 
   return {
     id: pt.id,
+    idAccountNumber:
+      pt.idAccountNumber ||
+      buildPartnerIdAccountNumber({
+        partnerId: pt.id,
+        idNumber: rp?.idNumber || pt.vehicleDetails?.idNumber,
+        serviceId: pt.serviceId || svcId,
+        countryCode: pt.countryCode,
+      }),
     serviceId: svcId,
     originalServiceId: pt.serviceId,
     roleLabel:
@@ -3976,9 +4071,12 @@ export function buildProviderRecordFromPartnerAccount(pt: PartnerAccount): Admin
     photoFilePath: pt.photoFilePath || pt.photoUrl || (svcId === 'delivery' ? '/assets/services/svc_eats.jpg' : `/assets/services/svc_${svcId}.jpg`),
     city: rp?.city || pt.countryCode,
     area: rp?.area || 'Main City Zone',
-    countryCode:
-      pt.countryCode ||
-      resolveRecordCountryCode({ city: rp?.city, area: rp?.area, contactNumber: pt.mobile }),
+    countryCode: resolveRecordCountryCode({
+      countryCode: pt.countryCode || rp?.countryCode,
+      city: rp?.city,
+      area: rp?.area,
+      contactNumber: pt.mobile,
+    }),
     lat: rp?.mapPin?.lat ?? 25.204,
     lng: rp?.mapPin?.lng ?? 55.27,
     status: pt.approvalStatus ?? 'pending',
@@ -4078,6 +4176,16 @@ export function getAdminPortalHeaders(includeJson = false): Record<string, strin
   return headers;
 }
 
+let activeStaffSessionMemory: AdminStaffAccount | null = null;
+
+if (typeof window !== 'undefined') {
+  try {
+    window.localStorage.removeItem(ACTIVE_STAFF_SESSION_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function upsertAdminStaffInStore(staff: AdminStaffAccount): void {
   const normalized: AdminStaffAccount = {
     ...staff,
@@ -4136,16 +4244,6 @@ export function syncAdminStaffListToStore(staffList: AdminStaffAccount[]): void 
     if (freshActive) {
       saveActiveAdminStaffSession(freshActive);
     }
-  }
-}
-
-let activeStaffSessionMemory: AdminStaffAccount | null = null;
-
-if (typeof window !== 'undefined') {
-  try {
-    window.localStorage.removeItem(ACTIVE_STAFF_SESSION_KEY);
-  } catch {
-    // ignore storage errors
   }
 }
 
@@ -4599,35 +4697,26 @@ export function setAdminMasterCountryAndCurrency(countryCode: string): SuperAdmi
 
 export function resolveRecordCountryCode(record: {
   countryCode?: string;
+  country?: string;
   city?: string;
   area?: string;
   areaName?: string;
+  address?: string;
   contactNumber?: string;
   mobile?: string;
+  phone?: string;
 }): string {
-  if (record.countryCode && record.countryCode.toUpperCase() !== 'ALL') {
-    const code = record.countryCode.trim().toUpperCase();
-    if (code.length === 2) return code;
-    const found = findCountryByQuery(record.countryCode);
-    if (found) return found.code.toUpperCase();
-  }
-  const phone = String(record.contactNumber || record.mobile || '').trim();
-  if (phone.startsWith('+92') || phone.startsWith('03')) return 'PK';
-  if (phone.startsWith('+971')) return 'AE';
-  if (phone.startsWith('+98')) return 'IR';
-  if (phone.startsWith('+1')) return 'US';
-  if (phone.startsWith('+91')) return 'IN';
-  if (phone.startsWith('+966')) return 'SA';
-  if (phone.startsWith('+93')) return 'AF';
-
-  const cityArea = `${record.city || ''} ${record.area || ''} ${record.areaName || ''}`.toLowerCase();
-  if (/lahore|karachi|islamabad|rawalpindi|faisalabad|multan|peshawar|quetta|pakistan|\bpk\b/.test(cityArea)) return 'PK';
-  if (/tehran|mashhad|isfahan|shiraz|tabriz|iran|\bir\b/.test(cityArea)) return 'IR';
-  if (/new york|los angeles|chicago|houston|miami|usa|united states|\bus\b/.test(cityArea)) return 'US';
-  if (/mumbai|delhi|bangalore|bengaluru|hyderabad|chennai|kolkata|india|\bin\b/.test(cityArea)) return 'IN';
-  if (/riyadh|jeddah|dammam|makkah|madinah|khobar|saudi|\bsa\b/.test(cityArea)) return 'SA';
-  if (/kabul|herat|kandahar|mazar|jalalabad|afghan|\baf\b/.test(cityArea)) return 'AF';
-  return 'AE';
+  const rawCountry = String(record.countryCode || '').trim().toUpperCase();
+  const explicit = rawCountry && rawCountry !== 'ALL' ? rawCountry : undefined;
+  const resolved = inferCountryIso({
+    countryCode: explicit,
+    country: record.country,
+    phone: record.contactNumber || record.mobile || record.phone,
+    city: record.city,
+    address: [record.area, record.areaName, record.address].filter(Boolean).join(' '),
+    fallback: 'AE',
+  });
+  return (resolved || 'AE').toUpperCase();
 }
 
 export function matchesAdminCountryFilter(
@@ -6049,82 +6138,6 @@ export function useAutoVerifyDocuments(): boolean {
   return enabled;
 }
 
-export type EightServiceKey =
-  | 'eats'
-  | 'mart'
-  | 'spa'
-  | 'marketplace'
-  | 'taxi'
-  | 'delivery'
-  | 'homeservices'
-  | 'drive';
-
-export type AutoManualMode = 'auto' | 'manual';
-
-export type ServiceControlField =
-  | 'commissionMode'
-  | 'approvalDocsMode'
-  | 'kmRangeMode'
-  | 'paymentMode';
-
-export interface ServiceControlModes {
-  commissionMode: AutoManualMode;
-  approvalDocsMode: AutoManualMode;
-  kmRangeMode: AutoManualMode;
-  paymentMode: AutoManualMode;
-}
-
-export const EIGHT_SERVICES_CATALOG: Array<{
-  id: EightServiceKey;
-  number: number;
-  label: string;
-  shortLabel: string;
-  icon: string;
-  adminTabId: string;
-}> = [
-  { id: 'eats', number: 1, label: 'Eats', shortLabel: 'Eats', icon: 'restaurant', adminTabId: 'eats' },
-  { id: 'mart', number: 2, label: 'Mart', shortLabel: 'Mart', icon: 'shopping_cart', adminTabId: 'mart' },
-  { id: 'spa', number: 3, label: 'Spa Center', shortLabel: 'Spa Center', icon: 'spa', adminTabId: 'spa' },
-  { id: 'marketplace', number: 4, label: 'Marketplace', shortLabel: 'Marketplace', icon: 'storefront', adminTabId: 'marketplace' },
-  { id: 'taxi', number: 5, label: 'Taxi Service', shortLabel: 'Taxi Service', icon: 'local_taxi', adminTabId: 'taxi' },
-  { id: 'delivery', number: 6, label: 'Delivery Boy', shortLabel: 'Delivery Boy', icon: 'delivery_dining', adminTabId: 'delivery-boys' },
-  { id: 'homeservices', number: 7, label: 'Home Service', shortLabel: 'Home Service', icon: 'home_repair_service', adminTabId: 'homeservices' },
-  { id: 'drive', number: 8, label: 'Smart Drive', shortLabel: 'Smart Drive', icon: 'directions_car', adminTabId: 'drive' },
-];
-
-export function normalizeEightServiceKey(raw?: string | null): EightServiceKey {
-  const s = String(raw || '').trim().toLowerCase();
-  if (s === 'mart') return 'mart';
-  if (s === 'spa' || s === 'spa_center' || s === 'spa-center') return 'spa';
-  if (s === 'marketplace') return 'marketplace';
-  if (s === 'taxi' || s === 'taxi_service' || s === 'taxi-service') return 'taxi';
-  if (s === 'delivery' || s === 'delivery-boys' || s === 'delivery_boy' || s === 'delivery-boy' || s === 'rider') return 'delivery';
-  if (s === 'homeservices' || s === 'home_service' || s === 'home-services' || s === 'home_services') return 'homeservices';
-  if (s === 'drive' || s === 'smart_drive' || s === 'smart-drive') return 'drive';
-  return 'eats';
-}
-
-function buildHydratedServiceControlModes(
-  storedModes?: Partial<Record<EightServiceKey, Partial<ServiceControlModes>>> | null,
-  globalAutoDocs = false
-): Record<EightServiceKey, ServiceControlModes> {
-  const defaultDocMode: AutoManualMode = globalAutoDocs ? 'auto' : 'manual';
-  const result = {} as Record<EightServiceKey, ServiceControlModes>;
-  for (const svc of EIGHT_SERVICES_CATALOG) {
-    const s = storedModes?.[svc.id];
-    result[svc.id] = {
-      commissionMode: s?.commissionMode === 'manual' ? 'manual' : 'auto',
-      approvalDocsMode:
-        s?.approvalDocsMode === 'auto' || s?.approvalDocsMode === 'manual'
-          ? s.approvalDocsMode
-          : defaultDocMode,
-      kmRangeMode: s?.kmRangeMode === 'manual' ? 'manual' : 'auto',
-      paymentMode: s?.paymentMode === 'manual' ? 'manual' : 'auto',
-    };
-  }
-  return result;
-}
-
 export function getServiceControlModes(
   panelState: SuperAdminPanelState | null | undefined,
   serviceId: string
@@ -7190,6 +7203,7 @@ export function useAdminPaymentPrepSettings(): [
 export interface BalanceVisibilityControl {
   showPartnerBalance: boolean;
   showCustomerBalance: boolean;
+  showCompanyBalance: boolean;
   updatedAt?: string;
 }
 
@@ -7199,6 +7213,7 @@ export const BALANCE_VISIBILITY_EVENT = 'sc-balance-visibility-updated';
 const DEFAULT_BALANCE_VISIBILITY_CONTROL: BalanceVisibilityControl = {
   showPartnerBalance: true,
   showCustomerBalance: true,
+  showCompanyBalance: true,
 };
 
 export function getBalanceVisibilityControl(): BalanceVisibilityControl {
@@ -7212,6 +7227,8 @@ export function getBalanceVisibilityControl(): BalanceVisibilityControl {
         typeof parsed.showPartnerBalance === 'boolean' ? parsed.showPartnerBalance : true,
       showCustomerBalance:
         typeof parsed.showCustomerBalance === 'boolean' ? parsed.showCustomerBalance : true,
+      showCompanyBalance:
+        typeof parsed.showCompanyBalance === 'boolean' ? parsed.showCompanyBalance : true,
       ...(parsed.updatedAt ? { updatedAt: String(parsed.updatedAt) } : {}),
     };
   } catch {
@@ -7220,7 +7237,8 @@ export function getBalanceVisibilityControl(): BalanceVisibilityControl {
 }
 
 export function setBalanceVisibilityControl(
-  patch: Partial<BalanceVisibilityControl>
+  patch: Partial<BalanceVisibilityControl>,
+  options?: { syncServer?: boolean }
 ): BalanceVisibilityControl {
   const current = getBalanceVisibilityControl();
   const next: BalanceVisibilityControl = {
@@ -7232,13 +7250,19 @@ export function setBalanceVisibilityControl(
       typeof patch.showCustomerBalance === 'boolean'
         ? patch.showCustomerBalance
         : current.showCustomerBalance,
-    updatedAt: new Date().toLocaleString([], {
-      year: 'numeric',
-      month: 'short',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    }),
+    showCompanyBalance:
+      typeof patch.showCompanyBalance === 'boolean'
+        ? patch.showCompanyBalance
+        : current.showCompanyBalance,
+    updatedAt:
+      patch.updatedAt ||
+      new Date().toLocaleString([], {
+        year: 'numeric',
+        month: 'short',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
   };
   try {
     window.localStorage.setItem(BALANCE_VISIBILITY_STORAGE_KEY, JSON.stringify(next));
@@ -7246,7 +7270,53 @@ export function setBalanceVisibilityControl(
   } catch {
     // ignore storage errors
   }
+
+  if (options?.syncServer !== false && typeof fetch !== 'undefined') {
+    void fetch('/api/admin/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        masterConfig: {
+          balanceVisibility: next,
+        },
+      }),
+    }).catch(() => {
+      // keep local value if offline
+    });
+  }
+
   return next;
+}
+
+export async function hydrateBalanceVisibilityFromServer(): Promise<BalanceVisibilityControl> {
+  try {
+    const data = (await fetchSharedBootstrapData()) as {
+      masterConfig?: {
+        balanceVisibility?: Partial<BalanceVisibilityControl>;
+      };
+    } | null;
+    const srv = data?.masterConfig?.balanceVisibility;
+    if (srv && typeof srv === 'object') {
+      return setBalanceVisibilityControl(
+        {
+          ...(typeof srv.showPartnerBalance === 'boolean'
+            ? { showPartnerBalance: srv.showPartnerBalance }
+            : {}),
+          ...(typeof srv.showCustomerBalance === 'boolean'
+            ? { showCustomerBalance: srv.showCustomerBalance }
+            : {}),
+          ...(typeof srv.showCompanyBalance === 'boolean'
+            ? { showCompanyBalance: srv.showCompanyBalance }
+            : {}),
+          ...(srv.updatedAt ? { updatedAt: String(srv.updatedAt) } : {}),
+        },
+        { syncServer: false }
+      );
+    }
+  } catch {
+    // ignore offline errors
+  }
+  return getBalanceVisibilityControl();
 }
 
 export function useBalanceVisibilityControl(): BalanceVisibilityControl {

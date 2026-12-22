@@ -279,13 +279,24 @@ export function ChatTabView({
         const hasAcceptedRider =
           Boolean(disp?.assignedRiderId && disp.stage !== 'awaiting_store') ||
           Boolean(o.assignedRiderId && o.deliveryDispatchStatus !== 'awaiting_store');
+        const oRec = o as unknown as Record<string, unknown>;
+        const ordMeta = (oRec.meta && typeof oRec.meta === 'object' ? oRec.meta : {}) as Record<string, unknown>;
+        const hbMeta = (ordMeta.homeBooking && typeof ordMeta.homeBooking === 'object' ? ordMeta.homeBooking : {}) as Record<string, unknown>;
+        const spaMeta = (ordMeta.spaBooking && typeof ordMeta.spaBooking === 'object' ? ordMeta.spaBooking : {}) as Record<string, unknown>;
+        const partnerPhotoRaw =
+          oRec.partnerPhoto ||
+          oRec.therapistPhoto ||
+          hbMeta.partnerPhoto ||
+          spaMeta.specialistPhoto;
         return {
           orderId: o.id,
           serviceId: o.rawServiceId || o.serviceId,
           customerName: o.customerName || customerName,
           customerPhone: o.customerPhone,
+          customerPhoto: o.customerPhoto || session.customer?.photoUrl || undefined,
           partnerId: o.partnerId,
           partnerName: o.partnerName,
+          partnerPhoto: typeof partnerPhotoRaw === 'string' && partnerPhotoRaw.trim() ? partnerPhotoRaw.trim() : undefined,
           riderId: hasAcceptedRider ? (disp?.assignedRiderId || o.assignedRiderId) : undefined,
           riderName: hasAcceptedRider ? (disp?.assignedRiderName || o.assignedRiderName) : undefined,
           riderMobile: hasAcceptedRider ? (disp?.assignedRiderMobile || o.assignedRiderMobile) : undefined,
@@ -298,8 +309,7 @@ export function ChatTabView({
   );
 
   return (
-    <div className="space-y-4">
-      <CompanyWhatsAppBadge variant="light" audience="Customer" />
+    <div className="space-y-3">
       <OrderGroupChatView
         viewerRole="customer"
         viewerId={session.customer?.id}
@@ -309,8 +319,8 @@ export function ChatTabView({
         initialOrderId={initialOrderId}
         fallbackRooms={customerFallbackRooms}
         onToast={onToast}
-        emptyTitle="No Order Group Chats Yet"
-        emptySubtitle="Place any Mart, Eats, Marketplace or Service order to chat together with Partner & Delivery Boy in one WhatsApp-style Group."
+        emptyTitle="No Messages Yet"
+        emptySubtitle="Place an order or book a ride to chat directly with your partner."
       />
     </div>
   );
@@ -1305,12 +1315,7 @@ export function OrdersTabView({
                       : 'bg-emerald-50 border-emerald-200 text-emerald-900'
                 }`}
               >
-                <span>
-                  {item.statusInfo.subLabel}
-                  {item.deliveryOtp && item.statusInfo.isAccepted && !item.statusInfo.isCompleted
-                    ? ` · OTP: ${item.deliveryOtp}`
-                    : ''}
-                </span>
+                <span>{item.statusInfo.subLabel}</span>
                   {item.statusInfo.isPending && (
                   <button
                     type="button"
@@ -1327,6 +1332,7 @@ export function OrdersTabView({
                   <>
                     <LiveOrderTrackingBar
                       compact
+                      serviceId={finRec?.rawServiceId || finRec?.serviceId || item.serviceId}
                       stageIndex={
                         typeof finRec?.flowStageIndex === 'number'
                           ? finRec.flowStageIndex
@@ -1449,7 +1455,7 @@ export function OrdersTabView({
           >
             <div className="px-4 py-3 bg-[#1E293B] text-white flex items-center justify-between gap-2 shrink-0">
               <span className="text-xs font-extrabold uppercase tracking-wide">
-                Order #{groupChatOrderId} · 3-Way Group Chat
+                Order #{groupChatOrderId} · Chat
               </span>
               <button
                 type="button"
@@ -1739,160 +1745,19 @@ export function WalletTabView({
           </div>
         </div>
 
-        {/* ID / CNIC Document Verification & Re-upload */}
-        {customerId && (
-          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2.5 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="font-extrabold text-slate-900">
-                ID / CNIC Verification Documents
-              </div>
-              {autoVerifyDocsEnabled && (
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-extrabold uppercase">
-                  Auto Verify ON
-                </span>
-              )}
+        {customerId && (custServerNotifs.length > 0 || custLocalNotifs.length > 0) && (
+          <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5 space-y-1 text-xs">
+            <div className="text-[10px] font-extrabold uppercase text-slate-500">
+              Account &amp; WhatsApp Alerts
             </div>
-            {matchedCustomerAccount?.rejectReason && (
-              <div className="rounded-lg bg-rose-50 border border-rose-300 p-2 text-rose-800 font-semibold">
-                Rejected Reason: {matchedCustomerAccount.rejectReason}
-              </div>
-            )}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <input
-                type="text"
-                value={custDocNumber}
-                onChange={(e) => setCustDocNumber(e.target.value)}
-                placeholder="ID / CNIC Number"
-                className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900"
-              />
-              <input
-                type="date"
-                value={custDocExpiry}
-                onChange={(e) => setCustDocExpiry(e.target.value)}
-                className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <label className="min-h-[40px] rounded-lg border border-dashed border-slate-300 bg-white px-2.5 py-1.5 flex items-center justify-center gap-1 font-bold text-slate-800 cursor-pointer">
-                <span className="material-symbols-outlined text-[15px]">badge</span>
-                <span>{custFrontDoc?.url ? 'ID Front Ready ✓' : 'Upload ID Front'}</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    e.currentTarget.value = '';
-                    void handleCustWalletIdUpload('front', f);
-                  }}
-                />
-              </label>
-              <label className="min-h-[40px] rounded-lg border border-dashed border-slate-300 bg-white px-2.5 py-1.5 flex items-center justify-center gap-1 font-bold text-slate-800 cursor-pointer">
-                <span className="material-symbols-outlined text-[15px]">credit_card</span>
-                <span>{custBackDoc?.url ? 'ID Back Ready ✓' : 'Upload ID Back'}</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    e.currentTarget.value = '';
-                    void handleCustWalletIdUpload('back', f);
-                  }}
-                />
-              </label>
-            </div>
-            <button
-              type="button"
-              disabled={custDocBusy}
-              onClick={async () => {
-                if (!custFrontDoc?.url && !custBackDoc?.url) {
-                  onToast('Please upload ID / CNIC photo first.');
-                  return;
-                }
-                setCustDocBusy(true);
-                try {
-                  const docsPatch = {
-                    ...(custDocNumber.trim() ? { idNumber: custDocNumber.trim() } : {}),
-                    ...(custDocExpiry.trim() ? { idExpiryDate: custDocExpiry.trim() } : {}),
-                    ...(custFrontDoc ? { idFrontPhoto: custFrontDoc } : {}),
-                    ...(custBackDoc ? { idBackPhoto: custBackDoc } : {}),
-                  };
-                  updateCustomerAccountFromAdmin(customerId, {
-                    ...(autoVerifyDocsEnabled ? {} : { approvalStatus: 'pending' }),
-                    ...docsPatch,
-                  });
-                  await syncCustomerAccountToServer({
-                    id: customerId,
-                    name: customerName,
-                    mobile: customerMobile,
-                    email: authSession.customer?.email,
-                    countryCode: selectedCountry.code,
-                    ...docsPatch,
-                  });
-                  if (autoVerifyDocsEnabled) {
-                    const autoRes = await runAutoVerifyDocumentsOnServer({
-                      role: 'customer',
-                      userId: customerId,
-                      name: customerName,
-                      mobile: customerMobile,
-                      countryCode: selectedCountry.code,
-                      customerDocs: docsPatch,
-                      documents: [
-                        {
-                          docKey: 'id_front',
-                          docType: 'ID / CNIC Front',
-                          required: true,
-                          expiryDate: custDocExpiry.trim() || undefined,
-                          documentNumber: custDocNumber.trim() || undefined,
-                          asset: custFrontDoc || undefined,
-                        },
-                        {
-                          docKey: 'id_back',
-                          docType: 'ID / CNIC Back',
-                          required: true,
-                          expiryDate: custDocExpiry.trim() || undefined,
-                          documentNumber: custDocNumber.trim() || undefined,
-                          asset: custBackDoc || undefined,
-                        },
-                      ],
-                    });
-                    if (autoRes.decision === 'auto_verified') {
-                      onToast('ID / CNIC Auto Verified!');
-                    } else if (autoRes.decision === 'rejected') {
-                      onToast(autoRes.rejectReason || 'Document rejected.');
-                    }
-                  } else {
-                    onToast('Documents saved for Admin review.');
-                  }
-                  setCustTick((t) => t + 1);
-                } finally {
-                  setCustDocBusy(false);
-                }
-              }}
-              className="w-full min-h-[38px] rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-extrabold cursor-pointer"
-            >
-              {custDocBusy
-                ? 'Checking...'
-                : autoVerifyDocsEnabled
-                  ? 'Upload & Auto Verify ID / CNIC'
-                  : 'Save ID / CNIC Documents'}
-            </button>
-            {(custServerNotifs.length > 0 || custLocalNotifs.length > 0) && (
-              <div className="rounded-lg bg-white border border-slate-200 p-2 space-y-1">
-                <div className="text-[10px] font-extrabold uppercase text-slate-500">
-                  Account &amp; WhatsApp Alerts
+            {(custServerNotifs.length > 0 ? custServerNotifs : custLocalNotifs)
+              .slice(0, 3)
+              .map((n) => (
+                <div key={n.id} className="text-[11px] text-slate-800">
+                  <span className="font-bold">{n.title}: </span>
+                  <span>{n.message}</span>
                 </div>
-                {(custServerNotifs.length > 0 ? custServerNotifs : custLocalNotifs)
-                  .slice(0, 3)
-                  .map((n) => (
-                    <div key={n.id} className="text-[11px] text-slate-800">
-                      <span className="font-bold">{n.title}: </span>
-                      <span>{n.message}</span>
-                    </div>
-                  ))}
-              </div>
-            )}
+              ))}
           </div>
         )}
       </section>

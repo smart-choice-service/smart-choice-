@@ -5,6 +5,7 @@ export type SpaBookingStatus =
   | 'confirmed'
   | 'specialist-assigned'
   | 'en-route'
+  | 'arrived'
   | 'in-session'
   | 'completed'
   | 'cancelled';
@@ -23,6 +24,7 @@ export interface SpaTreatment {
   imageUrl: string;
   inclusions: string[];
   popular?: boolean;
+  partnerId?: string;
   partnerName?: string;
   createdAt?: string;
   featuredUntil?: string;

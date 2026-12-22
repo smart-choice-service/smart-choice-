@@ -1,5 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useGlobalCurrency } from '../../context/CurrencyContext';
+import { getPartnerAccounts } from '../../utils/authStorage';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import {
   ALL_COMMISSION_SERVICE_KEYS,
   AppServiceId,
@@ -24,6 +30,7 @@ import {
   toggleOrderComplaint,
   useServiceFinance,
 } from '../../utils/serviceFinanceStore';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 import {
   LiveOrderTrackingBar,
   resolvePaymentBadgeClass,
@@ -37,6 +44,7 @@ import {
   PayoutProgressAndHistoryBlock,
 } from './AdminPayoutPartialControls';
 import { AdminPaginationBar } from './AdminPaginationBar';
+import { matchesAdminDateFilter, useAdminDateFilter } from '../../utils/adminDateFilter';
 
 interface AdminCommissionDashboardProps {
   onNotify: (msg: string) => void;
@@ -60,7 +68,12 @@ export function AdminCommissionDashboard({
 }: AdminCommissionDashboardProps) {
   const { formatPrice, selectedCountry } = useGlobalCurrency();
   const finance = useServiceFinance();
-  const stats = getCommissionDashboardStats(finance);
+  const { dateRange } = useAdminDateFilter();
+  const dateFilteredOrders = useMemo(
+    () => (dateRange.active ? finance.orders.filter((o) => matchesAdminDateFilter(o, dateRange)) : finance.orders),
+    [finance.orders, dateRange]
+  );
+  const stats = getCommissionDashboardStats(finance, dateFilteredOrders);
 
   const [serviceFilter, setServiceFilter] = useState<CommissionServiceKey | 'all'>('all');
   const [editUdhaarKey, setEditUdhaarKey] = useState<string | null>(null);
@@ -77,7 +90,7 @@ export function AdminCommissionDashboard({
     setPartnersPage(1);
     setHeldPage(1);
     setOrdersPage(1);
-  }, [serviceFilter]);
+  }, [serviceFilter, dateRange.fromDate, dateRange.toDate, dateRange.mode]);
 
   const matchesCommissionFilter = (
     ord: (typeof finance.orders)[number],
@@ -93,7 +106,7 @@ export function AdminCommissionDashboard({
     return ord.serviceId === filter;
   };
 
-  const filteredOrders = finance.orders.filter((o) => matchesCommissionFilter(o, serviceFilter));
+  const filteredOrders = dateFilteredOrders.filter((o) => matchesCommissionFilter(o, serviceFilter));
 
   const filteredPartners =
     serviceFilter === 'all'
@@ -104,21 +117,73 @@ export function AdminCommissionDashboard({
           ? stats.udhaarList.filter((u) => u.serviceId === 'eats')
           : stats.udhaarList.filter((u) => u.serviceId === serviceFilter);
 
+  const partnerCountryById = useMemo(() => {
+    const map = new Map<string, string>();
+    getPartnerAccounts().forEach((pt) => {
+      if (pt.id && pt.countryCode) {
+        map.set(pt.id, pt.countryCode);
+      }
+    });
+    finance.orders.forEach((o) => {
+      if (o.partnerId && o.countryCode && !map.has(o.partnerId)) {
+        map.set(o.partnerId, o.countryCode);
+      }
+    });
+    return map;
+  }, [finance.orders]);
+
+  const resolveOrderMeta = (ord: (typeof finance.orders)[number]) =>
+    resolveCountryMeta({
+      countryCode: ord.countryCode,
+      country: ord.orderCountry,
+      phone: ord.customerPhone,
+      city: ord.orderCity || ord.customerAddress,
+    });
+
+  const resolvePartnerAcctMeta = (acct: (typeof filteredPartners)[number]) => {
+    const matchedOrder = finance.orders.find((o) => o.partnerId === acct.partnerId);
+    return resolveCountryMeta({
+      countryCode: partnerCountryById.get(acct.partnerId) || matchedOrder?.countryCode,
+      city: matchedOrder?.orderCity,
+      fallback: selectedCountry.code === 'ALL' ? 'AE' : selectedCountry.code,
+    });
+  };
+
+  const formatOrderBuckets = (
+    orders: typeof finance.orders,
+    getVal: (o: (typeof finance.orders)[number]) => number
+  ) => {
+    const buckets = new Map<string, number>();
+    for (const o of orders) {
+      const val = Number(getVal(o) || 0);
+      if (val === 0) continue;
+      const meta = resolveOrderMeta(o);
+      buckets.set(meta.currency, (buckets.get(meta.currency) || 0) + val);
+    }
+    if (buckets.size === 0) return formatPrice(0);
+    return Array.from(buckets.entries())
+      .map(([cur, amt]) => formatAmountForCountry(amt, cur))
+      .join(' · ');
+  };
+
   const activeModalOrder = partialPayOrderId
     ? finance.orders.find((o) => o.id === partialPayOrderId) ?? null
     : null;
   const activeModalTarget: PartialPayModalTarget | null = (() => {
     if (!activeModalOrder) return null;
+    const ordMeta = resolveOrderMeta(activeModalOrder);
     const prog = getOrderPayoutProgress(activeModalOrder);
     return {
       title: `Edit & Partial Pay — Order #${activeModalOrder.id}`,
-      subtitle: `${SERVICE_SHORT_LABEL[activeModalOrder.serviceId]} · ${activeModalOrder.partnerName} · Order Total ${formatPrice(activeModalOrder.amount)}`,
+      subtitle: `${SERVICE_SHORT_LABEL[activeModalOrder.serviceId]} · ${activeModalOrder.partnerName} · Order Total ${formatAmountForCountry(activeModalOrder.amount, ordMeta.currency)}`,
       amountLabel: 'Worker / Partner Share',
       originalAmount: prog.originalWorkerShare,
       totalAmount: prog.workerShareTotal,
       paidAmount: prog.paidAmount,
       remainingAmount: prog.remainingAmount,
       history: prog.history,
+      countryCode: ordMeta.code,
+      currencyCode: ordMeta.currency,
       onEditTotal: (nextShare) => {
         const res = adminEditFinanceOrderAmount({
           orderId: activeModalOrder.id,
@@ -126,7 +191,9 @@ export function AdminCommissionDashboard({
           note: 'Edited Worker Share in Commission Dashboard',
         });
         if (res.ok) {
-          onNotify(`Updated #${activeModalOrder.id} Worker Share to ${formatPrice(nextShare)}.`);
+          onNotify(
+            `Updated #${activeModalOrder.id} Worker Share to ${formatAmountForCountry(nextShare, ordMeta.currency)}.`
+          );
         }
       },
       onSubmitPay: (payAmount, allowExceedTotal, note) => {
@@ -139,8 +206,8 @@ export function AdminCommissionDashboard({
         if (res.ok) {
           onNotify(
             res.isFullyPaid
-              ? `#${activeModalOrder.id} Fully Paid (${formatPrice(payAmount)})!`
-              : `Paid ${formatPrice(payAmount)} on #${activeModalOrder.id} · Remaining ${formatPrice(res.remainingAmount || 0)}.`
+              ? `#${activeModalOrder.id} Fully Paid (${formatAmountForCountry(payAmount, ordMeta.currency)})!`
+              : `Paid ${formatAmountForCountry(payAmount, ordMeta.currency)} on #${activeModalOrder.id} · Remaining ${formatAmountForCountry(res.remainingAmount || 0, ordMeta.currency)}.`
           );
         }
         return res;
@@ -174,12 +241,14 @@ export function AdminCommissionDashboard({
         <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
           <div className="rounded-xl bg-orange-50 border-2 border-orange-300 p-3">
             <div className="text-[11px] font-bold uppercase text-orange-800">
-              Today&apos;s Commission
+              {dateRange.active ? 'Selected Dates Commission' : "Today's Commission"}
             </div>
             <div className="text-xl font-black text-orange-700 mt-1 tabular-nums">
-              {formatPrice(stats.todayCommission)}
+              {formatPrice(dateRange.active ? stats.allTimeCommission : stats.todayCommission)}
             </div>
-            <div className="text-[11px] font-semibold text-orange-800">Aaj ki Commission</div>
+            <div className="text-[11px] font-semibold text-orange-800">
+              {dateRange.active ? dateRange.label : 'Aaj ki Commission'}
+            </div>
           </div>
 
           <div className="rounded-xl bg-blue-50 border-2 border-blue-300 p-3">
@@ -318,20 +387,22 @@ export function AdminCommissionDashboard({
                 <div className="grid grid-cols-3 gap-2 pt-1">
                   <div className="bg-white rounded-lg border border-slate-200 p-2">
                     <span className="text-[10px] font-bold text-slate-500 block">Total</span>
-                    <strong className="text-black tabular-nums">{formatPrice(grossTotal)}</strong>
+                    <strong className="text-black tabular-nums text-[11px]">
+                      {formatOrderBuckets(matchedOrders, (o) => Number(o.amount || 0)) || formatPrice(grossTotal)}
+                    </strong>
                   </div>
                   <div className="bg-white rounded-lg border border-orange-300 p-2">
                     <span className="text-[10px] font-bold text-orange-700 block">EATS Comm.</span>
-                    <strong className="text-orange-700 tabular-nums">
-                      {formatPrice(totalEatsCommission)}
+                    <strong className="text-orange-700 tabular-nums text-[11px]">
+                      {formatOrderBuckets(matchedOrders, (o) => Number(o.eatsCommissionAmount || 0)) || formatPrice(totalEatsCommission)}
                     </strong>
                   </div>
                   <div className="bg-white rounded-lg border border-emerald-300 p-2">
                     <span className="text-[10px] font-bold text-emerald-700 block">
                       {partnerRoleLabel}
                     </span>
-                    <strong className="text-emerald-700 tabular-nums">
-                      {formatPrice(totalPartnerEarning)}
+                    <strong className="text-emerald-700 tabular-nums text-[11px]">
+                      {formatOrderBuckets(matchedOrders, (o) => Number(o.partnerEarningAmount || 0)) || formatPrice(totalPartnerEarning)}
                     </strong>
                   </div>
                 </div>
@@ -389,6 +460,7 @@ export function AdminCommissionDashboard({
             .map((acct) => {
             const hasDebt = acct.udhaarBalance > 0;
             const isEditing = editUdhaarKey === acct.partnerKey;
+            const acctMeta = resolvePartnerAcctMeta(acct);
             return (
               <div
                 key={acct.partnerKey}
@@ -404,23 +476,27 @@ export function AdminCommissionDashboard({
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-black text-sm text-black">{acct.partnerName}</span>
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-300 text-[10px] font-black text-slate-800">
+                        <CountryFlagBadge code={acctMeta.code} flag={acctMeta.flag} name={acctMeta.name} size={13} />
+                        <span>{acctMeta.code} · {acctMeta.currency}</span>
+                      </span>
                       <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-900 font-bold text-[10px] uppercase">
                         {SERVICE_SHORT_LABEL[acct.serviceId]}
                       </span>
                       {acct.isBlocked && (
                         <span className="px-2 py-0.5 rounded bg-red-600 text-white font-black text-[10px] uppercase">
-                          BLOCKED (&gt;{formatPrice(UDHAAR_BLOCK_THRESHOLD)})
+                          BLOCKED (&gt;{formatAmountForCountry(UDHAAR_BLOCK_THRESHOLD, acctMeta.currency)})
                         </span>
                       )}
                     </div>
                     <div className="text-slate-600 font-semibold mt-0.5">
                       ID: {acct.partnerId} · EATS Commission Generated:{' '}
                       <strong className="text-orange-700">
-                        {formatPrice(acct.totalCommissionEarnedByEats)}
+                        {formatAmountForCountry(acct.totalCommissionEarnedByEats, acctMeta.currency)}
                       </strong>{' '}
                       · Repaid:{' '}
                       <strong className="text-emerald-700">
-                        {formatPrice(acct.totalUdhaarRepaid)}
+                        {formatAmountForCountry(acct.totalUdhaarRepaid, acctMeta.currency)}
                       </strong>
                     </div>
                   </div>
@@ -434,8 +510,8 @@ export function AdminCommissionDashboard({
                       }`}
                     >
                       {hasDebt
-                        ? `Udhaar: -${formatPrice(acct.udhaarBalance)}`
-                        : 'Udhaar Clear (0)'}
+                        ? `Udhaar: -${formatAmountForCountry(acct.udhaarBalance, acctMeta.currency)}`
+                        : `Udhaar Clear (${acctMeta.currency} 0)`}
                     </div>
 
                     {hasDebt && (
@@ -515,7 +591,7 @@ export function AdminCommissionDashboard({
                           note: `Admin set Udhaar balance to ${val}`,
                         });
                         setEditUdhaarKey(null);
-                        onNotify(`Updated ${acct.partnerName} Udhaar to ${formatPrice(val)}.`);
+                        onNotify(`Updated ${acct.partnerName} Udhaar to ${formatAmountForCountry(val, acctMeta.currency)}.`);
                       }}
                     >
                       Save Udhaar
@@ -542,6 +618,7 @@ export function AdminCommissionDashboard({
               )
               .map((ord) => {
               const prog = getOrderPayoutProgress(ord);
+              const ordMeta = resolveOrderMeta(ord);
               return (
                 <div
                   key={ord.id}
@@ -549,8 +626,12 @@ export function AdminCommissionDashboard({
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
-                      <div className="font-black text-black">
-                        #{ord.id} · {SERVICE_SHORT_LABEL[ord.serviceId]} · {ord.partnerName}
+                      <div className="font-black text-black flex flex-wrap items-center gap-1.5">
+                        <span>#{ord.id} · {SERVICE_SHORT_LABEL[ord.serviceId]} · {ord.partnerName}</span>
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-amber-300 text-[10px] font-black text-slate-800">
+                          <CountryFlagBadge code={ordMeta.code} flag={ordMeta.flag} name={ordMeta.name} size={12} />
+                          <span>{ordMeta.code} · {ordMeta.currency}</span>
+                        </span>
                       </div>
                       <div className="text-slate-700 flex flex-wrap items-center gap-x-2 gap-y-1 mt-0.5">
                         <span className="inline-flex items-center gap-1">
@@ -558,6 +639,8 @@ export function AdminCommissionDashboard({
                           <InlineEditableAmount
                             value={prog.workerShareTotal}
                             valueClassName="font-black text-emerald-700"
+                            countryCode={ordMeta.code}
+                            currencyCode={ordMeta.currency}
                             onSave={(nextShare) => {
                               const res = adminEditFinanceOrderAmount({
                                 orderId: ord.id,
@@ -566,7 +649,7 @@ export function AdminCommissionDashboard({
                               });
                               if (res.ok) {
                                 onNotify(
-                                  `Updated #${ord.id} Worker Share to ${formatPrice(nextShare)}.`
+                                  `Updated #${ord.id} Worker Share to ${formatAmountForCountry(nextShare, ordMeta.currency)}.`
                                 );
                               }
                             }}
@@ -574,7 +657,9 @@ export function AdminCommissionDashboard({
                         </span>
                         <span>
                           · Remaining:{' '}
-                          <strong className="text-rose-700">{formatPrice(prog.remainingAmount)}</strong>
+                          <strong className="text-rose-700">
+                            {formatAmountForCountry(prog.remainingAmount, ordMeta.currency)}
+                          </strong>
                         </span>
                         <span>
                           · Hold Remaining: <strong>{ord.holdDaysRemaining ?? 0} Day(s)</strong>
@@ -605,8 +690,8 @@ export function AdminCommissionDashboard({
                             return false;
                           }
                           onNotify(
-                            `Released #${ord.id} to Worker Wallet (${formatPrice(res.netCredited || 0)} net${
-                              res.udhaarDeducted ? `, ${formatPrice(res.udhaarDeducted)} Udhaar auto-cut` : ''
+                            `Released #${ord.id} to Worker Wallet (${formatAmountForCountry(res.netCredited || 0, ordMeta.currency)} net${
+                              res.udhaarDeducted ? `, ${formatAmountForCountry(res.udhaarDeducted, ordMeta.currency)} Udhaar auto-cut` : ''
                             }).`
                           );
                         }}
@@ -637,6 +722,8 @@ export function AdminCommissionDashboard({
                     isFullyPaid={prog.isFullyPaid}
                     isPartiallyPaid={prog.isPartiallyPaid}
                     history={prog.history}
+                    countryCode={ordMeta.code}
+                    currencyCode={ordMeta.currency}
                     compact
                   />
                 </div>
@@ -670,6 +757,10 @@ export function AdminCommissionDashboard({
             const prog = getOrderPayoutProgress(ord);
             const payBadge = getOrderPaymentBadgeType(ord);
             const clearLabel = getOrderPaymentClearLabel(ord);
+            const ordMeta = resolveOrderMeta(ord);
+            const formattedCustomerPhone = ord.customerPhone
+              ? formatPhoneWithCountryCode(ord.customerPhone, ordMeta.code)
+              : '';
             return (
               <div
                 key={ord.id}
@@ -678,11 +769,16 @@ export function AdminCommissionDashboard({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-black text-black">#{ord.id}</span>
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-300 text-[10px] font-black text-slate-800">
+                      <CountryFlagBadge code={ordMeta.code} flag={ordMeta.flag} name={ordMeta.name} size={13} />
+                      <span>{ordMeta.code} ({ordMeta.dialCode}) · {ordMeta.currency}</span>
+                    </span>
                     <span className="px-1.5 py-0.5 rounded bg-slate-200 font-bold text-black text-[10px]">
                       {getOrderServiceDisplayLabel(ord)}
                     </span>
                     <span className="font-bold text-slate-800">
-                      {ord.customerName} → {ord.partnerName}
+                      {ord.customerName}
+                      {formattedCustomerPhone && formattedCustomerPhone !== '—' ? ` (${formattedCustomerPhone})` : ''} → {ord.partnerName}
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded-full border text-[10px] font-black uppercase ${resolvePaymentBadgeClass(
@@ -762,6 +858,7 @@ export function AdminCommissionDashboard({
                 </div>
 
                 <LiveOrderTrackingBar
+                  serviceId={ord.rawServiceId || ord.serviceId}
                   stageIndex={ord.flowStageIndex}
                   bookingStatus={ord.bookingStatus}
                   collectedPaymentType={payBadge}
@@ -782,6 +879,8 @@ export function AdminCommissionDashboard({
                     <InlineEditableAmount
                       value={ord.amount}
                       valueClassName="text-sm font-black text-black"
+                      countryCode={ordMeta.code}
+                      currencyCode={ordMeta.currency}
                       onSave={(nextAmt) => {
                         const res = adminEditFinanceOrderAmount({
                           orderId: ord.id,
@@ -789,7 +888,9 @@ export function AdminCommissionDashboard({
                           note: 'Edited Order Total in Commission Ledger',
                         });
                         if (res.ok) {
-                          onNotify(`Updated #${ord.id} Order Amount to ${formatPrice(nextAmt)}.`);
+                          onNotify(
+                            `Updated #${ord.id} Order Amount to ${formatAmountForCountry(nextAmt, ordMeta.currency)}.`
+                          );
                         }
                       }}
                     />
@@ -799,7 +900,7 @@ export function AdminCommissionDashboard({
                       Company Share ({ord.commissionPct}%)
                     </span>
                     <strong className="text-sm font-black text-orange-700 tabular-nums">
-                      {formatPrice(ord.eatsCommissionAmount)}
+                      {formatAmountForCountry(ord.eatsCommissionAmount, ordMeta.currency)}
                     </strong>
                   </div>
                   <div className="rounded-lg bg-emerald-50 border border-emerald-300 p-2">
@@ -809,6 +910,8 @@ export function AdminCommissionDashboard({
                     <InlineEditableAmount
                       value={prog.workerShareTotal}
                       valueClassName="text-sm font-black text-emerald-700"
+                      countryCode={ordMeta.code}
+                      currencyCode={ordMeta.currency}
                       onSave={(nextShare) => {
                         const res = adminEditFinanceOrderAmount({
                           orderId: ord.id,
@@ -816,7 +919,9 @@ export function AdminCommissionDashboard({
                           note: 'Edited Partner Share in Commission Ledger',
                         });
                         if (res.ok) {
-                          onNotify(`Updated #${ord.id} Partner Share to ${formatPrice(nextShare)}.`);
+                          onNotify(
+                            `Updated #${ord.id} Partner Share to ${formatAmountForCountry(nextShare, ordMeta.currency)}.`
+                          );
                         }
                       }}
                     />
@@ -830,11 +935,11 @@ export function AdminCommissionDashboard({
                         getOrderBalanceToPay(ord) > 0 ? 'text-rose-700' : 'text-emerald-700'
                       }`}
                     >
-                      {formatPrice(getOrderBalanceToPay(ord))}
+                      {formatAmountForCountry(getOrderBalanceToPay(ord), ordMeta.currency)}
                     </strong>
                     {prog.paidAmount > 0 && (
                       <span className="block text-[10px] font-bold text-emerald-700">
-                        Paid: {formatPrice(prog.paidAmount)}
+                        Paid: {formatAmountForCountry(prog.paidAmount, ordMeta.currency)}
                       </span>
                     )}
                   </div>
@@ -860,9 +965,9 @@ export function AdminCommissionDashboard({
                       }`}
                     >
                       {(ord.udhaarAddedAmount ?? 0) > 0
-                        ? `+${formatPrice(ord.udhaarAddedAmount || 0)} Udhaar`
+                        ? `+${formatAmountForCountry(ord.udhaarAddedAmount || 0, ordMeta.currency)} Udhaar`
                         : (ord.udhaarDeductedAmount ?? 0) > 0
-                          ? `-${formatPrice(ord.udhaarDeductedAmount || 0)} Udhaar Cut`
+                          ? `-${formatAmountForCountry(ord.udhaarDeductedAmount || 0, ordMeta.currency)} Udhaar Cut`
                           : 'No Dues'}
                     </strong>
                   </div>
@@ -876,6 +981,8 @@ export function AdminCommissionDashboard({
                   isFullyPaid={prog.isFullyPaid}
                   isPartiallyPaid={prog.isPartiallyPaid}
                   history={prog.history}
+                  countryCode={ordMeta.code}
+                  currencyCode={ordMeta.currency}
                   compact
                 />
 
@@ -921,7 +1028,10 @@ export function AdminCommissionDashboard({
                     </label>
                     <span className="font-bold text-emerald-700">
                       Partner Share:{' '}
-                      {formatPrice(Math.max(0, ord.amount - (Number(editOrderCommAmt) || 0)))}
+                      {formatAmountForCountry(
+                        Math.max(0, ord.amount - (Number(editOrderCommAmt) || 0)),
+                        ordMeta.currency
+                      )}
                     </span>
                     <div className="ml-auto flex items-center gap-1.5">
                       <ActionButton
@@ -938,7 +1048,7 @@ export function AdminCommissionDashboard({
                           }
                           setEditOrderId(null);
                           onNotify(
-                            `Admin adjusted #${ord.id}: EATS ${formatPrice(res.eatsCommissionAmount || 0)} | Partner ${formatPrice(res.partnerEarningAmount || 0)}`
+                            `Admin adjusted #${ord.id}: EATS ${formatAmountForCountry(res.eatsCommissionAmount || 0, ordMeta.currency)} | Partner ${formatAmountForCountry(res.partnerEarningAmount || 0, ordMeta.currency)}`
                           );
                         }}
                       >

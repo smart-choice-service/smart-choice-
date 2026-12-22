@@ -1,14 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useGlobalCurrency } from '../../context/CurrencyContext';
 import { findCountryByCode } from '../../data/countriesData';
-import { getCountryDisplayName, isSameCountry, resolveCityCoordinates } from '../../utils/countryMatching';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  getCountryDisplayName,
+  isSameCountry,
+  resolveCityCoordinates,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import { useSuperAdminPanel } from '../../utils/adminPanelStore';
 import {
   adminManualAssignDeliveryRider,
   approveRiderDepositReceipt,
   assignBatchOrdersToRider,
   autoBatchSameAreaOrders,
+  buildEmergencyTelHref,
   computeSmartRouteForRider,
+  DEFAULT_DELIVERY_SETTINGS,
   dispatchOrderToNearestDeliveryBoy,
   getAllDeliveryRidersMerged,
   getRiderDutyHistory,
@@ -18,6 +27,7 @@ import {
   markRiderCashReceivedAtOffice,
   rejectRiderDepositReceipt,
   resolveSosAlert,
+  sanitizeEmergencyPhone,
   setDeliveryRiderAdminApproval,
   toggleDeliveryRiderOnline,
   updateAccidentReportAdmin,
@@ -45,6 +55,7 @@ import { ResilientImage } from '../ResilientImage';
 import { ActionButton } from '../ui/ActionButton';
 import { AdminSectionErrorBoundary } from './AdminSectionErrorBoundary';
 import { PartnerDocumentsSection } from './PartnerDocumentsSection';
+import { resolvePartnerIdAccountInfo } from '../../utils/partnerIdAccount';
 
 export type DeliveryAdminSectionTab =
   | 'delivery-boys'
@@ -198,11 +209,42 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
     setMaxBatchDistanceKm(String(s.maxBatchDistanceKm));
   };
 
+  const [emergencyPhoneError, setEmergencyPhoneError] = useState<string>('');
+  const [emergencyPhoneSavedMsg, setEmergencyPhoneSavedMsg] = useState<string>('');
+
+  useEffect(() => {
+    const incomingSig = buildDeliverySettingsDraftSignature(deliveryStore.settings);
+    if (!settingsDirtyRef.current && incomingSig !== lastSyncedSettingsSigRef.current) {
+      lastSyncedSettingsSigRef.current = incomingSig;
+      applySettingsToDrafts(deliveryStore.settings);
+    }
+  }, [deliveryStore.settings]);
+
   const handleManualRefreshDeliverySettings = () => {
     settingsDirtyRef.current = false;
+    setEmergencyPhoneError('');
+    setEmergencyPhoneSavedMsg('');
     lastSyncedSettingsSigRef.current = buildDeliverySettingsDraftSignature(deliveryStore.settings);
     applySettingsToDrafts(deliveryStore.settings);
     onNotify('Delivery Settings refreshed.');
+  };
+
+  const handleSaveEmergencyPhoneOnly = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = sanitizeEmergencyPhone(emergencyPhone);
+    const digits = cleaned.replace(/\D/g, '');
+    if (digits.length < 5) {
+      setEmergencyPhoneSavedMsg('');
+      setEmergencyPhoneError('Please enter a valid phone number (at least 5 digits).');
+      return;
+    }
+    setEmergencyPhoneError('');
+    const updated = updateDeliveryAdminSettings({ emergencyPhone: cleaned });
+    settingsDirtyRef.current = false;
+    lastSyncedSettingsSigRef.current = buildDeliverySettingsDraftSignature(updated);
+    setEmergencyPhone(updated.emergencyPhone);
+    setEmergencyPhoneSavedMsg(`Saved: ${updated.emergencyPhone} — live for all Delivery Boys.`);
+    onNotify(`Emergency Contact Number updated to ${updated.emergencyPhone}`);
   };
 
   const [riderSearch, setRiderSearch] = useState('');
@@ -298,7 +340,14 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
       if (riderFilter === 'blocked' && !isAutoBlocked && r.approvalStatus !== 'blocked') return false;
       if (riderFilter === 'low_rated' && !isLow) return false;
       if (!q) return true;
-      return `${r.name} ${r.idNumber} ${r.mobile} ${r.city} ${r.area} ${r.vehicleType} ${r.plateNumber || ''}`
+      const riderIdAcct = resolvePartnerIdAccountInfo({
+        partnerId: r.id,
+        idAccountNumber: r.idAccountNumber,
+        idNumber: r.idNumber,
+        serviceId: 'delivery',
+        countryCode: r.countryCode || 'AE',
+      }).idAccountNumber;
+      return `${r.name} ${r.id} ${riderIdAcct} ${r.idNumber} ${r.mobile} ${r.email || ''} ${r.city} ${r.area} ${r.vehicleType} ${r.plateNumber || ''}`
         .toLowerCase()
         .includes(q);
     });
@@ -368,10 +417,15 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
       )
       .forEach((r) => {
         const due = deliveryStore.wallets[r.id]?.companyDue ?? 0;
+        const pinMeta = resolveCountryMeta({
+          countryCode: r.countryCode,
+          city: r.city,
+          phone: r.mobile,
+        });
         pins.push({
           id: r.id,
           label: `${r.name} (★${(r.averageRating ?? 5).toFixed(1)})`,
-          subtitle: `${r.vehicleType} · ${r.city} · Due: ${formatPrice(due)}`,
+          subtitle: `${r.vehicleType} · ${r.city} · Due: ${formatAmountForCountry(due, pinMeta.currency)}`,
           lat: r.lat,
           lng: r.lng,
           isOnline: true,
@@ -379,7 +433,7 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
         });
       });
     return pins;
-  }, [allRiders, pendingSosAlerts, deliveryStore.wallets, formatPrice]);
+  }, [allRiders, pendingSosAlerts, deliveryStore.wallets]);
 
   const mapCenter = useMemo(() => {
     if (onlineRiderPins.length > 0) {
@@ -576,13 +630,27 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
     let totalCollected = 0;
     let totalReceived = 0;
     let blockedCount = 0;
+    const dueByCurrency = new Map<string, number>();
+    const collectedByCurrency = new Map<string, number>();
+    const receivedByCurrency = new Map<string, number>();
 
     for (const rider of allRiders) {
       const w = deliveryStore.wallets[rider.id];
       if (!w) continue;
-      totalDue += Number(w.companyDue || 0);
-      totalCollected += Number(w.totalCashCollected || 0);
-      totalReceived += Number(w.totalPaidToCompany || 0) + Number(w.totalAdjustedFromCard || 0);
+      const rCurrency = resolveCountryMeta({
+        countryCode: rider.countryCode,
+        city: rider.city,
+        phone: rider.mobile,
+      }).currency;
+      const d = Number(w.companyDue || 0);
+      const c = Number(w.totalCashCollected || 0);
+      const rec = Number(w.totalPaidToCompany || 0) + Number(w.totalAdjustedFromCard || 0);
+      totalDue += d;
+      totalCollected += c;
+      totalReceived += rec;
+      if (d > 0) dueByCurrency.set(rCurrency, (dueByCurrency.get(rCurrency) ?? 0) + d);
+      if (c > 0) collectedByCurrency.set(rCurrency, (collectedByCurrency.get(rCurrency) ?? 0) + c);
+      if (rec > 0) receivedByCurrency.set(rCurrency, (receivedByCurrency.get(rCurrency) ?? 0) + rec);
       if (
         rider.isAutoBlocked ||
         w.isBlocked ||
@@ -592,15 +660,28 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
       }
     }
 
+    const formatBuckets = (buckets: Map<string, number>, fallbackVal: number) => {
+      const entries = Array.from(buckets.entries());
+      if (entries.length === 0) {
+        return effectiveCountryFilter !== 'ALL'
+          ? formatAmountForCountry(fallbackVal, resolveCountryMeta({ countryCode: effectiveCountryFilter }).currency)
+          : formatPrice(fallbackVal);
+      }
+      return entries.map(([cur, amt]) => formatAmountForCountry(amt, cur)).join(' · ');
+    };
+
     return {
       receipts,
       pendingReceiptsCount: pendingReceipts.length,
       totalDue,
       totalCollected,
       totalReceived,
+      dueSummary: formatBuckets(dueByCurrency, totalDue),
+      collectedSummary: formatBuckets(collectedByCurrency, totalCollected),
+      receivedSummary: formatBuckets(receivedByCurrency, totalReceived),
       blockedCount,
     };
-  }, [allRiders, deliveryStore.depositReceipts, deliveryStore.wallets, deliveryStore.settings.cashLimit, effectiveCountryFilter]);
+  }, [allRiders, deliveryStore.depositReceipts, deliveryStore.wallets, deliveryStore.settings.cashLimit, effectiveCountryFilter, formatPrice]);
 
   const filteredReceipts = useMemo(() => {
     return cashMetrics.receipts.filter(
@@ -618,6 +699,11 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
 
   const handleSaveDeliverySettings = (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanedEmergency = sanitizeEmergencyPhone(emergencyPhone);
+    const resolvedEmergency =
+      cleanedEmergency.replace(/\D/g, '').length >= 5
+        ? cleanedEmergency
+        : deliveryStore.settings.emergencyPhone || DEFAULT_DELIVERY_SETTINGS.emergencyPhone;
     const updated = updateDeliveryAdminSettings({
       baseFare: Number(baseFare) || 0,
       perKmRate: Number(perKmRate) || 0,
@@ -626,7 +712,7 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
       commissionType,
       commissionValue: Number(commissionValue) || 0,
       cashLimit: Number(cashLimit) || 0,
-      emergencyPhone: emergencyPhone.trim() || '+971 800 76278',
+      emergencyPhone: resolvedEmergency,
       geofenceRadiusMeters: Number(geofenceRadiusMeters) || 20000,
       rejectOrderFine: Number(rejectOrderFine) || 0,
       cancelAcceptedOrderFine: Number(cancelAcceptedOrderFine) || 0,
@@ -1263,13 +1349,16 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                 </div>
                 <div>
                   <label className="block text-[10px] font-bold text-slate-700 mb-1">
-                    Admin SOS Phone
+                    Emergency Contact Number
                   </label>
                   <input
-                    type="text"
+                    type="tel"
+                    placeholder="+971 50 999 0000"
                     value={emergencyPhone}
                     onChange={(e) => {
                       settingsDirtyRef.current = true;
+                      setEmergencyPhoneError('');
+                      setEmergencyPhoneSavedMsg('');
                       setEmergencyPhone(e.target.value);
                     }}
                     className="w-full rounded-lg border border-rose-300 px-2.5 py-1.5 text-xs font-extrabold bg-white"
@@ -1548,6 +1637,14 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                     (deliveryStore.settings.cashLimit > 0 &&
                       due >= deliveryStore.settings.cashLimit);
 
+                  const rMeta = resolveCountryMeta({
+                    countryCode: rider.countryCode,
+                    city: rider.city,
+                    area: rider.area,
+                    mobile: rider.mobile,
+                  });
+                  const formattedRiderPhone = formatPhoneWithCountryCode(rider.mobile, rMeta.code);
+
                   return (
                     <div
                       key={rider.id}
@@ -1571,12 +1668,15 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                               <span className="text-sm font-extrabold text-slate-950 truncate">
                                 {rider.name}
                               </span>
-                              <CountryFlagBadge
-                                code={rider.countryCode}
-                                flag={findCountryByCode(rider.countryCode)?.flag || '🌐'}
-                                name={getCountryDisplayName(rider.countryCode)}
-                                size={18}
-                              />
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-black text-slate-800 shrink-0">
+                                <CountryFlagBadge
+                                  code={rMeta.code}
+                                  flag={rMeta.flag}
+                                  name={rMeta.name}
+                                  size={14}
+                                />
+                                <span>{rMeta.code} ({rMeta.dialCode}) · {rMeta.currency}</span>
+                              </span>
                               <span
                                 className={`px-1.5 py-0.5 rounded text-[10px] font-black ${
                                   isLowRated
@@ -1592,11 +1692,24 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                                 </span>
                               )}
                             </div>
-                            <div className="text-[11px] font-semibold text-slate-600 truncate">
-                              ID: {rider.idNumber || rider.id} · {rider.mobile}
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-900 text-amber-300 font-mono text-[10px] font-black">
+                                {
+                                  resolvePartnerIdAccountInfo({
+                                    partnerId: rider.id,
+                                    idAccountNumber: rider.idAccountNumber,
+                                    idNumber: rider.idNumber,
+                                    serviceId: 'delivery',
+                                    countryCode: rMeta.code,
+                                  }).idAccountNumber
+                                }
+                              </span>
+                              <span>Partner ID: <span className="font-mono">{rider.id}</span></span>
+                              <span>· ID Card: <span className="font-mono">{rider.idNumber || '—'}</span></span>
+                              <span>· <span className="font-mono">{formattedRiderPhone}</span></span>
                             </div>
                             <div className="text-[11px] font-semibold text-slate-500 truncate">
-                              {rider.city}
+                              {rMeta.name} · {rider.city}
                               {rider.area ? `, ${rider.area}` : ''} · {rider.vehicleType}
                               {rider.plateNumber ? ` (${rider.plateNumber})` : ''}
                             </div>
@@ -1639,23 +1752,25 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                         <div>
                           <div className="text-slate-500 font-semibold">Cash in Hand</div>
                           <div className="font-black text-slate-900">
-                            {formatPrice(wallet?.cashInHand ?? 0)}
+                            {formatAmountForCountry(wallet?.cashInHand ?? 0, rMeta.currency)}
                           </div>
                         </div>
                         <div>
                           <div className="text-slate-500 font-semibold">Earning</div>
-                          <div className="font-black text-emerald-700">{formatPrice(earning)}</div>
+                          <div className="font-black text-emerald-700">
+                            {formatAmountForCountry(earning, rMeta.currency)}
+                          </div>
                         </div>
                         <div>
                           <div className="text-slate-500 font-semibold">Bonus</div>
                           <div className="font-black text-amber-700">
-                            {formatPrice(wallet?.totalBonus ?? 0)}
+                            {formatAmountForCountry(wallet?.totalBonus ?? 0, rMeta.currency)}
                           </div>
                         </div>
                         <div>
                           <div className="text-slate-500 font-semibold">Due</div>
                           <div className={`font-black ${due > 0 ? 'text-rose-600' : 'text-slate-800'}`}>
-                            {formatPrice(due)}
+                            {formatAmountForCountry(due, rMeta.currency)}
                           </div>
                         </div>
                       </div>
@@ -1965,6 +2080,11 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                     .map((ord) => {
                       const chosenRiderId =
                         manualAssignRiderMap[ord.id] || eligibleBatchRiders[0]?.id || '';
+                      const oMeta = resolveCountryMeta({
+                        countryCode: ord.countryCode,
+                        phone: ord.customerPhone,
+                        address: ord.customerAddress,
+                      });
                       return (
                         <div
                           key={`pend-adm-${ord.id}`}
@@ -1973,6 +2093,10 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="font-mono font-black text-slate-950">#{ord.id}</span>
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-black text-slate-800">
+                                <CountryFlagBadge code={oMeta.code} flag={oMeta.flag} name={oMeta.name} size={12} />
+                                <span>{oMeta.code} · {oMeta.currency}</span>
+                              </span>
                               <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-black uppercase">
                                 {ord.sourceServiceId}
                               </span>
@@ -1988,7 +2112,7 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                               {ord.storeName} → {ord.customerName} ({ord.customerAddress})
                             </div>
                             <div className="text-[11px] text-slate-600">
-                              Total: <strong>{formatPrice(ord.amount)}</strong> · {ord.distanceKm} KM · {ord.paymentMethod}
+                              Total: <strong>{formatAmountForCountry(ord.amount, oMeta.currency)}</strong> · {ord.distanceKm} KM · {ord.paymentMethod}
                             </div>
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -2064,6 +2188,11 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                       const canSelectBatch =
                         ord.dispatchStage !== 'delivered' && ord.dispatchStage !== 'cancelled';
                       const isChecked = selectedBatchOrderIds.includes(ord.id);
+                      const oMeta = resolveCountryMeta({
+                        countryCode: ord.countryCode,
+                        phone: ord.customerPhone,
+                        address: ord.customerAddress,
+                      });
                       return (
                         <tr key={ord.id} className="hover:bg-slate-50">
                           <td className="py-2.5 pr-2">
@@ -2088,7 +2217,13 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                             )}
                           </td>
                           <td className="py-2.5 pr-3">
-                            <div className="font-extrabold text-slate-950">#{ord.id}</div>
+                            <div className="font-extrabold text-slate-950 flex items-center gap-1.5">
+                              <span>#{ord.id}</span>
+                              <span className="inline-flex items-center gap-1 px-1 py-0.5 rounded bg-slate-100 border border-slate-200 text-[9.5px] font-black text-slate-800">
+                                <CountryFlagBadge code={oMeta.code} flag={oMeta.flag} name={oMeta.name} size={11} />
+                                <span>{oMeta.code} · {oMeta.currency}</span>
+                              </span>
+                            </div>
                             <div className="flex flex-wrap items-center gap-1 mt-0.5">
                               <span
                                 className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-black uppercase ${
@@ -2117,10 +2252,10 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                           </td>
                           <td className="py-2.5 pr-3 whitespace-nowrap">
                             <div className="font-extrabold text-slate-950">
-                              {formatPrice(ord.amount)}
+                              {formatAmountForCountry(ord.amount, oMeta.currency)}
                             </div>
                             <div className="text-[11px] text-slate-500">
-                              Delivery: {formatPrice(ord.deliveryCharge)} ({ord.distanceKm} km)
+                              Delivery: {formatAmountForCountry(ord.deliveryCharge, oMeta.currency)} ({ord.distanceKm} km)
                             </div>
                           </td>
                           <td className="py-2.5 pr-3 whitespace-nowrap">
@@ -2244,24 +2379,24 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
               <div className="text-[11px] font-extrabold uppercase text-rose-800">
                 Total Due from All Riders
               </div>
-              <div className="text-2xl font-black text-rose-700 mt-1">
-                {formatPrice(cashMetrics.totalDue)}
+              <div className="text-lg sm:text-xl font-black text-rose-700 mt-1">
+                {cashMetrics.dueSummary}
               </div>
             </div>
             <div className="rounded-2xl bg-white border border-slate-200 p-4">
               <div className="text-[11px] font-extrabold uppercase text-slate-600">
                 Total Cash Collected
               </div>
-              <div className="text-2xl font-black text-slate-950 mt-1">
-                {formatPrice(cashMetrics.totalCollected)}
+              <div className="text-lg sm:text-xl font-black text-slate-950 mt-1">
+                {cashMetrics.collectedSummary}
               </div>
             </div>
             <div className="rounded-2xl bg-emerald-50 border border-emerald-300 p-4">
               <div className="text-[11px] font-extrabold uppercase text-emerald-800">
                 Total Received by Company
               </div>
-              <div className="text-2xl font-black text-emerald-800 mt-1">
-                {formatPrice(cashMetrics.totalReceived)}
+              <div className="text-lg sm:text-xl font-black text-emerald-800 mt-1">
+                {cashMetrics.receivedSummary}
               </div>
             </div>
           </div>
@@ -2307,7 +2442,14 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                     (receiptsPage - 1) * RECEIPTS_PAGE_SIZE,
                     receiptsPage * RECEIPTS_PAGE_SIZE
                   )
-                  .map((rec) => (
+                  .map((rec) => {
+                  const recRider = allRiders.find((r) => r.id === rec.riderId);
+                  const recMeta = resolveCountryMeta({
+                    countryCode: recRider?.countryCode,
+                    city: recRider?.city,
+                    mobile: recRider?.mobile,
+                  });
+                  return (
                   <div
                     key={rec.id}
                     className={`rounded-xl border p-3.5 flex gap-3 ${
@@ -2321,8 +2463,8 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                       onClick={() =>
                         setLightboxReceipt({
                           photoUrl: rec.receiptPhotoUrl,
-                          title: `${rec.riderName} — ${formatPrice(rec.amount)}`,
-                          subtitle: `${rec.paymentMethod} · ${rec.bankAccountLabel || 'Company Account'} · ${rec.createdAt}`,
+                          title: `${rec.riderName} — ${formatAmountForCountry(rec.amount, recMeta.currency)}`,
+                          subtitle: `${recMeta.code} (${recMeta.currency}) · ${rec.paymentMethod} · ${rec.bankAccountLabel || 'Company Account'} · ${rec.createdAt}`,
                         })
                       }
                       className="w-20 h-20 rounded-xl overflow-hidden border border-slate-300 shrink-0 cursor-pointer bg-white"
@@ -2337,9 +2479,15 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
 
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-extrabold text-slate-950 truncate">
-                          {rec.riderName}
-                        </span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-extrabold text-slate-950 truncate">
+                            {rec.riderName}
+                          </span>
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-black text-slate-800 shrink-0">
+                            <CountryFlagBadge code={recMeta.code} flag={recMeta.flag} name={recMeta.name} size={11} />
+                            <span>{recMeta.code} · {recMeta.currency}</span>
+                          </span>
+                        </div>
                         <span
                           className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
                             rec.status === 'Pending'
@@ -2353,7 +2501,7 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                         </span>
                       </div>
                       <div className="text-sm font-black text-emerald-700">
-                        {formatPrice(rec.amount)}{' '}
+                        {formatAmountForCountry(rec.amount, recMeta.currency)}{' '}
                         <span className="text-[11px] font-bold text-slate-600">
                           · {rec.paymentMethod}
                         </span>
@@ -2375,7 +2523,7 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                                 return;
                               }
                               onNotify(
-                                `Approved ${formatPrice(rec.amount)} receipt for ${rec.riderName} — Due updated`
+                                `Approved ${formatAmountForCountry(rec.amount, recMeta.currency)} receipt for ${rec.riderName} — Due updated`
                               );
                             }}
                             className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold cursor-pointer"
@@ -2396,7 +2544,8 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
               {filteredReceipts.length > RECEIPTS_PAGE_SIZE && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
@@ -2472,6 +2621,13 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                       Boolean(w?.isBlocked) ||
                       (deliveryStore.settings.cashLimit > 0 &&
                         due >= deliveryStore.settings.cashLimit);
+                    const rMeta = resolveCountryMeta({
+                      countryCode: rider.countryCode,
+                      city: rider.city,
+                      area: rider.area,
+                      mobile: rider.mobile,
+                    });
+                    const formattedPhone = formatPhoneWithCountryCode(rider.mobile, rMeta.code);
 
                     return (
                       <tr key={rider.id} className="hover:bg-slate-50">
@@ -2483,28 +2639,34 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                               className="w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0"
                             />
                             <div>
-                              <div className="font-extrabold text-slate-950">{rider.name}</div>
+                              <div className="font-extrabold text-slate-950 flex items-center gap-1.5">
+                                <span>{rider.name}</span>
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-black text-slate-800">
+                                  <CountryFlagBadge code={rMeta.code} flag={rMeta.flag} name={rMeta.name} size={12} />
+                                  <span>{rMeta.code} · {rMeta.currency}</span>
+                                </span>
+                              </div>
                               <div className="text-[11px] text-slate-500">
-                                ID: {rider.idNumber || rider.id} · {rider.mobile}
+                                ID: {rider.idNumber || rider.id} · <span className="font-mono">{formattedPhone}</span>
                               </div>
                             </div>
                           </div>
                         </td>
                         <td className="py-2.5 pr-3 font-bold text-slate-900">
-                          {formatPrice(collected)}
+                          {formatAmountForCountry(collected, rMeta.currency)}
                         </td>
                         <td className="py-2.5 pr-3 font-bold text-emerald-700">
-                          {formatPrice(w?.myEarning ?? 0)}
+                          {formatAmountForCountry(w?.myEarning ?? 0, rMeta.currency)}
                         </td>
                         <td className="py-2.5 pr-3 font-bold text-slate-700">
-                          {formatPrice(paidAndAdj)}
+                          {formatAmountForCountry(paidAndAdj, rMeta.currency)}
                         </td>
                         <td
                           className={`py-2.5 pr-3 font-black ${
                             due > 0 ? 'text-rose-600' : 'text-emerald-700'
                           }`}
                         >
-                          {formatPrice(due)}
+                          {formatAmountForCountry(due, rMeta.currency)}
                         </td>
                         <td className="py-2.5 pr-3">
                           <span
@@ -2533,7 +2695,7 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                                 adminName,
                               });
                               onNotify(
-                                `Cash Received (${formatPrice(res.clearedAmount)}) from ${rider.name} — Due is now 0`
+                                `Cash Received (${formatAmountForCountry(res.clearedAmount, rMeta.currency)}) from ${rider.name} — Due is now 0`
                               );
                             }}
                             className={`px-3 py-1.5 rounded-lg text-[11px] font-extrabold ${
@@ -2619,7 +2781,14 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                         (ledgerPage - 1) * LEDGER_PAGE_SIZE,
                         ledgerPage * LEDGER_PAGE_SIZE
                       )
-                      .map((entry) => (
+                      .map((entry) => {
+                        const lRider = allRiders.find((r) => r.id === entry.riderId);
+                        const lMeta = resolveCountryMeta({
+                          countryCode: lRider?.countryCode,
+                          city: lRider?.city,
+                          mobile: lRider?.mobile,
+                        });
+                        return (
                       <tr key={entry.id} className="hover:bg-slate-50">
                         <td className="py-2 pr-3 whitespace-nowrap text-slate-600">
                           {entry.createdAt}
@@ -2627,7 +2796,13 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                         <td className="py-2 pr-3 font-bold text-slate-900 whitespace-nowrap">
                           {entry.orderId ? `#${entry.orderId}` : '—'}
                         </td>
-                        <td className="py-2 pr-3 font-bold text-slate-900">{entry.riderName}</td>
+                        <td className="py-2 pr-3 font-bold text-slate-900">
+                          <span>{entry.riderName}</span>
+                          <span className="ml-1.5 inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-slate-100 border border-slate-200 text-[9.5px] font-black text-slate-700">
+                            <CountryFlagBadge code={lMeta.code} flag={lMeta.flag} name={lMeta.name} size={10} />
+                            <span>{lMeta.code}</span>
+                          </span>
+                        </td>
                         <td
                           className={`py-2 pr-3 font-extrabold whitespace-nowrap ${
                             entry.type === 'penalty_fine'
@@ -2638,7 +2813,7 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                           }`}
                         >
                           {entry.type === 'penalty_fine' ? '-' : ''}
-                          {formatPrice(entry.cashAmount || entry.riderEarning)}
+                          {formatAmountForCountry(entry.cashAmount || entry.riderEarning, lMeta.currency)}
                         </td>
                         <td
                           className={`py-2 pr-3 font-black whitespace-nowrap ${
@@ -2650,9 +2825,9 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                           }`}
                         >
                           {entry.companyDueDelta > 0
-                            ? `+${formatPrice(entry.companyDueDelta)}`
+                            ? `+${formatAmountForCountry(entry.companyDueDelta, lMeta.currency)}`
                             : entry.companyDueDelta < 0
-                              ? formatPrice(entry.companyDueDelta)
+                              ? formatAmountForCountry(entry.companyDueDelta, lMeta.currency)
                               : '0'}
                         </td>
                         <td className="py-2 pr-3 whitespace-nowrap">
@@ -2675,8 +2850,8 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                               onClick={() =>
                                 setLightboxReceipt({
                                   photoUrl: entry.receiptPhotoUrl || '',
-                                  title: `${entry.riderName} — ${formatPrice(entry.cashAmount)}`,
-                                  subtitle: `${entry.paymentMethod} · ${entry.createdAt}`,
+                                  title: `${entry.riderName} — ${formatAmountForCountry(entry.cashAmount, lMeta.currency)}`,
+                                  subtitle: `${lMeta.code} (${lMeta.currency}) · ${entry.paymentMethod} · ${entry.createdAt}`,
                                 })
                               }
                               className="w-10 h-10 rounded-lg overflow-hidden border border-slate-300 cursor-pointer"
@@ -2693,7 +2868,8 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                         </td>
                         <td className="py-2 text-slate-600 max-w-[260px] truncate">{entry.note}</td>
                       </tr>
-                    ))}
+                        );
+                      })}
                   </tbody>
                 </table>
               </div>
@@ -2740,6 +2916,77 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
       {/* SECTION C: EMERGENCY (SOS ALERTS) */}
       {section === 'delivery-emergency' && (
         <div className="space-y-4">
+          {/* Admin Emergency Contact Number Control */}
+          <form
+            onSubmit={handleSaveEmergencyPhoneOnly}
+            className="rounded-2xl bg-white border-2 border-rose-300 shadow-sm p-4 sm:p-5 space-y-3"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-[20px]">phone_in_talk</span>
+                </div>
+                <div>
+                  <h4 className="text-sm sm:text-base font-extrabold text-rose-950">
+                    Emergency Contact Number (Delivery Boy App)
+                  </h4>
+                  <p className="text-xs text-slate-600">
+                    Saved in database and updated live for all Delivery Boys. Riders can only view and tap to call this number.
+                  </p>
+                </div>
+              </div>
+              <div className="px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-xs font-extrabold text-rose-800">
+                Current: <span className="tabular-nums">{deliveryStore.settings.emergencyPhone}</span>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-end gap-2.5">
+              <div className="flex-1 min-w-0">
+                <label className="block text-[11px] font-extrabold text-slate-800 mb-1">
+                  Emergency Helpline Number (with country code)
+                </label>
+                <input
+                  type="tel"
+                  value={emergencyPhone}
+                  onChange={(e) => {
+                    settingsDirtyRef.current = true;
+                    setEmergencyPhoneError('');
+                    setEmergencyPhoneSavedMsg('');
+                    setEmergencyPhone(e.target.value);
+                  }}
+                  placeholder="+971 50 999 0000"
+                  className="w-full rounded-xl border-2 border-rose-200 focus:border-rose-500 px-3 py-2 text-sm font-black text-slate-950 bg-white outline-none tabular-nums"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0 shadow-xs"
+              >
+                <span className="material-symbols-outlined text-[16px]">save</span>
+                <span>Save Emergency Number</span>
+              </button>
+              <a
+                href={buildEmergencyTelHref(deliveryStore.settings.emergencyPhone)}
+                className="px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0"
+              >
+                <span className="material-symbols-outlined text-[16px]">call</span>
+                <span>Test Call</span>
+              </a>
+            </div>
+
+            {emergencyPhoneError && (
+              <div className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5">
+                {emergencyPhoneError}
+              </div>
+            )}
+            {emergencyPhoneSavedMsg && (
+              <div className="text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5 flex items-center gap-1.5">
+                <span className="material-symbols-outlined text-[15px]">check_circle</span>
+                <span>{emergencyPhoneSavedMsg}</span>
+              </div>
+            )}
+          </form>
+
           <div className="rounded-2xl bg-white border border-rose-200 shadow-sm p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -2749,10 +2996,7 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                 </h4>
               </div>
               <a
-                href={`tel:${(deliveryStore.settings.emergencyPhone || '+97180076278').replace(
-                  /[^+\d]/g,
-                  ''
-                )}`}
+                href={buildEmergencyTelHref(deliveryStore.settings.emergencyPhone)}
                 className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black inline-flex items-center gap-1"
               >
                 <span className="material-symbols-outlined text-[15px]">call</span>
@@ -3096,13 +3340,53 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
                   />
                 </button>
                 <div>
-                  <div className="text-sm font-black">
-                    {inspectedRider.name} · ★ {(inspectedRider.averageRating ?? 5).toFixed(1)} (
-                    {inspectedRider.ratingCount ?? 0} reviews)
+                  <div className="text-sm font-black flex items-center gap-2">
+                    <span>
+                      {inspectedRider.name} · ★ {(inspectedRider.averageRating ?? 5).toFixed(1)} (
+                      {inspectedRider.ratingCount ?? 0} reviews)
+                    </span>
+                    {(() => {
+                      const iMeta = resolveCountryMeta({
+                        countryCode: inspectedRider.countryCode,
+                        city: inspectedRider.city,
+                        mobile: inspectedRider.mobile,
+                      });
+                      return (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/15 text-[10px] font-black text-white">
+                          <CountryFlagBadge code={iMeta.code} flag={iMeta.flag} name={iMeta.name} size={12} />
+                          <span>{iMeta.code} · {iMeta.currency}</span>
+                        </span>
+                      );
+                    })()}
                   </div>
-                  <div className="text-[11px] text-slate-300">
-                    ID: {inspectedRider.idNumber || inspectedRider.id} · {inspectedRider.mobile} ·{' '}
-                    {inspectedRider.city}
+                  <div className="text-[11px] text-slate-300 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 font-mono text-[10px] font-black">
+                        ID Account:{' '}
+                        {
+                          resolvePartnerIdAccountInfo({
+                            partnerId: inspectedRider.id,
+                            idAccountNumber: inspectedRider.idAccountNumber,
+                            idNumber: inspectedRider.idNumber,
+                            serviceId: 'delivery',
+                            countryCode: inspectedRider.countryCode || 'AE',
+                          }).idAccountNumber
+                        }
+                      </span>
+                      <span className="font-mono">Partner ID: {inspectedRider.id}</span>
+                    </div>
+                    <div>
+                      ID Card: {inspectedRider.idNumber || '—'} ·{' '}
+                      {formatPhoneWithCountryCode(
+                        inspectedRider.mobile,
+                        resolveCountryMeta({
+                          countryCode: inspectedRider.countryCode,
+                          city: inspectedRider.city,
+                          mobile: inspectedRider.mobile,
+                        }).code
+                      )}{' '}
+                      · {inspectedRider.city}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -3119,36 +3403,41 @@ export const AdminSectionDeliveryBoys: React.FC<AdminSectionDeliveryBoysProps> =
               {(() => {
                 const rw = deliveryStore.wallets[inspectedRider.id];
                 const netBal = rw ? getRiderWalletTotalBalance(rw) : 0;
+                const iMeta = resolveCountryMeta({
+                  countryCode: inspectedRider.countryCode,
+                  city: inspectedRider.city,
+                  mobile: inspectedRider.mobile,
+                });
                 return (
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                     <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-2.5">
                       <div className="text-[10px] font-bold text-emerald-800">Order Earnings</div>
                       <div className="text-sm font-black text-emerald-950">
-                        +{formatPrice(rw?.myEarning ?? 0)}
+                        +{formatAmountForCountry(rw?.myEarning ?? 0, iMeta.currency)}
                       </div>
                     </div>
                     <div className="rounded-xl bg-amber-50 border border-amber-200 p-2.5">
                       <div className="text-[10px] font-bold text-amber-800">Bonus</div>
                       <div className="text-sm font-black text-amber-950">
-                        +{formatPrice(rw?.totalBonus ?? 0)}
+                        +{formatAmountForCountry(rw?.totalBonus ?? 0, iMeta.currency)}
                       </div>
                     </div>
                     <div className="rounded-xl bg-rose-50 border border-rose-200 p-2.5">
                       <div className="text-[10px] font-bold text-rose-800">Penalty / Fine</div>
                       <div className="text-sm font-black text-rose-700">
-                        -{formatPrice(rw?.totalPenalties ?? 0)}
+                        -{formatAmountForCountry(rw?.totalPenalties ?? 0, iMeta.currency)}
                       </div>
                     </div>
                     <div className="rounded-xl bg-rose-50 border border-rose-200 p-2.5">
                       <div className="text-[10px] font-bold text-rose-800">Cash Due</div>
                       <div className="text-sm font-black text-rose-700">
-                        -{formatPrice(rw?.companyDue ?? 0)}
+                        -{formatAmountForCountry(rw?.companyDue ?? 0, iMeta.currency)}
                       </div>
                     </div>
                     <div className="rounded-xl bg-slate-900 text-white p-2.5">
                       <div className="text-[10px] font-bold text-slate-300">Total Balance</div>
                       <div className="text-sm font-black text-amber-300">
-                        {formatPrice(netBal)}
+                        {formatAmountForCountry(netBal, iMeta.currency)}
                       </div>
                     </div>
                   </div>

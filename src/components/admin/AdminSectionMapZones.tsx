@@ -20,6 +20,7 @@ import {
 import {
   acceptDispatchRequest,
   createDispatchRequest,
+  DEFAULT_GLOBAL_RADIUS_KM,
   deleteServiceZone,
   haversineDistanceKm,
   LatLngPoint,
@@ -28,6 +29,8 @@ import {
   saveServiceZone,
   ServiceZone,
   toggleServiceZoneEnabled,
+  updateAllServiceRadiusKm,
+  updateGlobalServiceRadiusKm,
   updateRiderTelemetry,
   updateServiceRadiusKm,
   useZoneControl,
@@ -373,10 +376,16 @@ export function AdminSectionMapZones({
   };
 
   const handleSaveAllRadiusSettings = () => {
+    const nextMap: Partial<Record<ZoneServiceId, number>> = {};
     ZONE_SERVICE_IDS.forEach((sid) => {
-      updateServiceRadiusKm(sid, zoneState.serviceRadiusKm[sid]);
+      nextMap[sid] = zoneState.serviceRadiusKm[sid] ?? DEFAULT_GLOBAL_RADIUS_KM;
     });
-    onNotify('All 8 Services KM Radius Settings Saved ✅');
+    const resolvedMax = Math.max(
+      zoneState.maxServiceRadiusKm ?? DEFAULT_GLOBAL_RADIUS_KM,
+      ...ZONE_SERVICE_IDS.map((sid) => nextMap[sid] ?? DEFAULT_GLOBAL_RADIUS_KM)
+    );
+    updateAllServiceRadiusKm(nextMap, { maxServiceRadiusKm: resolvedMax });
+    onNotify(`All 8 Services KM Radius Settings Saved & Synced Live (${resolvedMax} KM Global Max) ✅`);
   };
 
   const handleSimulateZoneDispatch = () => {
@@ -812,17 +821,27 @@ export function AdminSectionMapZones({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-extrabold text-slate-950">
-                Service KM Radius Control — All 8 Services (Nearest Rider Match Limit)
+                Service KM Radius Control — All 8 Services (Live Cloud Setting: {zoneState.maxServiceRadiusKm ?? DEFAULT_GLOBAL_RADIUS_KM} KM)
               </h3>
               <span className="px-2 py-0.5 rounded-md bg-blue-100 border border-blue-300 text-blue-900 text-[11px] font-extrabold">
                 Total {ZONE_SERVICE_IDS.length} Services
               </span>
             </div>
             <p className="text-xs text-slate-600">
-              Defaults: EATS 99 KM · MART 50 KM · MARKETPLACE 100 KM · SMART DRIVE 50 KM · HOME SERVICE 50 KM · SPA CENTER 50 KM · TAXI SERVICE 50 KM · DELIVERY BOY 50 KM
+              Default Global Service Range: {DEFAULT_GLOBAL_RADIUS_KM} KM across all 8 services (synced live via Firestore).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                updateGlobalServiceRadiusKm(100);
+                onNotify('Global Service Range reset to 100 KM across all 8 services!');
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-300 text-blue-900 text-[11px] font-extrabold cursor-pointer"
+            >
+              Set All 100 KM
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -851,7 +870,7 @@ export function AdminSectionMapZones({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
           {ZONE_SERVICE_IDS.map((sid) => {
-            const val = zoneState.serviceRadiusKm[sid] ?? (sid === 'taxi' ? 50 : 5);
+            const val = zoneState.serviceRadiusKm[sid] ?? DEFAULT_GLOBAL_RADIUS_KM;
             const svcTitle =
               sid === 'taxi'
                 ? 'TAXI SERVICE'
@@ -880,8 +899,8 @@ export function AdminSectionMapZones({
                 <div className="flex items-center gap-1.5">
                   <input
                     type="number"
-                    min={isTaxi ? 0 : 1}
-                    max={isTaxi ? 100 : 200}
+                    min={1}
+                    max={5000}
                     value={val}
                     onChange={(e) => updateServiceRadiusKm(sid, Number(e.target.value))}
                     className="w-full bg-white border border-slate-300 rounded-lg px-2 py-1.5 font-black text-blue-700"
@@ -890,7 +909,7 @@ export function AdminSectionMapZones({
                 </div>
                 {isTaxi && (
                   <div className="flex items-center gap-1">
-                    {[0, 50, 100].map((presetKm) => (
+                    {[25, 50, 100].map((presetKm) => (
                       <button
                         key={presetKm}
                         type="button"

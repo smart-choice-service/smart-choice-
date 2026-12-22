@@ -1,13 +1,18 @@
 import { ALL_COUNTRIES, CountryItem, DEFAULT_COUNTRY } from '../../data/countriesData';
 
 export type AdminPanelTab =
+  | 'owner-live'
   | 'dashboard'
   | 'live-orders'
   | 'my-commission'
   | 'company-accounts'
+  | 'wallet-topups'
   | 'payment-proofs'
   | 'roles'
+  | 'managers'
   | 'credit-udhar'
+  | 'settlement-48h'
+  | 'partner-warning'
   | 'referral-tracking'
   | 'customer-partner-accounts'
   | 'users-partners'
@@ -15,6 +20,7 @@ export type AdminPanelTab =
   | 'users'
   | 'providers'
   | 'manage-services'
+  | 'manage-home-services'
   | 'services-hub'
   | 'km-range'
   | 'spa'
@@ -48,10 +54,14 @@ export interface NavEntry {
 }
 
 export const ALL_NAV_ITEMS: NavEntry[] = [
+  { id: 'owner-live', label: '00. Owner Live Dashboard (Firestore)', icon: 'monitoring', group: 'Core' },
   { id: 'roles', label: '01. Roles & Sub-Admin', icon: 'admin_panel_settings', group: 'Core' },
+  { id: 'managers', label: '01a. Company Managers', icon: 'manage_accounts', group: 'Core' },
   { id: 'commission-settings', label: 'Commission Settings', icon: 'percent', group: 'Core' },
   { id: 'manage-services', label: 'Add & Edit Services', icon: 'add_business', group: 'Core' },
+  { id: 'manage-home-services', label: 'Manage Home Services', icon: 'home_repair_service', group: 'Core' },
   { id: 'company-accounts', label: 'Company Bank Accounts', icon: 'account_balance', group: 'Core' },
+  { id: 'wallet-topups', label: 'Wallet Top-up Requests', icon: 'account_balance_wallet', group: 'Core' },
   { id: 'payment-proofs', label: 'Customer Payment Photos', icon: 'photo_library', group: 'Core' },
   { id: 'dashboard', label: '02. Main Dashboard', icon: 'dashboard', group: 'Core' },
   { id: 'live-orders', label: 'Live Orders (All 8)', icon: 'local_shipping', group: 'Core' },
@@ -59,6 +69,8 @@ export const ALL_NAV_ITEMS: NavEntry[] = [
   { id: 'delivery-emergency', label: 'Emergency (SOS)', icon: 'emergency', group: 'Core' },
   { id: 'delivery-accidents', label: 'Delivery > Accident Reports', icon: 'personal_injury', group: 'Core' },
   { id: 'my-commission', label: 'MY COMMISSION EARNING', icon: 'account_balance_wallet', group: 'Core' },
+  { id: 'settlement-48h', label: '48h Payment Control', icon: 'gavel', group: 'Core' },
+  { id: 'partner-warning', label: 'Partner Warning / Announcement Control', icon: 'campaign', group: 'Core' },
   { id: 'credit-udhar', label: 'Credit / Udhar (1 Month Due)', icon: 'receipt_long', group: 'Core' },
   { id: 'referral-tracking', label: 'Referrals (Send & Join)', icon: 'group_add', group: 'Core' },
   { id: 'customer-partner-accounts', label: 'Customer & Partner Accounts', icon: 'how_to_reg', group: 'Core' },
@@ -131,11 +143,22 @@ export function getTabBadgeStyle(
   counts: {
     pendingProofCount: number;
     oneMonthDueCount: number;
+    overdue48hCount?: number;
     pendingDeliveryReceiptsCount: number;
     pendingSosCount: number;
     pendingAccidentsCount: number;
   }
 ): string {
+  if (tabId === 'settlement-48h' && (counts.overdue48hCount ?? 0) > 0) {
+    return isActive
+      ? 'bg-rose-600 text-white border-rose-700 shadow-sm'
+      : 'bg-rose-100 hover:bg-rose-200 text-rose-900 border-rose-400';
+  }
+  if (tabId === 'partner-warning') {
+    return isActive
+      ? 'bg-amber-600 text-white border-amber-700 shadow-sm'
+      : 'bg-amber-50 hover:bg-amber-100 text-amber-950 border-amber-300';
+  }
   if (tabId === 'payment-proofs' && counts.pendingProofCount > 0) {
     return isActive
       ? 'bg-amber-600 text-white border-amber-700 shadow-sm'
@@ -151,7 +174,12 @@ export function getTabBadgeStyle(
       ? 'bg-orange-500 text-white border-orange-600 shadow-sm'
       : 'bg-orange-100 hover:bg-orange-200 text-orange-900 border-orange-300';
   }
-  if (tabId === 'manage-services') {
+  if (tabId === 'managers') {
+    return isActive
+      ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
+      : 'bg-indigo-100 hover:bg-indigo-200 text-indigo-950 border-indigo-300';
+  }
+  if (tabId === 'manage-services' || tabId === 'manage-home-services') {
     return isActive
       ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm'
       : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-300';
@@ -162,6 +190,11 @@ export function getTabBadgeStyle(
       : 'bg-orange-50 hover:bg-orange-100 text-orange-950 border-orange-300';
   }
   if (tabId === 'my-commission') {
+    return isActive
+      ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm'
+      : 'bg-emerald-500 hover:bg-emerald-600 text-white border-emerald-600 shadow-sm';
+  }
+  if (tabId === 'owner-live') {
     return isActive
       ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm'
       : 'bg-emerald-500 hover:bg-emerald-600 text-white border-emerald-600 shadow-sm';

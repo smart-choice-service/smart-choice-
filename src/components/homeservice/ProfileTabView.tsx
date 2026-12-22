@@ -15,6 +15,7 @@ import { recordServiceOrderToFinanceLedger } from '../../utils/serviceFinanceSto
 import { CompanyPaymentBanner } from '../CompanyPaymentBanner';
 import { CompanyWhatsAppBadge } from '../CompanyWhatsAppBadge';
 import { ReferralQrScannerPanel } from '../ReferralQrScannerPanel';
+import { WalletAddFundsModal, WalletTopUpHistoryList } from '../WalletAddFundsModal';
 import type { NewPartnerApplicationPayload } from './JoinAsProfessionalScreen';
 import type {
   BookingItem,
@@ -103,9 +104,7 @@ export function ProfileTabView({
   const [withdrawAmount, setWithdrawAmount] = useState('250');
   const [withdrawDestination, setWithdrawDestination] = useState<'bank' | 'mobile'>('bank');
   const [addFundsAmount, setAddFundsAmount] = useState('200');
-  const [addFundsSource, setAddFundsSource] = useState<'Card / Apple Pay' | 'Bank Transfer' | 'Mobile Payment'>(
-    'Card / Apple Pay',
-  );
+  const [isAddFundsModalOpen, setIsAddFundsModalOpen] = useState(false);
   const [mobilePayNumber, setMobilePayNumber] = useState(
     profile.mobilePaymentNumber || profile.phone,
   );
@@ -274,32 +273,8 @@ export function ProfileTabView({
       });
       return;
     }
-    if (isDuplicateSubmit(`add-funds-${amount}`)) return;
-
-    const nextBalance = Number((currentBalanceAed + amount).toFixed(2));
-    onUpdateProfile({
-      ...profile,
-      walletBalanceAed: nextBalance,
-    });
-    const nextHist = appendHomeServiceWalletEntry(
-      {
-        id: `WAL-${Date.now()}`,
-        title: 'Add Funds',
-        subtitle: `${addFundsSource} · Added to Smart Choice Wallet`,
-        amountAed: amount,
-        kind: 'credit',
-        category: 'add_funds',
-        timeLabel: 'Just now',
-      },
-      profile,
-      isPartner ? 'Partner' : 'Customer',
-    );
-    setWalletHistory(nextHist);
     setActiveAction('none');
-    setStatusBanner({
-      tone: 'success',
-      text: `Added ${formatMoney(amount)} to your Smart Choice Wallet via ${addFundsSource}.`,
-    });
+    setIsAddFundsModalOpen(true);
   };
 
   // Customer Payment via Mobile Payment -> NEVER increases Customer Wallet!
@@ -677,7 +652,8 @@ export function ProfileTabView({
             </button>
           </div>
           <p className="font-body text-[11px] text-[#7C2D12]">
-            Top up your own Smart Choice Wallet balance. Payments for services never add money here.
+            Select an amount below. Clicking quick amounts only selects it — balance updates only
+            after real payment verification succeeds.
           </p>
           <div className="flex flex-wrap gap-2">
             {[100, 200, 500, 1000].map((preset) => (
@@ -697,24 +673,6 @@ export function ProfileTabView({
           </div>
           <label className="flex flex-col gap-1">
             <span className="font-label text-[12px] font-semibold text-[#111827]">
-              Top-Up Source
-            </span>
-            <select
-              value={addFundsSource}
-              onChange={(e) =>
-                setAddFundsSource(
-                  e.target.value as 'Card / Apple Pay' | 'Bank Transfer' | 'Mobile Payment',
-                )
-              }
-              className="rounded-xl bg-white border border-[#FDBA74] px-3 py-2 font-body text-[13px] text-[#111827] focus:outline-none focus:border-[#EA580C]"
-            >
-              <option value="Card / Apple Pay">Card / Apple Pay</option>
-              <option value="Bank Transfer">Bank Transfer</option>
-              <option value="Mobile Payment">Mobile Payment</option>
-            </select>
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="font-label text-[12px] font-semibold text-[#111827]">
               Add Funds Amount (AED)
             </span>
             <input
@@ -731,7 +689,7 @@ export function ProfileTabView({
             type="submit"
             className="min-h-[44px] w-full rounded-xl bg-[#EA580C] hover:bg-[#C2410C] text-white font-label text-[13px] font-bold cursor-pointer transition-colors"
           >
-            Confirm Add Funds
+            Continue to Payment Method
           </button>
         </form>
       )}
@@ -1286,6 +1244,11 @@ export function ProfileTabView({
         onNotify={(msg) => setStatusBanner({ tone: 'success', text: msg })}
       />
 
+      <WalletTopUpHistoryList
+        ownerRole={isPartner ? 'partner' : 'customer'}
+        onNotify={(msg) => setStatusBanner({ tone: 'success', text: msg })}
+      />
+
       <CompanyPaymentBanner
         variant="light"
         serviceId="homeservices"
@@ -1301,6 +1264,17 @@ export function ProfileTabView({
         }
         defaultCustomerName={profile.fullName}
         defaultCustomerPhone={profile.phone}
+      />
+
+      <WalletAddFundsModal
+        isOpen={isAddFundsModalOpen}
+        onClose={() => setIsAddFundsModalOpen(false)}
+        ownerRole={isPartner ? 'partner' : 'customer'}
+        ownerId={profile.phone}
+        serviceId="homeservices"
+        serviceTitle="Home Services"
+        initialAmount={Number(addFundsAmount) > 0 ? Number(addFundsAmount) : 100}
+        onNotify={(msg) => setStatusBanner({ tone: 'success', text: msg })}
       />
     </section>
   );

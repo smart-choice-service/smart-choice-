@@ -74,6 +74,13 @@ import {
 } from './AdminPayoutPartialControls';
 import { ServiceCountryVisibilityModal } from './ServiceCountryVisibilityModal';
 import { PartnerProfileWithDocumentsModal } from './PartnerDocumentsSection';
+import { CountryFlagBadge } from '../CountryFlagBadge';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
+import { matchesAdminDateFilter, useAdminDateFilter } from '../../utils/adminDateFilter';
 
 export type ServiceSubTab =
   | 'overview-card'
@@ -135,6 +142,7 @@ export function AdminSectionServices({
   const serviceBanner = useServiceAppBanner(service.id);
   const portal = usePartnerPortal();
   const finance = useServiceFinance();
+  const { dateRange } = useAdminDateFilter();
   const allPartnerAccounts = getPartnerAccounts();
 
   // Card draft
@@ -354,17 +362,22 @@ export function AdminSectionServices({
   const countrySpaStaff = panel.spaStaff.filter((st) =>
     matchesAdminCountryFilter(st, effectiveCountryFilter)
   );
-  const countryDriveRides = panel.driveRides.filter((rd) =>
-    matchesAdminCountryFilter(
-      { countryCode: rd.countryCode, city: `${rd.pickup} ${rd.drop}` },
-      effectiveCountryFilter
-    )
+  const countryDriveRides = panel.driveRides.filter(
+    (rd) =>
+      matchesAdminCountryFilter(
+        { countryCode: rd.countryCode, city: `${rd.pickup} ${rd.drop}` },
+        effectiveCountryFilter
+      ) && (!dateRange.active || matchesAdminDateFilter(rd, dateRange))
   );
-  const countryMarketplaceReturns = panel.marketplaceReturns.filter((ret) =>
-    matchesAdminCountryFilter(ret, effectiveCountryFilter)
+  const countryMarketplaceReturns = panel.marketplaceReturns.filter(
+    (ret) =>
+      matchesAdminCountryFilter(ret, effectiveCountryFilter) &&
+      (!dateRange.active || matchesAdminDateFilter(ret, dateRange))
   );
-  const countryHomeJobs = panel.homeJobs.filter((j) =>
-    matchesAdminCountryFilter(j, effectiveCountryFilter)
+  const countryHomeJobs = panel.homeJobs.filter(
+    (j) =>
+      matchesAdminCountryFilter(j, effectiveCountryFilter) &&
+      (!dateRange.active || matchesAdminDateFilter(j, dateRange))
   );
   const visibleCatalogItems = service.catalog.filter((item) => {
     const ov = panel.itemOverrides[item.id];
@@ -458,10 +471,15 @@ export function AdminSectionServices({
       detailText: scheduleLabel || 'Settles per service payout rule',
     };
   };
-  const serviceOrders = orders.filter((o) => o.serviceId === service.id);
+  const serviceOrders = orders.filter(
+    (o) =>
+      o.serviceId === service.id && (!dateRange.active || matchesAdminDateFilter(o, dateRange))
+  );
   const serviceFinanceOrders = finance.orders.filter(
     (o) =>
-      o.serviceId === service.id && matchesAdminCountryFilter(o, effectiveCountryFilter)
+      o.serviceId === service.id &&
+      matchesAdminCountryFilter(o, effectiveCountryFilter) &&
+      (!dateRange.active || matchesAdminDateFilter(o, dateRange))
   );
   const unifiedServiceOrders = (() => {
     const byId = new Map<
@@ -1700,6 +1718,17 @@ export function AdminSectionServices({
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       {partnerCatalogItems.map((pItem) => {
                         const pPhoto = pItem.photos?.[0] || service.imageUrl;
+                        const matchedItemPartner = resolvePartnerAccountForOrder(
+                          pItem.sellerCustomerId,
+                          pItem.sellerName
+                        );
+                        const itemMeta = resolveCountryMeta({
+                          countryCode: pItem.countryCode || matchedItemPartner?.countryCode,
+                          city:
+                            matchedItemPartner?.partnerCity ||
+                            matchedItemPartner?.registrationProfile?.city,
+                          phone: matchedItemPartner?.mobile,
+                        });
                         return (
                           <div
                             key={pItem.id}
@@ -1711,7 +1740,7 @@ export function AdminSectionServices({
                                 setZoomModal({
                                   url: pPhoto,
                                   title: pItem.name,
-                                  subtitle: `Partner: ${pItem.sellerName || 'Partner'} · ${formatPrice(pItem.price)}`,
+                                  subtitle: `Partner: ${pItem.sellerName || 'Partner'} · ${formatAmountForCountry(pItem.price, itemMeta.currency)}`,
                                 })
                               }
                               className="w-20 h-20 rounded-xl overflow-hidden bg-slate-100 border border-slate-300 shrink-0 cursor-zoom-in relative"
@@ -1747,9 +1776,19 @@ export function AdminSectionServices({
                                   {pItem.available ? 'Live' : 'Paused'}
                                 </span>
                               </div>
-                              <div className="text-[11px] font-bold text-teal-800">
-                                Partner: {pItem.sellerName || 'Verified Partner'}
-                                {pItem.countryCode ? ` · ${pItem.countryCode}` : ''}
+                              <div className="text-[11px] font-bold text-teal-800 flex flex-wrap items-center gap-1.5">
+                                <span>Partner: {pItem.sellerName || 'Verified Partner'}</span>
+                                <span className="inline-flex items-center gap-1">
+                                  <CountryFlagBadge
+                                    code={itemMeta.code}
+                                    flag={itemMeta.flag}
+                                    name={itemMeta.name}
+                                    size={12}
+                                  />
+                                  <span>
+                                    {itemMeta.code} ({itemMeta.dialCode}) · {itemMeta.currency}
+                                  </span>
+                                </span>
                               </div>
                               <div className="text-[11px] text-slate-600">
                                 {pItem.category || service.title}
@@ -1762,7 +1801,7 @@ export function AdminSectionServices({
                               </div>
                               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                                 <span className="text-xs font-black text-blue-700 tabular-nums">
-                                  {formatPrice(pItem.price)}
+                                  {formatAmountForCountry(pItem.price, itemMeta.currency)}
                                 </span>
                                 <div className="flex items-center gap-1.5">
                                   <button
@@ -3088,21 +3127,37 @@ export function AdminSectionServices({
                 <h4 className="text-sm font-bold text-slate-950">
                   Returns, Refunds &amp; Courier Tracking ({countryMarketplaceReturns.length}) · {effectiveCountryFilter}
                 </h4>
-                {countryMarketplaceReturns.map((ret) => (
+                {countryMarketplaceReturns.map((ret) => {
+                  const retMeta = resolveCountryMeta({
+                    countryCode: ret.countryCode,
+                    phone: ret.courierContact,
+                  });
+                  return (
                   <div
                     key={ret.id}
                     className="rounded-lg bg-[#F5F7FA] border border-slate-200 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                   >
                     <div className="text-xs space-y-0.5">
-                      <div className="font-bold text-slate-950">
-                        #{ret.orderId} · {ret.productName} ({ret.status})
+                      <div className="font-bold text-slate-950 flex flex-wrap items-center gap-1.5">
+                        <CountryFlagBadge
+                          code={retMeta.code}
+                          flag={retMeta.flag}
+                          name={retMeta.name}
+                          size={13}
+                        />
+                        <span>
+                          #{ret.orderId} · {ret.productName} ({ret.status})
+                        </span>
                       </div>
                       <div className="text-slate-600">
                         Customer: {ret.customerName} · Reason: {ret.reason} · Refund:{' '}
-                        <strong className="text-slate-950">{formatPrice(ret.refundAmount)}</strong>
+                        <strong className="text-slate-950">
+                          {formatAmountForCountry(ret.refundAmount, retMeta.currency)}
+                        </strong>
                       </div>
                       <div className="text-blue-700 font-semibold">
-                        Courier: {ret.courierName} ({ret.courierContact}) · Tracking:{' '}
+                        Courier: {ret.courierName} (
+                        {formatPhoneWithCountryCode(ret.courierContact, retMeta.code)}) · Tracking:{' '}
                         {ret.trackingId}
                       </div>
                     </div>
@@ -3139,7 +3194,8 @@ export function AdminSectionServices({
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </section>
             </div>
           )}
@@ -3167,22 +3223,31 @@ export function AdminSectionServices({
                 </label>
               </div>
 
-              {countryHomeJobs.map((job) => (
+              {countryHomeJobs.map((job) => {
+                const jobMeta = resolveCountryMeta({ countryCode: job.countryCode });
+                return (
                 <div
                   key={job.id}
                   className="rounded-xl bg-white border border-teal-200 shadow-xs p-3.5 space-y-2.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs">
-                      <span className="font-bold text-slate-950">
-                        #{job.id} · {job.serviceName}
+                      <span className="font-bold text-slate-950 inline-flex items-center gap-1.5">
+                        <CountryFlagBadge
+                          code={jobMeta.code}
+                          flag={jobMeta.flag}
+                          name={jobMeta.name}
+                          size={13}
+                        />
+                        <span>#{job.id} · {job.serviceName}</span>
                       </span>
                       {job.emergency && (
                         <span className="ml-2 text-red-600 font-extrabold">· EMERGENCY BOOKING</span>
                       )}
                       <div className="text-slate-600">
                         Customer: {job.customerName} · Tech: {job.technicianName} · Total:{' '}
-                        {formatPrice(job.totalAmount)} (Material: {formatPrice(job.materialCharge)})
+                        {formatAmountForCountry(job.totalAmount, jobMeta.currency)} (Material:{' '}
+                        {formatAmountForCountry(job.materialCharge, jobMeta.currency)})
                       </div>
                     </div>
                     <select
@@ -3278,7 +3343,8 @@ export function AdminSectionServices({
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </section>
           )}
 
@@ -3377,6 +3443,7 @@ export function AdminSectionServices({
                       : Math.max(0, Math.round((driverShareTotal - paidAmt) * 100) / 100);
                   const isFullyPaid = paidAmt > 0 && remAmt <= 0;
                   const isPartiallyPaid = paidAmt > 0 && remAmt > 0;
+                  const rideMeta = resolveCountryMeta({ countryCode: ride.countryCode });
 
                   return (
                     <div
@@ -3386,8 +3453,14 @@ export function AdminSectionServices({
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="text-xs min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
+                            <CountryFlagBadge
+                              code={rideMeta.code}
+                              flag={rideMeta.flag}
+                              name={rideMeta.name}
+                              size={13}
+                            />
                             <span className="font-bold text-slate-950">
-                              #{ride.id} · {ride.category} ({ride.paymentMethod})
+                              #{ride.id} · {ride.category} ({ride.paymentMethod}) · {rideMeta.code} ({rideMeta.currency})
                             </span>
                             {isFullyPaid ? (
                               <span className="px-2 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-black uppercase">
@@ -3408,6 +3481,8 @@ export function AdminSectionServices({
                               <span>Total Fare:</span>
                               <InlineEditableAmount
                                 value={ride.fare}
+                                countryCode={rideMeta.code}
+                                currencyCode={rideMeta.currency}
                                 valueClassName="font-black text-black"
                                 onSave={(nextFare) => {
                                   const nextSplit = calculateCommissionSplit(
@@ -3433,17 +3508,19 @@ export function AdminSectionServices({
                                         : r
                                     ),
                                   }));
-                                  onNotify(`Updated Ride #${ride.id} Total Fare to ${formatPrice(nextFare)}.`);
+                                  onNotify(`Updated Ride #${ride.id} Total Fare to ${formatAmountForCountry(nextFare, rideMeta.currency)}.`);
                                 }}
                               />
                             </span>
                             <span className="text-orange-700">
-                              EATS ({rideSplit.commissionPct}%): {formatPrice(rideSplit.eatsCommissionAmount)}
+                              EATS ({rideSplit.commissionPct}%): {formatAmountForCountry(rideSplit.eatsCommissionAmount, rideMeta.currency)}
                             </span>
                             <span className="inline-flex items-center gap-1 text-emerald-700">
                               <span>Driver ({rideSplit.partnerPct}%):</span>
                               <InlineEditableAmount
                                 value={driverShareTotal}
+                                countryCode={rideMeta.code}
+                                currencyCode={rideMeta.currency}
                                 valueClassName="font-black text-emerald-700"
                                 onSave={(nextShare) => {
                                   const nextRem = Math.max(
@@ -3464,13 +3541,13 @@ export function AdminSectionServices({
                                     ),
                                   }));
                                   onNotify(
-                                    `Updated Ride #${ride.id} Driver Share to ${formatPrice(nextShare)}.`
+                                    `Updated Ride #${ride.id} Driver Share to ${formatAmountForCountry(nextShare, rideMeta.currency)}.`
                                   );
                                 }}
                               />
                             </span>
                             <span className={remAmt > 0 ? 'text-rose-700' : 'text-emerald-700'}>
-                              Remaining: <strong>{formatPrice(remAmt)}</strong>
+                              Remaining: <strong>{formatAmountForCountry(remAmt, rideMeta.currency)}</strong>
                             </span>
                           </div>
                         </div>
@@ -3483,7 +3560,7 @@ export function AdminSectionServices({
                             {remAmt > 0 ? 'Edit & Partial Pay' : 'Pay / History'}
                           </button>
                           <span className="text-sm font-extrabold text-orange-700 tabular-nums">
-                            {formatPrice(ride.fare)}
+                            {formatAmountForCountry(ride.fare, rideMeta.currency)}
                           </span>
                         </div>
                       </div>
@@ -3496,6 +3573,8 @@ export function AdminSectionServices({
                         isFullyPaid={isFullyPaid}
                         isPartiallyPaid={isPartiallyPaid}
                         history={ride.paymentHistory ?? []}
+                        countryCode={rideMeta.code}
+                        currencyCode={rideMeta.currency}
                         compact
                       />
 
@@ -3540,7 +3619,7 @@ export function AdminSectionServices({
                               }}
                               className="px-2 py-1 rounded bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
                             >
-                              Apply Penalty ({formatPrice(ride.penaltyAmount ?? 0)})
+                              Apply Penalty ({formatAmountForCountry(ride.penaltyAmount ?? 0, rideMeta.currency)})
                             </button>
                           </div>
                         )}
@@ -3627,6 +3706,15 @@ export function AdminSectionServices({
                     const itemThumbUrl =
                       finOrd?.itemPhotos?.[0]?.photoUrl || finOrd?.orderPhoto || '';
                     const mergedHistory = ord?.paymentHistory ?? finProg?.history ?? [];
+                    const ordMeta = resolveCountryMeta({
+                      countryCode: finOrd?.countryCode || matchedPartner?.countryCode,
+                      city:
+                        ord?.address ||
+                        finOrd?.customerAddress ||
+                        matchedPartner?.partnerCity ||
+                        matchedPartner?.registrationProfile?.city,
+                      phone: finOrd?.customerPhone || matchedPartner?.mobile,
+                    });
 
                     return (
                       <div
@@ -3659,7 +3747,16 @@ export function AdminSectionServices({
                               )}
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-2 font-bold text-slate-950">
+                                  <CountryFlagBadge
+                                    code={ordMeta.code}
+                                    flag={ordMeta.flag}
+                                    name={ordMeta.name}
+                                    size={13}
+                                  />
                                   <span>#{orderId}</span>
+                                  <span className="text-[10px] font-extrabold text-slate-600">
+                                    {ordMeta.code} ({ordMeta.currency})
+                                  </span>
                                   <span
                                     className={`px-2 py-0.5 rounded-full border text-[10px] font-extrabold ${
                                       isCancelledStage
@@ -3681,6 +3778,8 @@ export function AdminSectionServices({
                                     <span>Total:</span>
                                     <InlineEditableAmount
                                       value={totalAmt}
+                                      countryCode={ordMeta.code}
+                                      currencyCode={ordMeta.currency}
                                       valueClassName="font-black text-slate-950"
                                       onSave={(nextTotal) => {
                                         const nextSplit = calculateCommissionSplit(
@@ -3707,7 +3806,7 @@ export function AdminSectionServices({
                                           });
                                         }
                                         onNotify(
-                                          `Updated Order #${orderId} Total to ${formatPrice(nextTotal)}.`
+                                          `Updated Order #${orderId} Total to ${formatAmountForCountry(nextTotal, ordMeta.currency)}.`
                                         );
                                       }}
                                     />
@@ -3727,6 +3826,9 @@ export function AdminSectionServices({
                                 </div>
                                 <div className="text-slate-500 truncate">
                                   {finOrd?.customerName ? `${finOrd.customerName} · ` : ''}
+                                  {finOrd?.customerPhone
+                                    ? `${formatPhoneWithCountryCode(finOrd.customerPhone, ordMeta.code)} · `
+                                    : ''}
                                   {addressText}
                                 </div>
                               </div>
@@ -3775,7 +3877,7 @@ export function AdminSectionServices({
                             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-bold">
                               <span className="text-orange-700">
                                 EATS Commission ({ordSplit.commissionPct}%):{' '}
-                                {formatPrice(ordSplit.eatsCommissionAmount)}
+                                {formatAmountForCountry(ordSplit.eatsCommissionAmount, ordMeta.currency)}
                               </span>
                               <span className="inline-flex items-center gap-1 text-emerald-700">
                                 <span>
@@ -3783,6 +3885,8 @@ export function AdminSectionServices({
                                 </span>
                                 <InlineEditableAmount
                                   value={workerShareTotal}
+                                  countryCode={ordMeta.code}
+                                  currencyCode={ordMeta.currency}
                                   valueClassName="font-black text-emerald-700"
                                   onSave={(nextShare) => {
                                     const nextRem = Math.max(
@@ -3803,13 +3907,13 @@ export function AdminSectionServices({
                                       });
                                     }
                                     onNotify(
-                                      `Updated Order #${orderId} ${svcRule.partnerRoleLabel} Share to ${formatPrice(nextShare)}.`
+                                      `Updated Order #${orderId} ${svcRule.partnerRoleLabel} Share to ${formatAmountForCountry(nextShare, ordMeta.currency)}.`
                                     );
                                   }}
                                 />
                               </span>
                               <span className={remAmt > 0 ? 'text-rose-700' : 'text-emerald-700'}>
-                                Remaining: <strong>{formatPrice(remAmt)}</strong>
+                                Remaining: <strong>{formatAmountForCountry(remAmt, ordMeta.currency)}</strong>
                               </span>
                             </div>
                           </div>
@@ -4361,6 +4465,7 @@ export function AdminSectionServices({
           if (partialPayRef.kind === 'drive') {
             const ride = panel.driveRides.find((r) => r.id === partialPayRef.id);
             if (!ride) return null;
+            const rideMeta = resolveCountryMeta({ countryCode: ride.countryCode });
             const drvRule = getServiceRule('drive');
             const split = calculateCommissionSplit(ride.fare, drvRule.platformCommissionPct);
             const origFare = ride.originalFare ?? ride.fare;
@@ -4375,7 +4480,9 @@ export function AdminSectionServices({
                 : Math.max(0, Math.round((driverShareTotal - paidAmt) * 100) / 100);
             return {
               title: `Edit & Partial Pay — Smart Drive #${ride.id}`,
-              subtitle: `${ride.driverName} · ${ride.category} · Total Fare ${formatPrice(ride.fare)}`,
+              subtitle: `${ride.driverName} · ${ride.category} · Total Fare ${formatAmountForCountry(ride.fare, rideMeta.currency)}`,
+              countryCode: rideMeta.code,
+              currencyCode: rideMeta.currency,
               amountLabel: 'Driver Share',
               originalAmount: origDriverShare,
               totalAmount: driverShareTotal,
@@ -4397,7 +4504,7 @@ export function AdminSectionServices({
                       : r
                   ),
                 }));
-                onNotify(`Updated Ride #${ride.id} Driver Share to ${formatPrice(nextShare)}.`);
+                onNotify(`Updated Ride #${ride.id} Driver Share to ${formatAmountForCountry(nextShare, rideMeta.currency)}.`);
               },
               onSubmitPay: (payAmount, allowExceedTotal, note) => {
                 const limitAmt = remAmt > 0 ? remAmt : driverShareTotal;
@@ -4441,8 +4548,8 @@ export function AdminSectionServices({
                 }));
                 onNotify(
                   nextRem <= 0
-                    ? `Ride #${ride.id} Fully Paid (${formatPrice(payAmount)})!`
-                    : `Paid ${formatPrice(payAmount)} for Ride #${ride.id} · Remaining ${formatPrice(nextRem)}.`
+                    ? `Ride #${ride.id} Fully Paid (${formatAmountForCountry(payAmount, rideMeta.currency)})!`
+                    : `Paid ${formatAmountForCountry(payAmount, rideMeta.currency)} for Ride #${ride.id} · Remaining ${formatAmountForCountry(nextRem, rideMeta.currency)}.`
                 );
                 return { ok: true };
               },
@@ -4452,6 +4559,16 @@ export function AdminSectionServices({
           const ord = orders.find((o) => o.id === partialPayRef.id);
           const finOrd = finance.orders.find((f) => f.id === partialPayRef.id);
           if (!ord && !finOrd) return null;
+          const modalPartner = resolvePartnerAccountForOrder(finOrd?.partnerId, finOrd?.partnerName);
+          const modalMeta = resolveCountryMeta({
+            countryCode: finOrd?.countryCode || modalPartner?.countryCode,
+            city:
+              ord?.address ||
+              finOrd?.customerAddress ||
+              modalPartner?.partnerCity ||
+              modalPartner?.registrationProfile?.city,
+            phone: finOrd?.customerPhone || modalPartner?.mobile,
+          });
           const targetId = partialPayRef.id;
           const svcRule = getServiceRule(service.id);
           const totalOrderAmt = ord?.total ?? finOrd?.amount ?? 0;
@@ -4475,7 +4592,9 @@ export function AdminSectionServices({
 
           return {
             title: `Edit & Partial Pay — ${service.id.toUpperCase()} #${targetId}`,
-            subtitle: `${summaryText} · Order Total ${formatPrice(totalOrderAmt)}`,
+            subtitle: `${summaryText} · Order Total ${formatAmountForCountry(totalOrderAmt, modalMeta.currency)}`,
+            countryCode: modalMeta.code,
+            currencyCode: modalMeta.currency,
             amountLabel: `${svcRule.partnerRoleLabel} Share`,
             originalAmount: origWorkerShare,
             totalAmount: workerShareTotal,
@@ -4498,7 +4617,7 @@ export function AdminSectionServices({
                 });
               }
               onNotify(
-                `Updated #${targetId} ${svcRule.partnerRoleLabel} Share to ${formatPrice(nextShare)}.`
+                `Updated #${targetId} ${svcRule.partnerRoleLabel} Share to ${formatAmountForCountry(nextShare, modalMeta.currency)}.`
               );
             },
             onSubmitPay: (payAmount, allowExceedTotal, note) => {
@@ -4546,8 +4665,8 @@ export function AdminSectionServices({
               }
               onNotify(
                 nextRem <= 0
-                  ? `Order #${targetId} Fully Paid (${formatPrice(payAmount)})!`
-                  : `Paid ${formatPrice(payAmount)} on #${targetId} · Remaining ${formatPrice(nextRem)}.`
+                  ? `Order #${targetId} Fully Paid (${formatAmountForCountry(payAmount, modalMeta.currency)})!`
+                  : `Paid ${formatAmountForCountry(payAmount, modalMeta.currency)} on #${targetId} · Remaining ${formatAmountForCountry(nextRem, modalMeta.currency)}.`
               );
               return { ok: true };
             },

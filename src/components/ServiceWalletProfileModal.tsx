@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import { useGlobalCurrency } from '../context/CurrencyContext';
 import {
   AuthSession,
@@ -31,6 +31,7 @@ import { type AppServiceId, type PaymentMethodOption } from '../utils/serviceFin
 import { useBalanceVisibilityControl } from '../utils/adminPanelStore';
 import { CompanyPaymentBanner } from './CompanyPaymentBanner';
 import { CustomerBonusReferralCard } from './CustomerBonusReferralCard';
+import { WalletAddFundsModal, WalletTopUpHistoryList } from './WalletAddFundsModal';
 
 interface ServiceWalletProfileModalProps {
   isOpen: boolean;
@@ -41,6 +42,9 @@ interface ServiceWalletProfileModalProps {
   defaultAmount?: number;
   defaultPaymentMethod?: PaymentMethodOption | string;
   onNotify?: (message: string) => void;
+  viewMode?: 'both' | 'wallet' | 'profile';
+  headerTitle?: string;
+  profileTopSection?: ReactNode;
 }
 
 export function ServiceWalletProfileModal({
@@ -52,14 +56,17 @@ export function ServiceWalletProfileModal({
   defaultAmount,
   defaultPaymentMethod,
   onNotify,
+  viewMode = 'both',
+  headerTitle,
+  profileTopSection,
 }: ServiceWalletProfileModalProps) {
   const { selectedCountry, selectedFlag, selectedCurrency, formatPrice } = useGlobalCurrency();
   const balanceVisibility = useBalanceVisibilityControl();
   const [walletBalance, setWalletBalance] = useState<number>(() => {
-    return reconcileSuperAppCustomerWallet().balance;
+    return reconcileSuperAppCustomerWallet(serviceId).balance;
   });
   const [walletTxs, setWalletTxs] = useState<SuperAppWalletTx[]>(() => {
-    return reconcileSuperAppCustomerWallet().txs;
+    return reconcileSuperAppCustomerWallet(serviceId).txs;
   });
   const [withdraws, setWithdraws] = useState<SuperAppCustomerWithdrawRecord[]>(() =>
     getSuperAppCustomerWithdraws()
@@ -86,6 +93,8 @@ export function ServiceWalletProfileModal({
   const [docSelfie, setDocSelfie] = useState<UploadedMediaAsset | undefined>(undefined);
   const [savingIdDocs, setSavingIdDocs] = useState(false);
   const [idDocsFeedback, setIdDocsFeedback] = useState<string | null>(null);
+  const [customTopUp, setCustomTopUp] = useState('');
+  const [isAddFundsOpen, setIsAddFundsOpen] = useState(false);
 
   useEffect(() => {
     setPhotoPreview(session.customer?.photoUrl || '');
@@ -138,7 +147,7 @@ export function ServiceWalletProfileModal({
       );
     };
     const sync = () => {
-      const rec = reconcileSuperAppCustomerWallet();
+      const rec = reconcileSuperAppCustomerWallet(serviceId);
       setWalletBalance(rec.balance);
       setWalletTxs(rec.txs);
       setWithdraws(getSuperAppCustomerWithdraws());
@@ -155,7 +164,7 @@ export function ServiceWalletProfileModal({
       window.removeEventListener('sc-customer-account-updated', syncCustomerAcc);
       window.removeEventListener('storage', sync);
     };
-  }, [isOpen, session.customer?.id, session.customer?.city, session.customer?.idNumber]);
+  }, [isOpen, serviceId, session.customer?.id, session.customer?.city, session.customer?.idNumber]);
 
   if (!isOpen) return null;
 
@@ -307,11 +316,18 @@ export function ServiceWalletProfileModal({
         <div className="bg-[#0a122a] text-white px-4 py-3 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <div className="w-8 h-8 rounded-lg bg-[#ff7a00]/20 border border-[#ff7a00]/50 flex items-center justify-center text-[#ff7a00] shrink-0">
-              <span className="material-symbols-outlined text-[18px]">account_balance_wallet</span>
+              <span className="material-symbols-outlined text-[18px]">
+                {viewMode === 'profile' ? 'person' : 'account_balance_wallet'}
+              </span>
             </div>
             <div className="min-w-0">
               <h2 className="text-sm font-extrabold truncate font-['Space_Grotesk',sans-serif]">
-                {serviceTitle} — Wallet &amp; Profile
+                {headerTitle ||
+                  (viewMode === 'wallet'
+                    ? `${serviceTitle} — Wallet`
+                    : viewMode === 'profile'
+                      ? `${serviceTitle} — Profile`
+                      : `${serviceTitle} — Wallet & Profile`)}
               </h2>
               <p className="text-[11px] text-slate-300 truncate">
                 {selectedFlag} {selectedCountry.name} ({selectedCurrency})
@@ -328,8 +344,10 @@ export function ServiceWalletProfileModal({
         </div>
 
         <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-4">
-          {/* Customer Complete Profile, Photo Upload & ID Documents Button */}
-          <section className="rounded-2xl bg-white border border-slate-200 p-4 shadow-xs space-y-3">
+          {viewMode !== 'wallet' && (
+            <>
+              {/* Customer Complete Profile, Photo Upload & ID Documents Button */}
+              <section className="rounded-2xl bg-white border border-slate-200 p-4 shadow-xs space-y-3">
             <div className="flex items-center justify-between gap-3 flex-wrap">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="w-12 h-12 rounded-full overflow-hidden bg-slate-900 text-white font-extrabold text-sm flex items-center justify-center border border-slate-300 shrink-0">
@@ -351,11 +369,9 @@ export function ServiceWalletProfileModal({
                     {customerCity ? ` · ${customerCity}` : ''}
                     {` · ${selectedCountry.name}`}
                   </div>
-                  {(customerEmail || activeIdNumber) && (
+                  {customerEmail && (
                     <div className="text-[10px] text-slate-500 truncate">
-                      {customerEmail ? customerEmail : ''}
-                      {customerEmail && activeIdNumber ? ' · ' : ''}
-                      {activeIdNumber ? `ID: ${activeIdNumber}` : ''}
+                      {customerEmail}
                     </div>
                   )}
                 </div>
@@ -387,14 +403,6 @@ export function ServiceWalletProfileModal({
                   <span className="material-symbols-outlined text-[14px] text-[#ff7a00]">photo_camera</span>
                   <span>Upload Photo</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setShowIdPhotosPanel((prev) => !prev)}
-                  className="px-3 py-1.5 rounded-lg bg-[#ff7a00] hover:bg-[#e56d00] text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer shadow-xs"
-                >
-                  <span className="material-symbols-outlined text-[14px]">badge</span>
-                  <span>ID Number &amp; Photos ({uploadedPhotoCount}/6)</span>
-                </button>
                 {session.activeRole === 'customer' && (
                   <button
                     type="button"
@@ -411,129 +419,73 @@ export function ServiceWalletProfileModal({
               </div>
             </div>
 
-            {showIdPhotosPanel && (
-              <div className="pt-3 border-t border-slate-200 space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <div className="space-y-1">
-                    <label htmlFor="profileEditCity" className="block text-[11px] font-bold text-slate-700">
-                      City
-                    </label>
-                    <input
-                      id="profileEditCity"
-                      type="text"
-                      value={editCity}
-                      onChange={(e) => setEditCity(e.target.value)}
-                      placeholder="e.g. Dubai, Lahore"
-                      className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="profileEditIdNumber" className="block text-[11px] font-bold text-slate-700">
-                      ID / CNIC / Emirates ID Number
-                    </label>
-                    <input
-                      id="profileEditIdNumber"
-                      type="text"
-                      value={editIdNumber}
-                      onChange={(e) => setEditIdNumber(e.target.value)}
-                      placeholder="Enter ID Number"
-                      className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="profileEditIdExpiry" className="block text-[11px] font-bold text-slate-700">
-                      ID Expiry Date
-                    </label>
-                    <input
-                      id="profileEditIdExpiry"
-                      type="date"
-                      value={editIdExpiry}
-                      onChange={(e) => setEditIdExpiry(e.target.value)}
-                      className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {(
-                    [
-                      { key: 'profile_photo', label: 'Profile Photo', url: docProfilePhoto?.url || photoPreview },
-                      { key: 'emirates_id_front', label: 'ID Front Photo', url: docIdFront?.url },
-                      { key: 'emirates_id_back', label: 'ID Back Photo', url: docIdBack?.url },
-                      { key: 'passport_photo', label: 'Passport Photo', url: docPassport?.url },
-                      { key: 'driving_license_or_visa', label: 'License / Visa', url: docLicenseOrVisa?.url },
-                      { key: 'live_selfie', label: 'Selfie with ID', url: docSelfie?.url },
-                    ] as const
-                  ).map((slot) => (
-                    <label
-                      key={slot.key}
-                      className={`rounded-xl border border-dashed p-2 text-center text-[11px] font-bold cursor-pointer flex flex-col items-center justify-center gap-1.5 ${
-                        slot.url
-                          ? 'border-emerald-400 bg-emerald-50 text-emerald-800'
-                          : 'border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800'
-                      }`}
-                    >
-                      {slot.url ? (
-                        <img
-                          src={slot.url}
-                          alt={slot.label}
-                          className="w-12 h-10 rounded object-cover border border-emerald-300"
-                        />
-                      ) : (
-                        <span className="material-symbols-outlined text-[18px] text-slate-500">
-                          add_a_photo
-                        </span>
-                      )}
-                      <span>{slot.url ? `${slot.label} ✓` : `Upload ${slot.label}`}</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(ev) => void handleSelectKycPhoto(slot.key, ev)}
-                      />
-                    </label>
-                  ))}
-                </div>
-
-                {idDocsFeedback && (
-                  <div className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
-                    {idDocsFeedback}
-                  </div>
-                )}
-
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowIdPhotosPanel(false)}
-                    className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
-                  >
-                    Close Panel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingIdDocs}
-                    onClick={() => void handleSaveCustomerIdAndPhotos()}
-                    className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
-                  >
-                    {savingIdDocs ? 'Saving...' : 'Save ID & Profile Data'}
-                  </button>
-                </div>
-              </div>
-            )}
           </section>
+              {profileTopSection}
+            </>
+          )}
 
+          {viewMode !== 'profile' && (
+            <>
           {/* Customer Unified Balance */}
           {balanceVisibility.showCustomerBalance && (
-            <section className="rounded-2xl p-4 bg-gradient-to-br from-[#171e37] via-[#131a33] to-[#050d25] text-white border border-slate-700 shadow-md">
+            <section className="rounded-2xl p-4 bg-gradient-to-br from-[#171e37] via-[#131a33] to-[#050d25] text-white border border-slate-700 shadow-md space-y-3">
               <div className="text-xl sm:text-2xl font-extrabold tabular-nums font-['Space_Grotesk',sans-serif]">
                 Your Balance: {formatPrice(walletBalance)}
               </div>
+              <div className="grid grid-cols-3 gap-2">
+                {[100, 250, 500].map((amt) => {
+                  const selected = Number(customTopUp) === amt;
+                  return (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => setCustomTopUp(String(amt))}
+                      className={`py-2 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-[#FF6B35] border-[#FF6B35] text-white shadow'
+                          : 'bg-white/10 hover:bg-white/20 border-white/15 text-white'
+                      }`}
+                    >
+                      + {formatPrice(amt)}
+                    </button>
+                  );
+                })}
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setIsAddFundsOpen(true);
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  type="number"
+                  min="1"
+                  step="any"
+                  value={customTopUp}
+                  onChange={(e) => setCustomTopUp(e.target.value)}
+                  placeholder="Select or enter amount..."
+                  className="flex-1 bg-black/30 border border-white/20 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-400 focus:outline-none focus:border-[#FF6B35]"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-[#FF6B35] hover:bg-[#EA580C] text-white text-xs font-bold cursor-pointer shrink-0"
+                >
+                  Add Funds
+                </button>
+              </form>
             </section>
           )}
+
+          <WalletTopUpHistoryList
+            ownerRole="customer"
+            onNotify={onNotify}
+          />
 
           {/* Bonus & Referral Only Card */}
           <CustomerBonusReferralCard
             variant="light"
+            serviceScope={serviceId}
             session={session}
             customerName={customerName}
             customerPhone={customerMobile}
@@ -623,8 +575,20 @@ export function ServiceWalletProfileModal({
             defaultCustomerName={customerName}
             defaultCustomerPhone={customerMobile}
           />
+            </>
+          )}
         </div>
       </div>
+      <WalletAddFundsModal
+        isOpen={isAddFundsOpen}
+        onClose={() => setIsAddFundsOpen(false)}
+        ownerRole="customer"
+        ownerId={session.customer?.id}
+        serviceId={String(serviceId)}
+        serviceTitle={serviceTitle}
+        initialAmount={Number(customTopUp) > 0 ? Number(customTopUp) : 100}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

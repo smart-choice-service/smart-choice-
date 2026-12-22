@@ -290,14 +290,41 @@ export const ServiceInvoiceModal: React.FC<ServiceInvoiceModalProps> = ({
                   </span>
                 </div>
 
-                {bill.viewerRole === 'partner' && typeof bill.partnerEarningAmount === 'number' && (
-                  <div className="flex items-center justify-between pt-1.5 border-t border-emerald-200 text-emerald-800 font-bold text-xs">
-                    <span>Partner Net Earning</span>
-                    <span className="font-mono">
-                      {formatMoney(bill.partnerEarningAmount, cc)}
-                    </span>
-                  </div>
-                )}
+                {bill.viewerRole === 'partner' && typeof bill.partnerEarningAmount === 'number' && (() => {
+                  const isBillCompleted =
+                    (bill.status || '').toLowerCase().includes('completed') ||
+                    bill.payoutStatus === 'Paid to Bank' ||
+                    bill.payoutStatus === 'In Partner Wallet' ||
+                    bill.payoutStatus === 'Cash Udhaar Recorded';
+                  const commAmt =
+                    bill.adminCommissionAmount ??
+                    Math.max(0, Math.round((bill.totalAmount - bill.partnerEarningAmount) * 100) / 100);
+                  const netAmt = Math.max(0, Math.round((bill.totalAmount - commAmt) * 100) / 100);
+                  if (!isBillCompleted) {
+                    return (
+                      <div className="flex items-center justify-between pt-1.5 border-t border-emerald-200 text-emerald-800 font-bold text-xs">
+                        <span>Collect from Customer</span>
+                        <span className="font-mono">{formatMoney(bill.totalAmount, cc)}</span>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="space-y-1 pt-1.5 border-t border-emerald-200 text-xs tabular-nums">
+                      <div className="flex items-center justify-between text-emerald-700 font-bold">
+                        <span>Total Received</span>
+                        <span className="font-mono">+ {formatMoney(bill.totalAmount, cc)}</span>
+                      </div>
+                      <div className="flex items-center justify-between text-rose-600 font-bold">
+                        <span>Company Commission</span>
+                        <span className="font-mono">- {formatMoney(commAmt, cc)}</span>
+                      </div>
+                      <div className="flex items-center justify-between text-emerald-900 font-extrabold">
+                        <span>Your Net Earning</span>
+                        <span className="font-mono">{formatMoney(netAmt, cc)}</span>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {bill.viewerRole === 'admin' && typeof bill.partnerEarningAmount === 'number' && (
                   <div className="pt-1.5 border-t border-amber-200 text-[11px] flex justify-between text-amber-900 font-bold">
@@ -314,18 +341,11 @@ export const ServiceInvoiceModal: React.FC<ServiceInvoiceModalProps> = ({
                 )}
               </div>
 
-              {(bill.deliveryOtp || bill.payoutStatus) && (
+              {bill.payoutStatus && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 px-1">
-                  {bill.deliveryOtp && (
-                    <span className="font-mono font-bold text-slate-800">
-                      OTP: {bill.deliveryOtp}
-                    </span>
-                  )}
-                  {bill.payoutStatus && (
-                    <span className="font-semibold text-emerald-700">
-                      Settlement: {bill.payoutStatus}
-                    </span>
-                  )}
+                  <span className="font-semibold text-emerald-700">
+                    Settlement: {bill.payoutStatus}
+                  </span>
                 </div>
               )}
 

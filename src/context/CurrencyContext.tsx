@@ -39,20 +39,15 @@ export interface GlobalCurrencyValue {
   setLanguage: (lang: LanguageCode) => void;
 }
 
+export const APP_LANGUAGE_STORAGE_KEY = 'app_language';
 const GLOBAL_CURRENCY_STORAGE_KEY = 'sc_global_currency_v1';
-const GLOBAL_LANGUAGE_STORAGE_KEY = 'sc_app_language_v1';
+const LEGACY_LANGUAGE_STORAGE_KEY = 'sc_app_language_v1';
 
-function resolveInitialLanguage(): LanguageCode {
+function readStoredGlobalLanguage(): LanguageCode | null {
   try {
-    const session = getAuthSession();
-    if (session.activeRole === 'customer' && session.customer) {
-      const custLang = getSavedLanguageForCustomer(session.customer);
-      if (custLang && VALID_LANGUAGE_CODES.includes(custLang)) {
-        return custLang;
-      }
-    }
     const candidates = [
-      window.localStorage.getItem(GLOBAL_LANGUAGE_STORAGE_KEY),
+      window.localStorage.getItem(APP_LANGUAGE_STORAGE_KEY),
+      window.localStorage.getItem(LEGACY_LANGUAGE_STORAGE_KEY),
       window.localStorage.getItem('smartdrive_lang'),
       window.localStorage.getItem('smartChoiceLanguageCode'),
     ];
@@ -64,12 +59,34 @@ function resolveInitialLanguage(): LanguageCode {
   } catch {
     // Ignore storage read issues
   }
+  return null;
+}
+
+function resolveInitialLanguage(): LanguageCode {
+  try {
+    // 1. Primary authoritative global language key always wins across Main Home & all 8 sub-apps
+    const globalLang = readStoredGlobalLanguage();
+    if (globalLang) {
+      return globalLang;
+    }
+    // 2. Fallback to signed-in customer preference only when no global app_language is saved yet
+    const session = getAuthSession();
+    if (session.activeRole === 'customer' && session.customer) {
+      const custLang = getSavedLanguageForCustomer(session.customer);
+      if (custLang && VALID_LANGUAGE_CODES.includes(custLang)) {
+        return custLang;
+      }
+    }
+  } catch {
+    // Ignore storage read issues
+  }
   return 'en';
 }
 
 function persistGlobalLanguage(lang: LanguageCode) {
   try {
-    window.localStorage.setItem(GLOBAL_LANGUAGE_STORAGE_KEY, lang);
+    window.localStorage.setItem(APP_LANGUAGE_STORAGE_KEY, lang);
+    window.localStorage.setItem(LEGACY_LANGUAGE_STORAGE_KEY, lang);
     window.localStorage.setItem('smartdrive_lang', lang);
     window.localStorage.setItem('smartChoiceLanguageCode', lang);
   } catch {
@@ -80,6 +97,7 @@ function persistGlobalLanguage(lang: LanguageCode) {
     document.documentElement.dir = isRtlLanguage(lang) ? 'rtl' : 'ltr';
   }
   window.dispatchEvent(new CustomEvent('sc-language-change', { detail: lang }));
+  window.dispatchEvent(new CustomEvent('sc-sync-translation'));
 }
 
 declare global {
@@ -194,17 +212,21 @@ export function CurrencyProvider({ children }: { children: React.ReactNode }) {
     const handleAuthUpdated = (e: Event) => {
       const detail = (e as CustomEvent<AuthSession | undefined>).detail;
       syncAuthLock(detail);
-      const activeSession = detail ?? getAuthSession();
-      if (activeSession.activeRole === 'customer' && activeSession.customer) {
-        const custLang = getSavedLanguageForCustomer(activeSession.customer);
-        if (custLang && VALID_LANGUAGE_CODES.includes(custLang)) {
-          setLanguageState((prev) => (prev === custLang ? prev : custLang));
+      // Do NOT let a stale customer preferredLanguage override an already-set global app_language
+      if (!readStoredGlobalLanguage()) {
+        const activeSession = detail ?? getAuthSession();
+        if (activeSession.activeRole === 'customer' && activeSession.customer) {
+          const custLang = getSavedLanguageForCustomer(activeSession.customer);
+          if (custLang && VALID_LANGUAGE_CODES.includes(custLang)) {
+            setLanguageState((prev) => (prev === custLang ? prev : custLang));
+          }
         }
       }
     };
 
     const handleLangEvent = (e: Event) => {
-      const next = (e as CustomEvent<LanguageCode | undefined>).detail;
+      const raw = (e as CustomEvent<LanguageCode | { language?: LanguageCode } | undefined>).detail;
+      const next = typeof raw === 'string' ? raw : raw?.language;
       if (next && VALID_LANGUAGE_CODES.includes(next)) {
         setLanguageState((prev) => (prev === next ? prev : next));
       }
@@ -212,7 +234,8 @@ export function CurrencyProvider({ children }: { children: React.ReactNode }) {
 
     const handleStorage = (e: StorageEvent) => {
       if (
-        (e.key === GLOBAL_LANGUAGE_STORAGE_KEY ||
+        (e.key === APP_LANGUAGE_STORAGE_KEY ||
+          e.key === LEGACY_LANGUAGE_STORAGE_KEY ||
           e.key === 'smartdrive_lang' ||
           e.key === 'smartChoiceLanguageCode') &&
         e.newValue &&
@@ -223,11 +246,13 @@ export function CurrencyProvider({ children }: { children: React.ReactNode }) {
       }
       if (e.key === 'sc_auth_session_v1') {
         syncAuthLock();
-        const session = getAuthSession();
-        if (session.activeRole === 'customer' && session.customer) {
-          const custLang = getSavedLanguageForCustomer(session.customer);
-          if (custLang && VALID_LANGUAGE_CODES.includes(custLang)) {
-            setLanguageState(custLang);
+        if (!readStoredGlobalLanguage()) {
+          const session = getAuthSession();
+          if (session.activeRole === 'customer' && session.customer) {
+            const custLang = getSavedLanguageForCustomer(session.customer);
+            if (custLang && VALID_LANGUAGE_CODES.includes(custLang)) {
+              setLanguageState(custLang);
+            }
           }
         }
         return;

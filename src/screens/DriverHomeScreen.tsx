@@ -474,6 +474,13 @@ export const DriverHomeScreen: React.FC = () => {
             >
               {activeDriver.vehicleLabel || 'Pickup 1 Ton'} • {activeDriver.plateNumber || '48210 AD'}
             </p>
+            <p
+              className={`font-mono text-[10px] font-bold mt-0.5 truncate max-w-full ${
+                lightHeader ? 'text-slate-800 bg-white/85 px-2 py-0.5 rounded' : 'text-amber-200'
+              }`}
+            >
+              My Partner ID: {activeDriver.id} · My Service: drive
+            </p>
           </div>
 
           <div className="mt-2.5 flex items-center gap-2">

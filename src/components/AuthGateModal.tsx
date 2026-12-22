@@ -3,6 +3,10 @@ import { useGlobalCurrency } from '../context/CurrencyContext';
 import { translateDynamicMessage, useAppTranslations } from '../utils/appTranslations';
 import { CountryItem, findCountryByCode } from '../data/countriesData';
 import { ServiceItem } from '../data/servicesData';
+import {
+  COUNTRY_PHONE_MISMATCH_ERROR,
+  validatePhoneMatchesCountry,
+} from '../utils/countryMatching';
 import { getAllManagedServicesWithTaxiAndDelivery, useAdminPlatformData } from '../utils/adminServicesStore';
 import {
   recordReferralActivityEvent,
@@ -53,15 +57,21 @@ import {
   createPartnerSession,
   signInOrLinkCustomerFromFirebase,
   signInOrLinkPartnerFromFirebase,
+  syncCustomerFirebaseLoginToServer,
+  syncPartnerFirebaseLoginToServer,
   updateCustomerAccountFromAdmin,
   updatePartnerProfileAndDocs,
 } from '../utils/authStorage';
 import { analyzeImageFileQuality } from '../utils/documentSharpness';
-import type { ConfirmationResult } from 'firebase/auth';
+import type { ConfirmationResult, User } from 'firebase/auth';
 import {
   auth,
+  consumePendingGoogleRedirectResult,
+  ensureCustomerFirebaseAuthSession,
+  ensurePartnerFirebaseAuthAndSaveUserDoc,
   extractFriendlyErrorMessage,
   getFirebaseAuthorizedDomainsInfo,
+  rollbackNewlyCreatedFirebaseUser,
   saveCompletedUserProfileInFirestore,
   signInCustomerWithEmailPassword,
   signInWithGooglePopup,
@@ -75,6 +85,8 @@ import {
   verifyRealPhoneOtp,
 } from '../utils/phoneOtpAuth';
 import {
+  ensurePartnerLiveQueueListeners,
+  hydrateCustomersFromServer,
   hydratePartnerRegistrationsFromServer,
   patchPartnerApprovalOnServer,
   syncCustomerAccountToServer,
@@ -160,8 +172,8 @@ async function resizeImageToDataUrl(file: File): Promise<string> {
 function GoogleBrandIcon() {
   return (
     <svg
-      width="18"
-      height="18"
+      width="22"
+      height="22"
       viewBox="0 0 24 24"
       aria-hidden="true"
       className="shrink-0"
@@ -324,8 +336,8 @@ export function AuthGateModal({
 
   const [loginFormNonce, setLoginFormNonce] = useState(0);
   const [loginIdentifierMode, setLoginIdentifierMode] = useState<'mobile' | 'email'>('mobile');
+  const [signupContactMode, setSignupContactMode] = useState<'mobile' | 'email'>('mobile');
 
-  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const vehiclePhotoInputRef = useRef<HTMLInputElement | null>(null);
   const otpRefs = useRef<Array<HTMLInputElement | null>>([]);
   const otpConfirmRef = useRef<ConfirmationResult | null>(null);
@@ -375,6 +387,7 @@ export function AuthGateModal({
     setGoogleAuthBusy(false);
     setForgotPasswordTarget(null);
     setLoginIdentifierMode('mobile');
+    setSignupContactMode('mobile');
     setSelectedCountry(nextCountry);
     setPhotoPreview('');
     setName('');
@@ -602,6 +615,8 @@ export function AuthGateModal({
       }
       // Refresh partner directory quietly in background without locking or mutating active login inputs
       void hydratePartnerRegistrationsFromServer().catch(() => null);
+    } else {
+      void hydrateCustomersFromServer().catch(() => null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, initialStep, initialCustomerMode, initialPartnerMode, initialPartnerServiceId, pendingService?.id]);
@@ -653,12 +668,12 @@ export function AuthGateModal({
       loginScrollContainerRef.current.scrollTop = 0;
     }
 
-    const triggerAutoRefreshIfBlocked = (reason: string) => {
+    const triggerAutoRefreshIfBlocked = () => {
       if (typeof window === 'undefined') return;
       if (document.querySelector('[data-sc-country-modal="true"]')) return;
       if (document.querySelector('[data-sc-forgot-modal="true"]')) return;
 
-      // Step 1: Try instant non-destructive unfreeze first
+      // Non-destructive unfreeze only — never reload the whole page while the user is in the app
       unlockDocumentScrollAndPointers();
       customerSubmitRef.current = false;
       partnerSubmitRef.current = false;
@@ -667,53 +682,6 @@ export function AuthGateModal({
       setGoogleAuthBusy(false);
       setCustomerAuthSuccess(false);
       setPartnerAuthSuccess(false);
-      setForgotPasswordTarget(null);
-      setLoginFormNonce((n) => n + 1);
-
-      // Step 2: Check on next frame; if still stuck or busy was hung > 3s, persist target and reload cleanly (loop-guarded)
-      window.requestAnimationFrame(() => {
-        const mob = loginMobileInputRef.current;
-        const pwd = loginPasswordInputRef.current;
-        const stillDisabled = Boolean(mob?.disabled || mob?.readOnly || pwd?.disabled || pwd?.readOnly);
-        const cardEl = loginCardRef.current;
-        const isElementBlocked = (el: HTMLElement | null): boolean => {
-          if (!el || !cardEl) return true;
-          const rect = el.getBoundingClientRect();
-          if (rect.width <= 0 || rect.height <= 0) return true;
-          const cx = Math.min(Math.max(rect.left + rect.width / 2, 1), window.innerWidth - 1);
-          const cy = Math.min(Math.max(rect.top + rect.height / 2, 1), window.innerHeight - 1);
-          const hit = document.elementFromPoint(cx, cy);
-          return !hit || !cardEl.contains(hit);
-        };
-        const stillBlocked =
-          reason === 'busy-hung' ||
-          stillDisabled ||
-          isElementBlocked(mob) ||
-          isElementBlocked(pwd);
-        if (!stillBlocked) return;
-
-        try {
-          const prevRaw = window.sessionStorage.getItem(LOGIN_AUTORECOVER_STORAGE_KEY);
-          if (prevRaw) {
-            const prev = JSON.parse(prevRaw) as Partial<LoginAutoRecoverTarget>;
-            if (typeof prev.ts === 'number' && Date.now() - prev.ts < 12000 && (prev.attempts ?? 0) >= 1) {
-              return;
-            }
-          }
-          const payload: LoginAutoRecoverTarget = {
-            step,
-            customerMode,
-            partnerMode,
-            serviceId: selectedPartnerService?.id ?? pendingService?.id ?? null,
-            ts: Date.now(),
-            attempts: 1,
-          };
-          window.sessionStorage.setItem(LOGIN_AUTORECOVER_STORAGE_KEY, JSON.stringify(payload));
-          window.location.reload();
-        } catch {
-          // ignore storage errors
-        }
-      });
     };
 
     const watchdogTimer = window.setTimeout(() => {
@@ -749,11 +717,10 @@ export function AuthGateModal({
       );
 
       if (busyHung) {
-        triggerAutoRefreshIfBlocked('busy-hung');
         return;
       }
       if (inputLocked || scrollBlocked || isCovered(mob) || isCovered(pwd) || isCovered(countryBtn)) {
-        triggerAutoRefreshIfBlocked('box-blocked');
+        triggerAutoRefreshIfBlocked();
       }
     }, 3000);
 
@@ -832,27 +799,6 @@ export function AuthGateModal({
         setPassword('');
       }
     }
-  };
-
-  const handlePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setErrorMessage(null);
-    const check = validateCustomerOrPartnerPhotoFile(file);
-    if (!check.ok) {
-      setErrorMessage(check.error || 'Photo must be between 50KB and 8MB (8MP).');
-      e.target.value = '';
-      return;
-    }
-    try {
-      const dataUrl = await resizeImageToDataUrl(file);
-      setPhotoPreview(dataUrl);
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Could not load selected photo. Please try another image.'
-      );
-    }
-    e.target.value = '';
   };
 
   const handleVehiclePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -985,6 +931,11 @@ export function AuthGateModal({
       setErrorMessage('Please enter a valid mobile number before sending OTP.');
       return;
     }
+    const otpPhoneCheck = validatePhoneMatchesCountry(mobile, activeCountry.code);
+    if (!otpPhoneCheck.ok) {
+      setErrorMessage(COUNTRY_PHONE_MISMATCH_ERROR);
+      return;
+    }
 
     setOtpSendingBusy(true);
     try {
@@ -1063,7 +1014,120 @@ export function AuthGateModal({
         return;
       }
       if (verifyRes.user) {
-        void syncAuthenticatedUserDoc(verifyRes.user, 'customer').catch(() => {});
+        const otpCountry = selectedCountry ?? globalCountry;
+        const isPartnerOtpFlow = step === 'partner-form' || step === 'partner-select-service';
+        const formattedOtpMobile =
+          otpE164Ref.current ||
+          (mobile.trim().startsWith('+')
+            ? mobile.trim()
+            : `${otpCountry.dialCode} ${normalizeLocalDigits(mobile)}`);
+        const enteredName = name.trim();
+        const enteredEmail = customerEmail.trim().toLowerCase();
+        const resolvedOtpName =
+          enteredName ||
+          (verifyRes.user.displayName || '').trim() ||
+          (enteredEmail ? enteredEmail.split('@')[0] : '') ||
+          `${isPartnerOtpFlow ? 'Partner' : 'Customer'} ${formattedOtpMobile.replace(/\D/g, '').slice(-4) || 'User'}`;
+        try {
+          await syncAuthenticatedUserDoc(
+            verifyRes.user,
+            isPartnerOtpFlow ? 'partner' : 'customer',
+            {
+              name: resolvedOtpName,
+              fullName: resolvedOtpName,
+              mobileNumber: formattedOtpMobile,
+              ...(enteredEmail ? { email: enteredEmail } : {}),
+              country: otpCountry.code.toUpperCase() === 'AE' ? 'UAE' : otpCountry.name,
+              countryCode: otpCountry.code,
+              currency: otpCountry.currency,
+              ...(isPartnerOtpFlow && selectedPartnerService?.id
+                ? { serviceId: selectedPartnerService.id }
+                : {}),
+              status: 'approved',
+              profileCompleted: true,
+            }
+          );
+        } catch (err) {
+          console.warn(
+            '[AuthGateModal] Non-blocking users/{uid} profile sync warning on OTP verify:',
+            err
+          );
+        }
+
+        // Customer Mobile + OTP: instant account open right upon OTP verification (no waiting)
+        if (!isPartnerOtpFlow) {
+          const linked = signInOrLinkCustomerFromFirebase({
+            uid: verifyRes.user.uid,
+            name: resolvedOtpName,
+            email: enteredEmail || undefined,
+            phone: formattedOtpMobile,
+            photoUrl: photoPreview || verifyRes.user.photoURL || undefined,
+            country: otpCountry,
+          });
+          if (!linked.ok) {
+            setErrorMessage(linked.error);
+            if (linked.approvalStatus && linked.account) {
+              setCustomerStatusCard({
+                status: linked.approvalStatus,
+                customerId: linked.account.id,
+                name: linked.account.name,
+                mobile: linked.account.mobile,
+                rejectReason: linked.rejectReason,
+              });
+            }
+            return;
+          }
+          if (linked.session) {
+            void syncCustomerAccountToServer({
+              id: linked.account.id,
+              name: linked.account.name,
+              mobile: linked.account.mobile,
+              ...(linked.account.email ? { email: linked.account.email } : {}),
+              ...(linked.account.photoUrl ? { photoUrl: linked.account.photoUrl } : {}),
+              countryCode: linked.account.countryCode,
+              approvalStatus: 'approved',
+              autoVerified: true,
+              otpVerified: true,
+              source: 'phone_otp',
+              createdAt: linked.account.createdAt,
+            });
+            const cleanRefCode = signupReferralCode.trim().toUpperCase();
+            if (cleanRefCode) {
+              recordReferralActivityEvent({
+                action: 'JOIN',
+                senderReferralCode: cleanRefCode,
+                joinerId: linked.account.id,
+                joinerRole: 'customer',
+                joinerName: linked.account.name,
+                joinerPhone: linked.account.mobile,
+                joinerEmail: linked.account.email,
+                joinerCountryCode: linked.country.code,
+                channel: 'Customer OTP Signup',
+              });
+              try {
+                window.localStorage.removeItem('smartdrive_pending_ref');
+              } catch {
+                // ignore
+              }
+              setSignupReferralCode('');
+            }
+            if (pendingService) {
+              saveActiveServiceId(pendingService.id);
+            }
+            applyGlobalCountry(linked.country);
+            setOtpVerified(true);
+            setOtpInfoMessage('Mobile number verified ✓ Opening your account...');
+            setCustomerAuthSuccess(true);
+            onSessionChange(
+              linked.session,
+              pendingService,
+              pendingService
+                ? `Welcome ${linked.account.name}! Opening ${pendingService.title} (${linked.country.currency}).`
+                : `Welcome ${linked.account.name}! Account active (${linked.country.currency}).`
+            );
+            return;
+          }
+        }
       }
       setOtpVerified(true);
       setOtpInfoMessage('Mobile number verified via SMS OTP.');
@@ -1084,19 +1148,29 @@ export function AuthGateModal({
 
     if (customerMode === 'signup') {
       const cleanName = name.trim();
-      const cleanEmail = customerEmail.trim().toLowerCase();
-      const localDigits = normalizeLocalDigits(mobile);
+      const isEmailSignup = signupContactMode === 'email';
+      const cleanEmail = isEmailSignup ? customerEmail.trim().toLowerCase() : '';
+      const hasMobileInput = !isEmailSignup && mobile.trim().length > 0;
+      const localDigits = hasMobileInput ? normalizeLocalDigits(mobile, signupCountry) : '';
       if (cleanName.length < 2) {
         setErrorMessage('Please enter your full name.');
         return;
       }
-      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        setErrorMessage('Please enter a valid email address.');
-        return;
-      }
-      if (localDigits.length < 6) {
-        setErrorMessage('Please enter a valid mobile number.');
-        return;
+      if (isEmailSignup) {
+        if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+          setErrorMessage('Please enter a valid email address.');
+          return;
+        }
+      } else {
+        if (!hasMobileInput || localDigits.length < 6) {
+          setErrorMessage('Please enter a valid mobile number.');
+          return;
+        }
+        const signupPhoneCheck = validatePhoneMatchesCountry(mobile, signupCountry.code);
+        if (!signupPhoneCheck.ok) {
+          setErrorMessage(COUNTRY_PHONE_MISMATCH_ERROR);
+          return;
+        }
       }
       if (!password || password.length < 6) {
         setErrorMessage('Password must be at least 6 characters.');
@@ -1106,7 +1180,11 @@ export function AuthGateModal({
 
     if (customerMode === 'login') {
       if (!mobile.trim()) {
-        setErrorMessage('Please enter your mobile number or email.');
+        setErrorMessage(
+          loginIdentifierMode === 'email'
+            ? 'Please enter your email address.'
+            : 'Please enter your mobile number.'
+        );
         return;
       }
       if (!password) {
@@ -1120,27 +1198,35 @@ export function AuthGateModal({
     setCustomerAuthSuccess(false);
     try {
       if (customerMode === 'signup') {
-        const cleanEmail = customerEmail.trim().toLowerCase();
+        const isEmailSignup = signupContactMode === 'email';
+        const cleanEmail = isEmailSignup ? customerEmail.trim().toLowerCase() : '';
         const cleanName = name.trim();
-        const fullMobileForFirestore = mobile.trim().startsWith('+')
-          ? mobile.trim()
-          : `${signupCountry.dialCode} ${normalizeLocalDigits(mobile)}`;
+        const signupMobileRaw = isEmailSignup ? '' : mobile;
+        const signupDigits = signupMobileRaw.trim()
+          ? normalizeLocalDigits(signupMobileRaw, signupCountry)
+          : '';
+        const fullMobileForFirestore =
+          signupDigits.length >= 6
+            ? signupMobileRaw.trim().startsWith('+')
+              ? signupMobileRaw.trim()
+              : `${signupCountry.dialCode} ${signupDigits}`
+            : '';
         const firestoreCountryName =
           signupCountry.code.toUpperCase() === 'AE' ? 'UAE' : signupCountry.name;
 
         const localConflict = findDuplicateAccountConflict({
           country: signupCountry,
-          mobile,
-          email: cleanEmail,
+          mobile: signupDigits.length >= 6 ? signupMobileRaw : undefined,
+          email: cleanEmail || undefined,
         });
         if (localConflict.conflict) {
-          setErrorMessage(ALREADY_REGISTERED_ERROR);
+          setErrorMessage(localConflict.error || ALREADY_REGISTERED_ERROR);
           return;
         }
 
         const serverAvail = await checkAccountAvailabilityViaServer({
-          mobile: fullMobileForFirestore,
-          email: cleanEmail,
+          mobile: fullMobileForFirestore || undefined,
+          email: cleanEmail || undefined,
           countryCode: signupCountry.code,
           dialCode: signupCountry.dialCode,
         });
@@ -1153,23 +1239,39 @@ export function AuthGateModal({
           custProfilePhoto ||
           (photoPreview ? { url: photoPreview, filePath: 'profile_photo.jpg' } : null);
 
-        const fbSignUp = await signUpCustomerWithEmailPassword({
-          email: cleanEmail,
-          password,
-          fullName: cleanName,
-          mobileNumber: fullMobileForFirestore,
-          country: firestoreCountryName,
-          countryCode: signupCountry.code,
-          currency: signupCountry.currency,
-          photoUrl: resolvedProfileAsset?.firebaseUrl || resolvedProfileAsset?.url || photoPreview || undefined,
-        });
-        if (!fbSignUp.ok || !fbSignUp.user) {
-          setErrorMessage(
-            fbSignUp.errorCode === 'auth/email-already-in-use'
-              ? ALREADY_REGISTERED_ERROR
-              : fbSignUp.error || 'Could not create customer account.'
-          );
-          return;
+        let fbUserUid = !isEmailSignup ? auth.currentUser?.uid || '' : '';
+        let createdNewFirebaseUser = false;
+
+        if (isEmailSignup && cleanEmail) {
+          let fbSignUp = await signUpCustomerWithEmailPassword({
+            email: cleanEmail,
+            password,
+            fullName: cleanName,
+            mobileNumber: fullMobileForFirestore,
+            country: firestoreCountryName,
+            countryCode: signupCountry.code,
+            currency: signupCountry.currency,
+            photoUrl: resolvedProfileAsset?.firebaseUrl || resolvedProfileAsset?.url || photoPreview || undefined,
+          });
+          createdNewFirebaseUser = Boolean(fbSignUp.createdNewUser);
+          // Recover orphaned Firebase Auth accounts when SQLite + local confirmed email isn't registered yet
+          if (!fbSignUp.ok && fbSignUp.errorCode === 'auth/email-already-in-use') {
+            const orphanRecover = await signInCustomerWithEmailPassword(cleanEmail, password);
+            if (orphanRecover.ok && orphanRecover.user) {
+              fbSignUp = { ok: true, user: orphanRecover.user, createdNewUser: false };
+              createdNewFirebaseUser = false;
+            } else {
+              setErrorMessage(
+                'This Gmail is already registered in Google/Firebase. Please switch to Log In with your password, tap Continue with Google, or use Forgot Password.'
+              );
+              return;
+            }
+          }
+          if (!fbSignUp.ok || !fbSignUp.user) {
+            setErrorMessage(fbSignUp.error || 'Could not create customer account.');
+            return;
+          }
+          fbUserUid = fbSignUp.user.uid;
         }
 
         const custDocUrlsMap: Record<string, string> = {};
@@ -1183,7 +1285,7 @@ export function AuthGateModal({
           firebaseLinked: boolean;
           status: 'approved';
         }> = [];
-        const targetOwnerId = fbSignUp.user.uid;
+        const targetOwnerId = fbUserUid;
         const slotsToProcess: Array<{
           docKey: string;
           label: string;
@@ -1232,14 +1334,17 @@ export function AuthGateModal({
         const reg = registerCustomer(
           signupCountry,
           cleanName,
-          mobile,
+          signupMobileRaw,
           password,
           resolvedProfileAsset?.url || photoPreview || undefined,
-          fbSignUp.user.uid,
-          cleanEmail,
+          fbUserUid || undefined,
+          cleanEmail || undefined,
           customerDocsPayload
         );
         if (!reg.ok) {
+          if (createdNewFirebaseUser && fbUserUid) {
+            await rollbackNewlyCreatedFirebaseUser(fbUserUid);
+          }
           setErrorMessage(reg.error);
           return;
         }
@@ -1253,7 +1358,7 @@ export function AuthGateModal({
           id: accountId,
           name: accountName,
           phone: accountMobile,
-          email: cleanEmail,
+          email: cleanEmail || undefined,
           password,
           countryCode: accountCountry.code,
           customerCountry: accountCountry.name,
@@ -1263,6 +1368,9 @@ export function AuthGateModal({
         });
         if (!srvRes.ok) {
           rollbackLocalCustomerAccount(accountId);
+          if (createdNewFirebaseUser && fbUserUid) {
+            await rollbackNewlyCreatedFirebaseUser(fbUserUid);
+          }
           setErrorMessage(srvRes.error);
           return;
         }
@@ -1344,11 +1452,14 @@ export function AuthGateModal({
 
       const trimmedMobile = mobile.trim();
       const isEmailLogin = trimmedMobile.includes('@');
-      const explicitCustomerCountry =
-        !isEmailLogin && (trimmedMobile.startsWith('+') || trimmedMobile.startsWith('00'))
-          ? inferCountryFromPhone(trimmedMobile)
-          : null;
-      const loginCountry = explicitCustomerCountry ?? selectedCountry ?? globalCountry;
+      const loginCountry = selectedCountry ?? globalCountry;
+      if (!isEmailLogin) {
+        const loginPhoneCheck = validatePhoneMatchesCountry(trimmedMobile, loginCountry.code);
+        if (!loginPhoneCheck.ok) {
+          setErrorMessage(COUNTRY_PHONE_MISMATCH_ERROR);
+          return;
+        }
+      }
 
       let fbEmailLoginRes: Awaited<ReturnType<typeof signInCustomerWithEmailPassword>> | null = null;
       if (isEmailLogin) {
@@ -1368,13 +1479,60 @@ export function AuthGateModal({
           const fbDoc = fbEmailLoginRes.userData;
           const resolvedCountry =
             findCountryByCode(fbDoc?.countryCode || '') ?? loginCountry;
+          await hydrateCustomersFromServer().catch(() => {});
+          const fbIdToken = await fbUser.getIdToken().catch(() => '');
+          let canonicalCustomerId = fbUser.uid;
+          let serverName = fbDoc?.fullName || fbDoc?.name || fbUser.displayName || '';
+          let serverPhone = fbDoc?.mobileNumber || fbDoc?.phoneNumber || fbUser.phoneNumber || '';
+          let serverPhoto = fbDoc?.photoUrl || fbUser.photoURL || undefined;
+          let serverCountry = resolvedCountry;
+          if (fbIdToken) {
+            const srvFbSync = await syncCustomerFirebaseLoginToServer({
+              firebaseIdToken: fbIdToken,
+              countryCode: resolvedCountry.code,
+              name: serverName,
+              phone: serverPhone || undefined,
+              city: fbDoc?.country || undefined,
+              photoUrl: serverPhoto,
+              verifiedPassword: password,
+            });
+            if (!srvFbSync.ok) {
+              setErrorMessage(srvFbSync.error);
+              if (srvFbSync.approvalStatus) {
+                setCustomerStatusCard({
+                  status: srvFbSync.approvalStatus,
+                  customerId: canonicalCustomerId,
+                  name: serverName || trimmedMobile,
+                  mobile: trimmedMobile,
+                  rejectReason: srvFbSync.rejectReason,
+                });
+              }
+              return;
+            }
+            if (srvFbSync.customer?.id) {
+              canonicalCustomerId = srvFbSync.customer.id;
+              serverName = srvFbSync.customer.name || serverName;
+              serverPhone = srvFbSync.customer.mobile || serverPhone;
+              serverPhoto = srvFbSync.customer.photoUrl || serverPhoto;
+              if (srvFbSync.customer.countryCode) {
+                serverCountry = findCountryByCode(srvFbSync.customer.countryCode) ?? serverCountry;
+              }
+            }
+          }
+          if (serverCountry.code && serverPhone && serverPhone.replace(/\D/g, '').length >= 6) {
+            const storedFbCheck = validatePhoneMatchesCountry(serverPhone, serverCountry.code);
+            if (!storedFbCheck.ok) {
+              setErrorMessage(COUNTRY_PHONE_MISMATCH_ERROR);
+              return;
+            }
+          }
           const linked = signInOrLinkCustomerFromFirebase({
-            uid: fbUser.uid,
-            name: fbDoc?.fullName || fbDoc?.name || fbUser.displayName || '',
+            uid: canonicalCustomerId,
+            name: serverName,
             email: fbUser.email || trimmedMobile,
-            phone: fbDoc?.mobileNumber || fbDoc?.phoneNumber || fbUser.phoneNumber || undefined,
-            photoUrl: fbDoc?.photoUrl || fbUser.photoURL || undefined,
-            country: resolvedCountry,
+            phone: serverPhone || undefined,
+            photoUrl: serverPhoto,
+            country: serverCountry,
           });
           if (!linked.ok) {
             setErrorMessage(linked.error);
@@ -1389,17 +1547,6 @@ export function AuthGateModal({
             }
             return;
           }
-          await registerCustomerViaServer({
-            id: linked.account.id,
-            name: linked.account.name,
-            phone: linked.account.mobile,
-            email: linked.account.email || trimmedMobile,
-            password,
-            countryCode: resolvedCountry.code,
-            customerCountry: resolvedCountry.name,
-            customerCountryCode: resolvedCountry.dialCode,
-            photoUrl: linked.account.photoUrl,
-          });
           if (fbDoc?.status === 'blocked' || fbDoc?.status === 'rejected') {
             setCustomerStatusCard({
               status: fbDoc.status,
@@ -1410,18 +1557,25 @@ export function AuthGateModal({
             return;
           }
           if (linked.session) {
-            applyGlobalCountry(resolvedCountry);
+            applyGlobalCountry(linked.country);
             setCustomerAuthSuccess(true);
             onSessionChange(
               linked.session,
               pendingService,
-              `Signed in as ${linked.account.name} (${resolvedCountry.currency}).`
+              `Signed in as ${linked.account.name} (${linked.country.currency}).`
             );
             return;
           }
         }
 
-        if (isEmailLogin && fbEmailLoginRes && !fbEmailLoginRes.ok && fbEmailLoginRes.error) {
+        const serverHasAccountGuidance =
+          Boolean(result.error) &&
+          (result.approvalStatus !== undefined ||
+            result.error.toLowerCase().includes('no password set') ||
+            result.error.toLowerCase().includes('rejected') ||
+            result.error.toLowerCase().includes('blocked') ||
+            result.error.toLowerCase().includes('incorrect password'));
+        if (isEmailLogin && !serverHasAccountGuidance && fbEmailLoginRes && !fbEmailLoginRes.ok && fbEmailLoginRes.error) {
           setErrorMessage(fbEmailLoginRes.error);
           return;
         }
@@ -1434,9 +1588,6 @@ export function AuthGateModal({
           setCustIdExpiry(result.account.idExpiryDate || '');
           setCustIdFront(result.account.idFrontPhoto || null);
           setCustIdBack(result.account.idBackPhoto || null);
-          if (result.approvalStatus === 'pending') {
-            setCustomerSignupNotice('Account submitted for approval');
-          }
           setCustomerStatusCard({
             status: result.approvalStatus,
             customerId: result.account.id,
@@ -1448,6 +1599,19 @@ export function AuthGateModal({
           });
         }
         return;
+      }
+
+      if (result.session.customer) {
+        await ensureCustomerFirebaseAuthSession({
+          name: result.session.customer.name,
+          mobileNumber: result.session.customer.mobile,
+          email: result.session.customer.email,
+          password,
+          country: result.country.code.toUpperCase() === 'AE' ? 'UAE' : result.country.name,
+          countryCode: result.country.code,
+          currency: result.country.currency,
+          photoUrl: result.session.customer.photoUrl,
+        });
       }
 
       if (pendingService) {
@@ -1490,6 +1654,11 @@ export function AuthGateModal({
       setErrorMessage('Please enter a valid mobile number.');
       return;
     }
+    const googlePhoneCheck = validatePhoneMatchesCountry(mobile, activeCountry.code);
+    if (!googlePhoneCheck.ok) {
+      setErrorMessage(COUNTRY_PHONE_MISMATCH_ERROR);
+      return;
+    }
     if (password && password.length < 6) {
       setErrorMessage('Password must be at least 6 characters.');
       return;
@@ -1525,7 +1694,7 @@ export function AuthGateModal({
         return;
       }
 
-      const targetRole = googleCompleteProfile.role === 'partner' ? 'driver' : 'customer';
+      const targetRole = googleCompleteProfile.role === 'partner' ? 'partner' : 'customer';
       const saveRes = await saveCompletedUserProfileInFirestore({
         uid: googleCompleteProfile.uid,
         fullName: cleanName,
@@ -1535,12 +1704,17 @@ export function AuthGateModal({
         countryCode: activeCountry.code,
         currency: activeCountry.currency,
         role: targetRole,
-        status: targetRole === 'customer' ? 'approved' : 'pending',
+        ...(targetRole === 'partner' && (googleCompleteProfile.serviceId || selectedPartnerService?.id)
+          ? { serviceId: googleCompleteProfile.serviceId || selectedPartnerService?.id }
+          : {}),
+        status: 'approved',
         photoUrl: googleCompleteProfile.photoUrl,
+      }).catch((err): { ok: boolean; error?: string } => {
+        console.warn('[AuthGateModal] Non-blocking profile save warning:', err);
+        return { ok: true, error: undefined };
       });
       if (!saveRes.ok) {
-        setErrorMessage(saveRes.error || 'Could not save your profile. Please try again.');
-        return;
+        console.warn('[AuthGateModal] Continuing despite non-blocking users/{uid} warning:', saveRes.error);
       }
 
       const custDocUrlsMap: Record<string, string> = {};
@@ -1740,6 +1914,356 @@ export function AuthGateModal({
     }
   };
 
+  const completeGoogleCustomerUser = async (user: User) => {
+    const targetCountry = selectedCountry ?? globalCountry;
+    await hydrateCustomersFromServer().catch(() => {});
+    const syncRes = await syncOrCreateGoogleUserDoc(user, 'customer', {
+      country: targetCountry.code.toUpperCase() === 'AE' ? 'UAE' : targetCountry.name,
+      countryCode: targetCountry.code,
+      currency: targetCountry.currency,
+    }).catch((err) => {
+      console.warn('[AuthGateModal] Non-blocking Google customer profile sync warning:', err);
+      return {
+        ok: true,
+        created: false,
+        needsProfileCompletion: false,
+        userData: undefined,
+        error: undefined as string | undefined,
+      };
+    });
+    if (!syncRes.ok) {
+      console.warn('[AuthGateModal] Continuing Google customer login despite profile sync warning:', syncRes.error);
+    }
+
+    if (syncRes.needsProfileCompletion) {
+      setName(syncRes.userData?.fullName || user.displayName || '');
+      setCustomerEmail(syncRes.userData?.email || user.email || '');
+      setMobile(syncRes.userData?.mobileNumber || user.phoneNumber || '');
+      setPassword('');
+      setSelectedCountry(targetCountry);
+      setGoogleCompleteProfile({
+        uid: user.uid,
+        email: syncRes.userData?.email || user.email || '',
+        photoUrl: user.photoURL || undefined,
+        role: 'customer',
+      });
+      return;
+    }
+
+    // Reconcile existing customer account by Email or UID on server BEFORE creating local session
+    let canonicalCustId = user.uid;
+    let resolvedCustName = syncRes.userData?.fullName || user.displayName || '';
+    let resolvedCustEmail = syncRes.userData?.email || user.email || undefined;
+    let resolvedCustPhone = syncRes.userData?.mobileNumber || user.phoneNumber || undefined;
+    let resolvedCustPhoto = syncRes.userData?.photoUrl || user.photoURL || undefined;
+    let resolvedCustCountry = targetCountry;
+
+    const fbIdToken = await user.getIdToken().catch(() => '');
+    if (fbIdToken) {
+      const srvFbSync = await syncCustomerFirebaseLoginToServer({
+        firebaseIdToken: fbIdToken,
+        countryCode: targetCountry.code,
+        name: resolvedCustName || undefined,
+        phone: resolvedCustPhone || undefined,
+        photoUrl: resolvedCustPhoto || undefined,
+      });
+      if (!srvFbSync.ok) {
+        setErrorMessage(srvFbSync.error);
+        if (srvFbSync.approvalStatus) {
+          setCustomerStatusCard({
+            status: srvFbSync.approvalStatus,
+            name: resolvedCustName || resolvedCustEmail || 'Customer',
+            mobile: resolvedCustEmail || resolvedCustPhone || '',
+            rejectReason: srvFbSync.rejectReason,
+          });
+        }
+        return;
+      }
+      if (srvFbSync.customer?.id) {
+        canonicalCustId = srvFbSync.customer.id;
+        resolvedCustName = srvFbSync.customer.name || resolvedCustName;
+        resolvedCustEmail = srvFbSync.customer.email || resolvedCustEmail;
+        resolvedCustPhone = srvFbSync.customer.mobile || resolvedCustPhone;
+        resolvedCustPhoto = srvFbSync.customer.photoUrl || resolvedCustPhoto;
+        if (srvFbSync.customer.countryCode) {
+          resolvedCustCountry = findCountryByCode(srvFbSync.customer.countryCode) ?? resolvedCustCountry;
+        }
+      }
+    }
+
+    let linked = signInOrLinkCustomerFromFirebase({
+      uid: canonicalCustId,
+      name: resolvedCustName,
+      email: resolvedCustEmail,
+      phone: resolvedCustPhone,
+      photoUrl: resolvedCustPhoto,
+      country: resolvedCustCountry,
+    });
+
+    if (!linked.ok) {
+      setErrorMessage(linked.error);
+      if (linked.approvalStatus && linked.account) {
+        setCustomerStatusCard({
+          status: linked.approvalStatus,
+          name: linked.account.name,
+          mobile: linked.account.email || linked.account.mobile,
+          rejectReason: linked.rejectReason,
+        });
+      }
+      return;
+    }
+
+    const srvCustomer = await syncCustomerAccountToServer({
+      id: linked.account.id,
+      name: linked.account.name,
+      mobile: linked.account.mobile,
+      email: linked.account.email,
+      photoUrl: linked.account.photoUrl,
+      countryCode: linked.account.countryCode,
+      approvalStatus: linked.account.approvalStatus || 'approved',
+      autoVerified: linked.account.autoVerified ?? true,
+      otpVerified: true,
+      source: 'google',
+      createdAt: linked.account.createdAt,
+    });
+
+    // Re-evaluate local link if server holds an updated Admin approval/rejection status
+    if (srvCustomer?.approvalStatus && srvCustomer.approvalStatus !== linked.account.approvalStatus) {
+      linked = signInOrLinkCustomerFromFirebase({
+        uid: linked.account.id,
+        name: resolvedCustName || linked.account.name,
+        email: resolvedCustEmail || linked.account.email,
+        phone: resolvedCustPhone || linked.account.mobile,
+        photoUrl: resolvedCustPhoto || linked.account.photoUrl,
+        country: resolvedCustCountry,
+      });
+    }
+
+    if (!linked.ok) {
+      setErrorMessage(linked.error);
+      if (linked.approvalStatus && linked.account) {
+        setCustomerStatusCard({
+          status: linked.approvalStatus,
+          name: linked.account.name,
+          mobile: linked.account.email || linked.account.mobile,
+          rejectReason: linked.rejectReason,
+        });
+      }
+      return;
+    }
+
+    applyGlobalCountry(linked.country);
+    if (!linked.session) {
+      setErrorMessage('Could not start customer session. Please try again.');
+      return;
+    }
+
+    if (pendingService) {
+      saveActiveServiceId(pendingService.id);
+    }
+    const customerName = linked.session.customer?.name ?? 'Customer';
+    onSessionChange(
+      linked.session,
+      pendingService,
+      pendingService
+        ? `Signed in with Google (${customerName}). Opening ${pendingService.title} with Live Sync.`
+        : `Signed in with Google (${customerName}) · Real-time cross-device booking active.`
+    );
+  };
+
+  const completeGooglePartnerUser = async (user: User, service: ServiceItem) => {
+    const targetCountry = selectedCountry ?? globalCountry;
+    await hydratePartnerRegistrationsFromServer().catch(() => {});
+    const syncRes = await syncOrCreateGoogleUserDoc(user, 'partner', {
+      country: targetCountry.code.toUpperCase() === 'AE' ? 'UAE' : targetCountry.name,
+      countryCode: targetCountry.code,
+      currency: targetCountry.currency,
+      serviceId: service.id,
+    }).catch((err) => {
+      console.warn('[AuthGateModal] Non-blocking Google partner profile sync warning:', err);
+      return {
+        ok: true,
+        created: false,
+        needsProfileCompletion: false,
+        userData: undefined,
+        error: undefined as string | undefined,
+      };
+    });
+    if (!syncRes.ok) {
+      console.warn('[AuthGateModal] Continuing Google partner login despite profile sync warning:', syncRes.error);
+    }
+
+    let canonicalPartnerId = user.uid;
+    let resolvedService = service;
+    let resolvedPartnerName = syncRes.userData?.fullName || user.displayName || '';
+    let resolvedPartnerEmail = syncRes.userData?.email || user.email || undefined;
+    let resolvedPartnerPhone = syncRes.userData?.mobileNumber || user.phoneNumber || undefined;
+    let resolvedPartnerPhoto = syncRes.userData?.photoUrl || user.photoURL || undefined;
+    let resolvedPartnerCountry = targetCountry;
+
+    const fbIdToken = await user.getIdToken().catch(() => '');
+    if (fbIdToken) {
+      const srvPartnerSync = await syncPartnerFirebaseLoginToServer({
+        firebaseIdToken: fbIdToken,
+        serviceId: service.id,
+        countryCode: targetCountry.code,
+        name: resolvedPartnerName || undefined,
+        phone: resolvedPartnerPhone || undefined,
+        photoUrl: resolvedPartnerPhoto || undefined,
+      });
+      if (!srvPartnerSync.ok) {
+        setErrorMessage(srvPartnerSync.error);
+        if (srvPartnerSync.approvalStatus && srvPartnerSync.partner) {
+          setPartnerStatusCard({
+            status: srvPartnerSync.approvalStatus,
+            partnerId: srvPartnerSync.partner.id || user.uid,
+            partnerName: srvPartnerSync.partner.name || resolvedPartnerName || 'Partner',
+            mobile: srvPartnerSync.partner.email || srvPartnerSync.partner.mobile || '',
+            serviceTitle: service.title,
+            rejectReason: srvPartnerSync.rejectReason,
+            docStatuses: [],
+          });
+        }
+        return;
+      }
+      if (srvPartnerSync.partner?.id) {
+        canonicalPartnerId = srvPartnerSync.partner.id;
+        resolvedPartnerName = srvPartnerSync.partner.name || resolvedPartnerName;
+        resolvedPartnerEmail = srvPartnerSync.partner.email || resolvedPartnerEmail;
+        resolvedPartnerPhone = srvPartnerSync.partner.mobile || resolvedPartnerPhone;
+        resolvedPartnerPhoto = srvPartnerSync.partner.photoUrl || resolvedPartnerPhoto;
+        if (srvPartnerSync.partner.countryCode) {
+          resolvedPartnerCountry =
+            findCountryByCode(srvPartnerSync.partner.countryCode) ?? resolvedPartnerCountry;
+        }
+        if (srvPartnerSync.partner.serviceId) {
+          resolvedService =
+            findPartnerServiceById(srvPartnerSync.partner.serviceId) || resolvedService;
+        }
+      }
+    }
+
+    const linked = signInOrLinkPartnerFromFirebase({
+      uid: canonicalPartnerId,
+      serviceId: resolvedService.id,
+      name: resolvedPartnerName,
+      email: resolvedPartnerEmail,
+      phone: resolvedPartnerPhone,
+      photoUrl: resolvedPartnerPhoto,
+      country: resolvedPartnerCountry,
+    });
+    if (!linked.ok) {
+      setErrorMessage(linked.error);
+      if (linked.approvalStatus && linked.account) {
+        setPartnerStatusCard({
+          status: linked.approvalStatus,
+          partnerId: linked.account.id,
+          partnerName: linked.account.name,
+          mobile: linked.account.email || linked.account.mobile,
+          serviceTitle: resolvedService.title,
+          rejectReason: linked.rejectReason,
+          docStatuses: [],
+        });
+      }
+      return;
+    }
+
+    const rawStatus = linked.account.approvalStatus || 'approved';
+    const status =
+      rawStatus === 'rejected' ||
+      rawStatus === 'blocked' ||
+      rawStatus === 'cancelled' ||
+      rawStatus === 'suspended'
+        ? rawStatus
+        : 'approved';
+    syncRegisteredPartnerToAdminPanel(linked.account);
+    if (linked.account.serviceId === 'delivery') {
+      syncDeliveryRiderFromPartnerAccount(linked.account);
+    }
+    syncPartnerAccountToServer({
+      id: linked.account.id,
+      serviceId: linked.account.serviceId,
+      name: linked.account.name,
+      phone: linked.account.mobile,
+      email: linked.account.email,
+      photoUrl: linked.account.photoUrl,
+      countryCode: linked.account.countryCode,
+      vehicleDetails: linked.account.vehicleDetails,
+      registrationProfile: linked.account.registrationProfile,
+      approvalStatus: status,
+      isOnline: status === 'approved',
+    });
+    applyGlobalCountry(linked.country);
+
+    if (!linked.session) {
+      setErrorMessage('Could not start partner session. Please try again.');
+      return;
+    }
+
+    await upsertPartnerDirectoryToFirestore({
+      partnerId: linked.account.id,
+      serviceId: linked.account.serviceId,
+      name: linked.account.name,
+      countryCode: linked.account.countryCode,
+      approvalStatus:
+        status === 'blocked'
+          ? 'suspended'
+          : status === 'cancelled'
+            ? 'rejected'
+            : status,
+      isOnline: status === 'approved',
+    });
+    saveActiveServiceId(resolvedService.id);
+    onSessionChange(
+      linked.session,
+      resolvedService,
+      `${resolvedService.title} Partner - Welcome Back`
+    );
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    void (async () => {
+      const redir = await consumePendingGoogleRedirectResult();
+      if (!active || !redir.pending) return;
+      if (redir.context?.target !== 'customer' && redir.context?.target !== 'partner') return;
+      if (!redir.ok || !redir.user) {
+        if (redir.error) {
+          setErrorMessage(redir.error);
+          if (redir.errorCode === 'auth/unauthorized-domain') {
+            setUnauthorizedDomainHelp(getFirebaseAuthorizedDomainsInfo());
+          }
+        }
+        return;
+      }
+      setGoogleAuthBusy(true);
+      try {
+        if (redir.context.target === 'partner') {
+          const targetSvc =
+            findPartnerServiceById(redir.context.serviceId) ?? selectedPartnerService ?? pendingService;
+          if (targetSvc) {
+            await completeGooglePartnerUser(redir.user, targetSvc);
+          } else {
+            setErrorMessage('Please select your partner service to complete Google sign-in.');
+          }
+        } else {
+          await completeGoogleCustomerUser(redir.user);
+        }
+      } catch (err) {
+        if (active) {
+          setErrorMessage(extractFriendlyErrorMessage(err, 'Google sign-in failed.'));
+        }
+      } finally {
+        if (active) setGoogleAuthBusy(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
   const handleGoogleCustomerAuth = async () => {
     setErrorMessage(null);
     setCustomerStatusCard(null);
@@ -1748,7 +2272,8 @@ export function AuthGateModal({
     setCopiedDomain(false);
     setGoogleAuthBusy(true);
     try {
-      const res = await signInWithGooglePopup();
+      const res = await signInWithGooglePopup({ target: 'customer' });
+      if (res.redirected) return;
       if (!res.ok || !res.user) {
         setErrorMessage(res.error || 'Google sign-in failed.');
         if (res.errorCode === 'auth/unauthorized-domain') {
@@ -1756,116 +2281,7 @@ export function AuthGateModal({
         }
         return;
       }
-      const targetCountry = selectedCountry ?? globalCountry;
-      const syncRes = await syncOrCreateGoogleUserDoc(res.user, 'customer', {
-        country: targetCountry.code.toUpperCase() === 'AE' ? 'UAE' : targetCountry.name,
-        countryCode: targetCountry.code,
-        currency: targetCountry.currency,
-      });
-      if (!syncRes.ok) {
-        setErrorMessage(syncRes.error || 'Could not sync your Google account. Please try again.');
-        return;
-      }
-
-      if (syncRes.needsProfileCompletion) {
-        setName(syncRes.userData?.fullName || res.user.displayName || '');
-        setCustomerEmail(syncRes.userData?.email || res.user.email || '');
-        setMobile(syncRes.userData?.mobileNumber || res.user.phoneNumber || '');
-        setPassword('');
-        setSelectedCountry(targetCountry);
-        setGoogleCompleteProfile({
-          uid: res.user.uid,
-          email: syncRes.userData?.email || res.user.email || '',
-          photoUrl: res.user.photoURL || undefined,
-          role: 'customer',
-        });
-        return;
-      }
-
-      let linked = signInOrLinkCustomerFromFirebase({
-        uid: res.user.uid,
-        name: syncRes.userData?.fullName || res.user.displayName || '',
-        email: syncRes.userData?.email || res.user.email || undefined,
-        phone: syncRes.userData?.mobileNumber || res.user.phoneNumber || undefined,
-        photoUrl: syncRes.userData?.photoUrl || res.user.photoURL || undefined,
-        country: targetCountry,
-      });
-
-      if (!linked.ok) {
-        setErrorMessage(linked.error);
-        if (linked.approvalStatus && linked.account) {
-          setCustomerStatusCard({
-            status: linked.approvalStatus,
-            name: linked.account.name,
-            mobile: linked.account.email || linked.account.mobile,
-            rejectReason: linked.rejectReason,
-          });
-        }
-        return;
-      }
-
-      const srvCustomer = await syncCustomerAccountToServer({
-        id: linked.account.id,
-        name: linked.account.name,
-        mobile: linked.account.mobile,
-        email: linked.account.email,
-        photoUrl: linked.account.photoUrl,
-        countryCode: linked.account.countryCode,
-        approvalStatus: linked.account.approvalStatus || 'approved',
-        autoVerified: linked.account.autoVerified ?? true,
-        otpVerified: true,
-        source: 'google',
-        createdAt: linked.account.createdAt,
-      });
-
-      // Re-evaluate local link if server holds an updated Admin approval/rejection status
-      if (srvCustomer?.approvalStatus && srvCustomer.approvalStatus !== linked.account.approvalStatus) {
-        linked = signInOrLinkCustomerFromFirebase({
-          uid: linked.account.id,
-          name: syncRes.userData?.fullName || res.user.displayName || linked.account.name,
-          email: res.user.email || linked.account.email,
-          phone: syncRes.userData?.mobileNumber || res.user.phoneNumber || linked.account.mobile,
-          photoUrl: res.user.photoURL || linked.account.photoUrl,
-          country: targetCountry,
-        });
-      }
-
-      if (!linked.ok) {
-        setErrorMessage(linked.error);
-        if (linked.approvalStatus && linked.account) {
-          setCustomerStatusCard({
-            status: linked.approvalStatus,
-            name: linked.account.name,
-            mobile: linked.account.email || linked.account.mobile,
-            rejectReason: linked.rejectReason,
-          });
-        }
-        return;
-      }
-
-      applyGlobalCountry(linked.country);
-      if (linked.pendingApproval || !linked.session) {
-        setCustomerSignupNotice('Account submitted for approval');
-        setCustomerStatusCard({
-          status: 'pending',
-          customerId: linked.account.id,
-          name: linked.account.name,
-          mobile: linked.account.email || linked.account.mobile,
-        });
-        return;
-      }
-
-      if (pendingService) {
-        saveActiveServiceId(pendingService.id);
-      }
-      const customerName = linked.session.customer?.name ?? 'Customer';
-      onSessionChange(
-        linked.session,
-        pendingService,
-        pendingService
-          ? `Signed in with Google (${customerName}). Opening ${pendingService.title} with Live Sync.`
-          : `Signed in with Google (${customerName}) · Real-time cross-device booking active.`
-      );
+      await completeGoogleCustomerUser(res.user);
     } catch (err) {
       setErrorMessage(extractFriendlyErrorMessage(err, 'Google sign-in failed.'));
     } finally {
@@ -1881,7 +2297,11 @@ export function AuthGateModal({
     setPartnerStatusCard(null);
     setGoogleAuthBusy(true);
     try {
-      const res = await signInWithGooglePopup();
+      const res = await signInWithGooglePopup({
+        target: 'partner',
+        serviceId: selectedPartnerService.id,
+      });
+      if (res.redirected) return;
       if (!res.ok || !res.user) {
         setErrorMessage(res.error || 'Google sign-in failed.');
         if (res.errorCode === 'auth/unauthorized-domain') {
@@ -1889,88 +2309,7 @@ export function AuthGateModal({
         }
         return;
       }
-      const targetCountry = selectedCountry ?? globalCountry;
-      const syncRes = await syncOrCreateGoogleUserDoc(res.user, 'driver', {
-        country: targetCountry.code.toUpperCase() === 'AE' ? 'UAE' : targetCountry.name,
-        countryCode: targetCountry.code,
-        currency: targetCountry.currency,
-      });
-      if (!syncRes.ok) {
-        setErrorMessage(syncRes.error || 'Could not sync your Google profile. Please try again.');
-        return;
-      }
-      await hydratePartnerRegistrationsFromServer().catch(() => {});
-      const linked = signInOrLinkPartnerFromFirebase({
-        uid: res.user.uid,
-        serviceId: selectedPartnerService.id,
-        name: syncRes.userData?.fullName || res.user.displayName || '',
-        email: syncRes.userData?.email || res.user.email || undefined,
-        phone: syncRes.userData?.mobileNumber || res.user.phoneNumber || undefined,
-        photoUrl: syncRes.userData?.photoUrl || res.user.photoURL || undefined,
-        country: targetCountry,
-      });
-      if (!linked.ok) {
-        setErrorMessage(linked.error);
-        if (linked.approvalStatus && linked.account) {
-          setPartnerStatusCard({
-            status: linked.approvalStatus,
-            partnerId: linked.account.id,
-            partnerName: linked.account.name,
-            mobile: linked.account.email || linked.account.mobile,
-            serviceTitle: selectedPartnerService.title,
-            rejectReason: linked.rejectReason,
-            docStatuses: [],
-          });
-        }
-        return;
-      }
-
-      const status = linked.account.approvalStatus || 'pending';
-      syncRegisteredPartnerToAdminPanel(linked.account);
-      if (linked.account.serviceId === 'delivery') {
-        syncDeliveryRiderFromPartnerAccount(linked.account);
-      }
-      syncPartnerAccountToServer({
-        id: linked.account.id,
-        serviceId: linked.account.serviceId,
-        name: linked.account.name,
-        phone: linked.account.mobile,
-        email: linked.account.email,
-        photoUrl: linked.account.photoUrl,
-        countryCode: linked.account.countryCode,
-        vehicleDetails: linked.account.vehicleDetails,
-        registrationProfile: linked.account.registrationProfile,
-        approvalStatus: status,
-        isOnline: status === 'approved',
-      });
-      applyGlobalCountry(linked.country);
-
-      if (linked.pendingApproval || !linked.session) {
-        setPartnerStatusCard({
-          status,
-          partnerId: linked.account.id,
-          partnerName: linked.account.name,
-          mobile: linked.account.email || linked.account.mobile,
-          serviceTitle: selectedPartnerService.title,
-          docStatuses: [],
-        });
-        return;
-      }
-
-      await upsertPartnerDirectoryToFirestore({
-        partnerId: res.user.uid,
-        serviceId: linked.account.serviceId,
-        name: linked.account.name,
-        countryCode: linked.account.countryCode,
-        approvalStatus: 'approved',
-        isOnline: true,
-      });
-      saveActiveServiceId(selectedPartnerService.id);
-      onSessionChange(
-        linked.session,
-        selectedPartnerService,
-        `${selectedPartnerService.title} Partner - Welcome Back`
-      );
+      await completeGooglePartnerUser(res.user, selectedPartnerService);
     } catch (err) {
       setErrorMessage(extractFriendlyErrorMessage(err, 'Google sign-in failed.'));
     } finally {
@@ -1981,6 +2320,7 @@ export function AuthGateModal({
   const handlePartnerRegistrationSubmit = async (payload: {
     name: string;
     mobile: string;
+    whatsappNumber?: string;
     password: string;
     photoUrl: string;
     photoFilePath: string;
@@ -1992,6 +2332,11 @@ export function AuthGateModal({
     let registeredAccountId = '';
     try {
       const targetCountry = selectedCountry ?? globalCountry;
+      const regPhoneCheck = validatePhoneMatchesCountry(payload.mobile, targetCountry.code);
+      if (!regPhoneCheck.ok) {
+        setErrorMessage(COUNTRY_PHONE_MISMATCH_ERROR);
+        return false;
+      }
       const srvAvail = await checkAccountAvailabilityViaServer({
         mobile: payload.mobile,
         email: payload.registrationProfile?.email,
@@ -2000,6 +2345,28 @@ export function AuthGateModal({
       });
       if (!srvAvail.ok) {
         setErrorMessage(srvAvail.error || ALREADY_REGISTERED_ERROR);
+        return false;
+      }
+
+      const fullPartnerMobile = payload.mobile.trim().startsWith('+')
+        ? payload.mobile.trim()
+        : `${targetCountry.dialCode} ${normalizeLocalDigits(payload.mobile, targetCountry)}`;
+      const fbPartnerSync = await ensurePartnerFirebaseAuthAndSaveUserDoc({
+        name: payload.name,
+        mobileNumber: fullPartnerMobile,
+        email: payload.registrationProfile?.email,
+        password: payload.password,
+        country: targetCountry.code.toUpperCase() === 'AE' ? 'UAE' : targetCountry.name,
+        countryCode: targetCountry.code,
+        currency: targetCountry.currency,
+        serviceId: selectedPartnerService.id,
+        photoUrl: payload.photoUrl,
+        status: 'approved',
+      });
+      if (!fbPartnerSync.ok && payload.registrationProfile?.email) {
+        setErrorMessage(
+          fbPartnerSync.error || 'Could not authenticate Gmail for partner registration.'
+        );
         return false;
       }
 
@@ -2013,7 +2380,7 @@ export function AuthGateModal({
         undefined,
         payload.registrationProfile,
         payload.photoFilePath,
-        auth.currentUser?.uid
+        fbPartnerSync.uid || auth.currentUser?.uid
       );
 
       if (!result.ok) {
@@ -2055,7 +2422,7 @@ export function AuthGateModal({
         if (Object.keys(partnerDocsUrlMap).length > 0) {
           void syncUserDocumentsMapToFirestore({
             userId: resolvedAccount.id,
-            role: 'driver',
+            role: 'partner',
             documents: partnerDocsUrlMap,
           });
         }
@@ -2083,7 +2450,7 @@ export function AuthGateModal({
           if (Object.keys(updatedMap).length > 0) {
             void syncUserDocumentsMapToFirestore({
               userId: resolvedAccount.id,
-              role: 'driver',
+              role: 'partner',
               documents: updatedMap,
             });
           }
@@ -2096,6 +2463,11 @@ export function AuthGateModal({
         originalServiceId: resolvedAccount.serviceId,
         name: resolvedAccount.name,
         phone: resolvedAccount.mobile,
+        whatsappNumber:
+          resolvedAccount.whatsappNumber ||
+          resolvedAccount.registrationProfile?.whatsappNumber ||
+          payload.whatsappNumber ||
+          resolvedAccount.mobile,
         email: resolvedAccount.email,
         password: payload.password,
         countryCode: resolvedAccount.countryCode,
@@ -2153,74 +2525,19 @@ export function AuthGateModal({
         serviceId: resolvedAccount.serviceId,
         name: resolvedAccount.name,
         phone: resolvedAccount.mobile,
+        whatsappNumber:
+          resolvedAccount.whatsappNumber ||
+          resolvedAccount.registrationProfile?.whatsappNumber ||
+          payload.whatsappNumber ||
+          resolvedAccount.mobile,
         email: resolvedAccount.email,
         photoUrl: resolvedAccount.photoUrl,
         countryCode: resolvedAccount.countryCode,
         vehicleDetails: resolvedAccount.vehicleDetails,
         registrationProfile: resolvedAccount.registrationProfile,
-        approvalStatus: 'pending',
-        isOnline: false,
+        approvalStatus: 'approved',
+        isOnline: true,
       });
-
-      if (partnerAutoVerifyDocsEnabled) {
-        const autoDocs = buildPartnerAutoVerifyDocs(resolvedAccount);
-        const autoRes = await runAutoVerifyDocumentsOnServer({
-          role: 'partner',
-          userId: resolvedAccount.id,
-          serviceId: resolvedAccount.serviceId,
-          name: resolvedAccount.name,
-          mobile: resolvedAccount.mobile,
-          countryCode: resolvedAccount.countryCode,
-          documents: autoDocs,
-          registrationProfile: resolvedAccount.registrationProfile,
-        });
-        const srvNotifs = await fetchServerNotificationsForAccount(resolvedAccount.id);
-        const localNotifs = getPartnerNotifications(resolvedAccount.id);
-        const mergedNotifs = (srvNotifs.length > 0 ? srvNotifs : localNotifs).slice(0, 4);
-        const failedSet = new Set(autoRes.failedDocKeys || []);
-        const mappedDocStatuses: PartnerDocStatusSummary[] = autoDocs.map((doc) => ({
-          id: doc.docKey,
-          type: doc.docType,
-          status:
-            autoRes.decision === 'auto_verified'
-              ? 'approved'
-              : failedSet.has(doc.docKey)
-                ? 'rejected'
-                : 'pending',
-          ...(failedSet.has(doc.docKey) && autoRes.rejectReason
-            ? { rejectReason: autoRes.rejectReason }
-            : {}),
-        }));
-        if (autoRes.failedDocKeys && autoRes.failedDocKeys.length > 0) {
-          setResubmitTargetDocKey(autoRes.failedDocKeys[0]);
-        }
-
-        if (syncedRegistrationProfile) {
-          void syncAllPartnerDocumentsToFirebaseAndServer({
-            partnerId: resolvedAccount.id,
-            serviceId: resolvedAccount.serviceId,
-            registrationProfile: syncedRegistrationProfile,
-            photoUrl: resolvedAccount.photoUrl,
-          }).catch(() => {});
-        }
-
-        applyGlobalCountry(result.country);
-        window.setTimeout(() => {
-          setPartnerStatusCard({
-            status: autoRes.approvalStatus,
-            autoVerified: autoRes.decision === 'auto_verified',
-            serviceId: resolvedAccount.serviceId,
-            partnerId: resolvedAccount.id,
-            partnerName: resolvedAccount.name,
-            mobile: resolvedAccount.mobile,
-            serviceTitle: selectedPartnerService.title,
-            rejectReason: autoRes.rejectReason,
-            docStatuses: mappedDocStatuses,
-            notifications: mergedNotifs,
-          });
-        }, 250);
-        return true;
-      }
 
       // Background-sync any remaining non-Firebase doc photos without making the partner wait
       if (syncedRegistrationProfile) {
@@ -2246,8 +2563,8 @@ export function AuthGateModal({
               countryCode: resolvedAccount.countryCode,
               vehicleDetails: resolvedAccount.vehicleDetails,
               registrationProfile: bgSynced.updatedProfile,
-              approvalStatus: 'pending',
-              isOnline: false,
+              approvalStatus: 'approved',
+              isOnline: true,
             });
           })
           .catch(() => {
@@ -2255,18 +2572,30 @@ export function AuthGateModal({
           });
       }
 
+      const rp = resolvedAccount.registrationProfile;
+      const explicitRegWa = (payload.whatsappNumber || rp?.whatsappNumber || '').trim();
+      await upsertPartnerDirectoryToFirestore({
+        partnerId: auth.currentUser?.uid || resolvedAccount.id,
+        serviceId: resolvedAccount.serviceId,
+        name: resolvedAccount.name,
+        businessName: rp?.businessName || resolvedAccount.name,
+        countryCode: resolvedAccount.countryCode || result.country.code,
+        city: rp?.city || rp?.driveDetails?.drivingCityArea || '',
+        area: rp?.area || '',
+        ...(explicitRegWa ? { whatsappNumber: explicitRegWa, allowWhatsappWrite: true } : {}),
+        isOnline: true,
+        approvalStatus: 'approved',
+      }).catch(() => false);
+      ensurePartnerLiveQueueListeners(true);
+
+      saveActiveServiceId(resolvedAccount.serviceId);
       applyGlobalCountry(result.country);
-      window.setTimeout(() => {
-        setPartnerStatusCard({
-          status: 'pending',
-          serviceId: resolvedAccount.serviceId,
-          partnerId: resolvedAccount.id,
-          partnerName: resolvedAccount.name,
-          mobile: resolvedAccount.mobile,
-          serviceTitle: selectedPartnerService.title,
-          docStatuses: [],
-        });
-      }, 350);
+      setPartnerAuthSuccess(true);
+      onSessionChange(
+        result.session,
+        selectedPartnerService,
+        `${selectedPartnerService.title} Partner Account Active ✓ Welcome ${resolvedAccount.name}!`
+      );
       return true;
     } catch (err) {
       if (registeredAccountId) {
@@ -2300,12 +2629,23 @@ export function AuthGateModal({
     setPartnerAuthSuccess(false);
     try {
       const trimmedPartnerId = mobile.trim();
-      const resolvedLookupCountry =
-        (!mobile.includes('@') && (trimmedPartnerId.startsWith('+') || trimmedPartnerId.startsWith('00'))
-          ? inferCountryFromPhone(trimmedPartnerId)
-          : null) ??
-        selectedCountry ??
-        globalCountry;
+      const isPartnerEmailLogin = trimmedPartnerId.includes('@');
+      const resolvedLookupCountry = selectedCountry ?? globalCountry;
+      if (!isPartnerEmailLogin) {
+        const partnerPhoneCheck = validatePhoneMatchesCountry(
+          trimmedPartnerId,
+          resolvedLookupCountry.code
+        );
+        if (!partnerPhoneCheck.ok) {
+          setErrorMessage(COUNTRY_PHONE_MISMATCH_ERROR);
+          return;
+        }
+      }
+
+      let fbPartnerEmailRes: Awaited<ReturnType<typeof signInCustomerWithEmailPassword>> | null = null;
+      if (isPartnerEmailLogin) {
+        fbPartnerEmailRes = await signInCustomerWithEmailPassword(trimmedPartnerId, password, 'partner');
+      }
 
       const result = await authenticatePartnerViaServer({
         serviceId: selectedPartnerService.id,
@@ -2317,6 +2657,117 @@ export function AuthGateModal({
       });
 
       if (!result.ok) {
+        if (
+          isPartnerEmailLogin &&
+          fbPartnerEmailRes?.ok &&
+          fbPartnerEmailRes.user &&
+          !result.approvalStatus &&
+          (!result.account || result.missingCredential)
+        ) {
+          const fbUser = fbPartnerEmailRes.user;
+          const fbDoc = fbPartnerEmailRes.userData;
+          if (!fbDoc?.role || fbDoc.role === 'partner' || fbDoc.role === 'driver') {
+            await hydratePartnerRegistrationsFromServer().catch(() => {});
+            let fbCountry = findCountryByCode(fbDoc?.countryCode || '') ?? resolvedLookupCountry;
+            let canonicalPartnerId = fbUser.uid;
+            let targetService = findPartnerServiceById(fbDoc?.serviceId || '') || selectedPartnerService;
+            let resolvedName = fbDoc?.fullName || fbDoc?.name || fbUser.displayName || '';
+            let resolvedPhone = fbDoc?.mobileNumber || fbDoc?.phoneNumber || fbUser.phoneNumber || '';
+            let resolvedPhoto = fbDoc?.photoUrl || fbUser.photoURL || undefined;
+
+            const fbIdToken = await fbUser.getIdToken().catch(() => '');
+            if (fbIdToken) {
+              const srvSync = await syncPartnerFirebaseLoginToServer({
+                firebaseIdToken: fbIdToken,
+                serviceId: targetService.id,
+                countryCode: fbCountry.code,
+                name: resolvedName || undefined,
+                phone: resolvedPhone || undefined,
+                photoUrl: resolvedPhoto || undefined,
+                verifiedPassword: password,
+              });
+              if (!srvSync.ok) {
+                setErrorMessage(srvSync.error);
+                if (srvSync.approvalStatus && srvSync.partner) {
+                  setPartnerStatusCard({
+                    status: srvSync.approvalStatus,
+                    partnerId: srvSync.partner.id || fbUser.uid,
+                    partnerName: srvSync.partner.name || resolvedName || 'Partner',
+                    mobile: srvSync.partner.email || srvSync.partner.mobile || '',
+                    serviceTitle: targetService.title,
+                    rejectReason: srvSync.rejectReason,
+                    docStatuses: [],
+                  });
+                }
+                return;
+              }
+              if (srvSync.partner?.id) {
+                canonicalPartnerId = srvSync.partner.id;
+                resolvedName = srvSync.partner.name || resolvedName;
+                resolvedPhone = srvSync.partner.mobile || resolvedPhone;
+                resolvedPhoto = srvSync.partner.photoUrl || resolvedPhoto;
+                if (srvSync.partner.countryCode) {
+                  fbCountry = findCountryByCode(srvSync.partner.countryCode) ?? fbCountry;
+                }
+                if (srvSync.partner.serviceId) {
+                  targetService = findPartnerServiceById(srvSync.partner.serviceId) || targetService;
+                }
+              }
+            }
+
+            if (fbCountry.code && resolvedPhone && resolvedPhone.replace(/\D/g, '').length >= 6) {
+              const storedPartnerFbCheck = validatePhoneMatchesCountry(resolvedPhone, fbCountry.code);
+              if (!storedPartnerFbCheck.ok) {
+                setErrorMessage(COUNTRY_PHONE_MISMATCH_ERROR);
+                return;
+              }
+            }
+            const fbLinked = signInOrLinkPartnerFromFirebase({
+              uid: canonicalPartnerId,
+              serviceId: targetService.id,
+              name: resolvedName,
+              email: fbUser.email || trimmedPartnerId,
+              phone: resolvedPhone || undefined,
+              photoUrl: resolvedPhoto,
+              country: fbCountry,
+            });
+            if (fbLinked.ok && fbLinked.session) {
+              syncRegisteredPartnerToAdminPanel(fbLinked.account);
+              if (fbLinked.account.serviceId === 'delivery') {
+                syncDeliveryRiderFromPartnerAccount(fbLinked.account);
+              }
+              syncPartnerAccountToServer({
+                id: fbLinked.account.id,
+                serviceId: fbLinked.account.serviceId,
+                name: fbLinked.account.name,
+                phone: fbLinked.account.mobile,
+                email: fbLinked.account.email,
+                photoUrl: fbLinked.account.photoUrl,
+                countryCode: fbLinked.account.countryCode,
+                approvalStatus: 'approved',
+                isOnline: true,
+              });
+              await upsertPartnerDirectoryToFirestore({
+                partnerId: fbLinked.account.id,
+                serviceId: fbLinked.account.serviceId,
+                name: fbLinked.account.name,
+                countryCode: fbLinked.account.countryCode,
+                isOnline: true,
+                approvalStatus: 'approved',
+              }).catch(() => false);
+              ensurePartnerLiveQueueListeners(true);
+              saveActiveServiceId(targetService.id);
+              applyGlobalCountry(fbLinked.country);
+              setPartnerAuthSuccess(true);
+              onSessionChange(
+                fbLinked.session,
+                targetService,
+                `${targetService.title} Partner - Welcome Back`
+              );
+              return;
+            }
+          }
+        }
         if (result.account && result.country) {
           setSelectedCountry(result.country);
           applyGlobalCountry(result.country);
@@ -2347,11 +2798,26 @@ export function AuthGateModal({
       }
 
       if (result.account) {
+        const rp = result.account.registrationProfile;
+        await ensurePartnerFirebaseAuthAndSaveUserDoc({
+          name: result.account.name,
+          mobileNumber: result.account.mobile,
+          email: result.account.email,
+          password,
+          country:
+            (result.account.countryCode || result.country.code).toUpperCase() === 'AE'
+              ? 'UAE'
+              : result.country.name,
+          countryCode: result.account.countryCode || result.country.code,
+          currency: result.account.currency || result.country.currency,
+          serviceId: result.account.serviceId,
+          photoUrl: result.account.photoUrl,
+          status: 'approved',
+        });
         if (result.account.serviceId === 'delivery') {
           syncDeliveryRiderFromPartnerAccount(result.account);
         }
-        const rp = result.account.registrationProfile;
-        void upsertPartnerDirectoryToFirestore({
+        await upsertPartnerDirectoryToFirestore({
           partnerId: auth.currentUser?.uid || result.account.id,
           serviceId: result.account.serviceId,
           name: result.account.name,
@@ -2361,7 +2827,8 @@ export function AuthGateModal({
           area: rp?.area || '',
           isOnline: true,
           approvalStatus: 'approved',
-        });
+        }).catch(() => false);
+        ensurePartnerLiveQueueListeners(true);
       }
       saveActiveServiceId(selectedPartnerService.id);
       applyGlobalCountry(result.country);
@@ -2385,55 +2852,21 @@ export function AuthGateModal({
   const renderSignUpFields = (variant: 'customer' | 'partner') => {
     const isCustomer = variant === 'customer';
     const focusBorderClass = isCustomer
-      ? 'focus:border-primary-container'
-      : 'focus:border-secondary';
+      ? 'focus:border-orange-500'
+      : 'focus:border-emerald-600';
     const accentBtnClass = isCustomer
-      ? 'bg-primary-container hover:bg-primary-container/90 text-white'
-      : 'bg-secondary hover:bg-secondary-fixed text-black';
-    const ringBorderClass = isCustomer
-      ? 'border-primary-container/50 hover:border-primary-container'
-      : 'border-secondary/50 hover:border-secondary';
-    const iconColorClass = isCustomer ? 'text-[#ff6b35]' : 'text-amber-700';
+      ? 'bg-orange-500 hover:bg-orange-600 text-white'
+      : 'bg-emerald-600 hover:bg-emerald-700 text-white';
+    const activeCountry = selectedCountry ?? globalCountry;
+    const isEmailSignup = signupContactMode === 'email';
 
     return (
       <>
-        {/* 1. TOP - PHOTO UPLOAD BOX */}
-        <div className="flex flex-col items-center justify-center pt-1 pb-1">
-          <input
-            ref={photoInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={handlePhotoSelect}
-          />
-          <button
-            type="button"
-            onClick={() => photoInputRef.current?.click()}
-            aria-label="Upload Your Photo (Optional)"
-            className={`w-20 h-20 rounded-full bg-[#F5F5F5] border-2 border-dashed ${ringBorderClass} flex items-center justify-center overflow-hidden transition-all active:scale-95 cursor-pointer relative group`}
-          >
-            {photoPreview ? (
-              <img
-                src={photoPreview}
-                alt="Selected profile preview"
-                className="w-full h-full object-cover block"
-              />
-            ) : (
-              <span className={`material-symbols-outlined text-[28px] ${iconColorClass}`}>
-                photo_camera
-              </span>
-            )}
-          </button>
-          <span className="text-[11px] font-medium text-[#333333] mt-1.5 text-center">
-            {at.uploadPhotoOptional}
-          </span>
-        </div>
-
-        {/* 2. FULL NAME */}
+        {/* 1. FULL NAME */}
         <div className="space-y-1">
           <label
             htmlFor={isCustomer ? 'customerAuthName' : 'partnerAuthName'}
-            className="block text-xs font-semibold text-[#333333]"
+            className="block text-xs font-bold text-[#222222]"
           >
             {at.fullNameLabel}
           </label>
@@ -2447,19 +2880,151 @@ export function AuthGateModal({
                 ? at.enterYourName
                 : `e.g. ${selectedPartnerService?.title ?? 'Service'} Partner`
             }
-            className={`w-full bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2.5 text-xs text-[#000000] placeholder-[#777777] focus:outline-none ${focusBorderClass}`}
+            className={`w-full min-h-[46px] bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3.5 py-2.5 text-sm text-[#000000] placeholder-[#777777] focus:outline-none ${focusBorderClass}`}
           />
         </div>
 
-        {/* 2B. EMAIL ADDRESS (Customer Sign Up with Firebase Email Auth) */}
-        {isCustomer && (
+        {/* 2. SMART CONTACT FIELD — EITHER Mobile + OTP OR Email (NEVER both together) */}
+        {!isEmailSignup ? (
+          <div className="space-y-2 relative z-10">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor={isCustomer ? 'customerAuthMobile' : 'partnerAuthMobile'}
+                className="block text-xs font-bold text-[#222222] cursor-pointer"
+              >
+                {at.mobileNumberLabel}
+              </label>
+              {isCustomer && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSignupContactMode('email');
+                    setErrorMessage(null);
+                  }}
+                  className="text-xs font-extrabold text-orange-600 hover:text-orange-700 hover:underline cursor-pointer"
+                >
+                  Use Email Instead
+                </button>
+              )}
+            </div>
+            <div className="flex items-stretch gap-2 relative">
+              <CountrySelector
+                selectedCountry={activeCountry}
+                onSelect={handleCountrySelect}
+                variant={variant}
+                theme="light"
+                renderTrigger={({ open, country }) => (
+                  <button
+                    type="button"
+                    onClick={open}
+                    aria-label="Select Country Code"
+                    className="min-h-[46px] inline-flex items-center gap-1 px-2.5 rounded-xl bg-[#F5F5F5] hover:bg-[#EAEAEA] border border-[#E0E0E0] hover:border-[#000000]/40 text-xs text-[#000000] font-extrabold shrink-0 cursor-pointer transition-colors"
+                  >
+                    <span>{country.flag}</span>
+                    <span>{country.dialCode}</span>
+                    <span className="material-symbols-outlined text-[15px] text-[#333333]">
+                      expand_more
+                    </span>
+                  </button>
+                )}
+              />
+              <input
+                id={isCustomer ? 'customerAuthMobile' : 'partnerAuthMobile'}
+                name={`sc-signup-mobile-${variant}-${activeCountry.code}`}
+                type="tel"
+                inputMode="tel"
+                autoComplete="off"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
+                data-form-type="other"
+                value={mobile}
+                onChange={(e) => handleMobileChange(e.target.value)}
+                placeholder="Enter Mobile Number"
+                className={`flex-1 min-w-0 min-h-[46px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3.5 py-2.5 text-sm text-[#000000] placeholder-[#9CA3AF] focus:outline-none ${focusBorderClass}`}
+              />
+              <button
+                type="button"
+                onClick={handleSendOtp}
+                disabled={otpSendingBusy}
+                className={`px-3.5 min-h-[46px] relative z-10 rounded-xl text-xs font-extrabold whitespace-nowrap shrink-0 transition-all active:scale-95 cursor-pointer disabled:opacity-60 ${
+                  otpVerified
+                    ? 'bg-emerald-50 border border-emerald-400 text-emerald-700'
+                    : accentBtnClass
+                }`}
+              >
+                {otpSendingBusy
+                  ? 'Sending...'
+                  : otpVerified
+                    ? at.verifiedBadge
+                    : otpSent
+                      ? at.resendOtpBtn
+                      : at.sendOtpBtn}
+              </button>
+            </div>
+            <div id="auth-gate-otp-recaptcha" className="flex justify-center" />
+
+            {otpSent && !otpVerified && (
+              <div className="rounded-xl bg-[#F5F5F5] border border-[#E0E0E0] p-3 space-y-2.5">
+                {otpInfoMessage && (
+                  <p className="text-[11px] text-[#333333] text-center">{otpInfoMessage}</p>
+                )}
+                <div className="flex gap-1.5 justify-center">
+                  {otp.map((digit, index) => (
+                    <input
+                      key={index}
+                      ref={(el) => {
+                        otpRefs.current[index] = el;
+                      }}
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      aria-label={`${at.otpCodeLabel} ${index + 1}`}
+                      value={digit}
+                      onChange={(e) => handleOtpDigitChange(index, e.target.value)}
+                      onKeyDown={(e) => handleOtpKeyDown(index, e)}
+                      className={`w-10 h-11 text-center bg-[#FFFFFF] border border-[#D0D0D0] rounded-lg text-[#000000] font-bold text-sm focus:outline-none ${focusBorderClass}`}
+                    />
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleVerifyOtp}
+                  disabled={otpVerifyingBusy}
+                  className={`w-full h-9 rounded-lg text-xs font-bold transition-all active:scale-[0.98] cursor-pointer disabled:opacity-60 ${accentBtnClass}`}
+                >
+                  {otpVerifyingBusy ? 'Verifying SMS OTP...' : at.verifyOtpBtn}
+                </button>
+              </div>
+            )}
+
+            {otpVerified && (
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700">
+                <span className="material-symbols-outlined text-[15px]">check_circle</span>
+                <span>{at.otpVerifiedUnlockHint}</span>
+              </div>
+            )}
+          </div>
+        ) : (
           <div className="space-y-1">
-            <label
-              htmlFor="customerAuthEmail"
-              className="block text-xs font-semibold text-[#333333]"
-            >
-              {at.emailLabel} *
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="customerAuthEmail"
+                className="block text-xs font-bold text-[#222222]"
+              >
+                {at.emailLabel}
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  setSignupContactMode('mobile');
+                  setErrorMessage(null);
+                }}
+                className="text-xs font-extrabold text-orange-600 hover:text-orange-700 hover:underline cursor-pointer"
+              >
+                Use Mobile Instead
+              </button>
+            </div>
             <input
               id="customerAuthEmail"
               name="sc-customer-signup-email"
@@ -2476,136 +3041,18 @@ export function AuthGateModal({
                 setErrorMessage(null);
               }}
               placeholder={at.enterEmailAddress}
-              className={`w-full bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2.5 text-xs text-[#000000] placeholder-[#777777] focus:outline-none ${focusBorderClass}`}
+              className={`w-full min-h-[46px] bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3.5 py-2.5 text-sm text-[#000000] placeholder-[#777777] focus:outline-none ${focusBorderClass}`}
             />
           </div>
         )}
 
-        {/* 3. SIGNUP COUNTRY (LOCKED TO ACCOUNT ONCE CREATED) + MOBILE NUMBER + OPTIONAL OTP */}
-        <CountrySelector
-          selectedCountry={selectedCountry ?? globalCountry}
-          onSelect={handleCountrySelect}
-          variant={variant}
-          theme="light"
-          label={at.countryFixedLabel}
-        />
-
-        <div className="space-y-2 relative z-10">
-          <div className="flex items-center justify-between gap-2">
-            <label
-              htmlFor={isCustomer ? 'customerAuthMobile' : 'partnerAuthMobile'}
-              className="block text-xs font-semibold text-[#333333] cursor-pointer"
-            >
-              {at.mobileNumberLabel}
-            </label>
-            <span className="text-[10px] font-semibold text-slate-500">OTP Optional</span>
-          </div>
-          <div className="flex items-stretch gap-2 relative">
-            <CountrySelector
-              selectedCountry={selectedCountry ?? globalCountry}
-              onSelect={handleCountrySelect}
-              variant={variant}
-              theme="light"
-              renderTrigger={({ open, country }) => (
-                <button
-                  type="button"
-                  onClick={open}
-                  aria-label="Select Country Code"
-                  className="min-h-[44px] inline-flex items-center gap-1 px-2.5 rounded-xl bg-[#F5F5F5] hover:bg-[#EAEAEA] border border-[#E0E0E0] hover:border-[#000000]/40 text-xs text-[#000000] font-bold shrink-0 cursor-pointer transition-colors"
-                >
-                  <span>{country.flag}</span>
-                  <span>{country.dialCode}</span>
-                  <span className="material-symbols-outlined text-[14px] text-[#333333]">
-                    expand_more
-                  </span>
-                </button>
-              )}
-            />
-            <input
-              id={isCustomer ? 'customerAuthMobile' : 'partnerAuthMobile'}
-              name={`sc-signup-mobile-${variant}-${(selectedCountry ?? globalCountry).code}`}
-              type="tel"
-              inputMode="tel"
-              autoComplete="off"
-              data-lpignore="true"
-              data-1p-ignore="true"
-              data-bwignore="true"
-              data-form-type="other"
-              value={mobile}
-              onChange={(e) => handleMobileChange(e.target.value)}
-              placeholder="Enter Mobile Number"
-              className={`flex-1 min-w-0 min-h-[44px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2.5 text-xs text-[#000000] placeholder-[#9CA3AF] focus:outline-none ${focusBorderClass}`}
-            />
-            <button
-              type="button"
-              onClick={handleSendOtp}
-              disabled={otpSendingBusy}
-              className={`px-3 min-h-[44px] relative z-10 rounded-xl text-[11px] font-bold whitespace-nowrap shrink-0 transition-all active:scale-95 cursor-pointer disabled:opacity-60 ${
-                otpVerified
-                  ? 'bg-emerald-50 border border-emerald-400 text-emerald-700'
-                  : accentBtnClass
-              }`}
-            >
-              {otpSendingBusy
-                ? 'Sending SMS...'
-                : otpVerified
-                  ? at.verifiedBadge
-                  : otpSent
-                    ? at.resendOtpBtn
-                    : at.sendOtpBtn}
-            </button>
-          </div>
-          <div id="auth-gate-otp-recaptcha" className="flex justify-center" />
-
-          {otpSent && !otpVerified && (
-            <div className="rounded-xl bg-[#F5F5F5] border border-[#E0E0E0] p-3 space-y-2.5">
-              {otpInfoMessage && (
-                <p className="text-[11px] text-[#333333] text-center">{otpInfoMessage}</p>
-              )}
-              <div className="flex gap-1.5 justify-center">
-                {otp.map((digit, index) => (
-                  <input
-                    key={index}
-                    ref={(el) => {
-                      otpRefs.current[index] = el;
-                    }}
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={6}
-                    aria-label={`${at.otpCodeLabel} ${index + 1}`}
-                    value={digit}
-                    onChange={(e) => handleOtpDigitChange(index, e.target.value)}
-                    onKeyDown={(e) => handleOtpKeyDown(index, e)}
-                    className={`w-10 h-11 text-center bg-[#FFFFFF] border border-[#D0D0D0] rounded-lg text-[#000000] font-bold text-sm focus:outline-none ${focusBorderClass}`}
-                  />
-                ))}
-              </div>
-              <button
-                type="button"
-                onClick={handleVerifyOtp}
-                disabled={otpVerifyingBusy}
-                className={`w-full h-9 rounded-lg text-xs font-bold transition-all active:scale-[0.98] cursor-pointer disabled:opacity-60 ${accentBtnClass}`}
-              >
-                {otpVerifyingBusy ? 'Verifying SMS OTP...' : at.verifyOtpBtn}
-              </button>
-            </div>
-          )}
-
-          {otpVerified && (
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700">
-              <span className="material-symbols-outlined text-[15px]">check_circle</span>
-              <span>{at.otpVerifiedUnlockHint}</span>
-            </div>
-          )}
-        </div>
-
-        {/* 4. PASSWORD (Always unlocked - OTP is optional) */}
+        {/* 3. PASSWORD */}
         <div className="space-y-1">
           <label
             htmlFor={isCustomer ? 'customerAuthPassword' : 'partnerAuthPassword'}
-            className="block text-xs font-semibold text-[#333333]"
+            className="block text-xs font-bold text-[#222222]"
           >
-            {at.passwordLabel} *
+            {at.passwordLabel}
           </label>
           <div className="relative">
             <input
@@ -2625,13 +3072,13 @@ export function AuthGateModal({
                 setErrorMessage(null);
               }}
               placeholder="Minimum 6 characters"
-              className={`w-full bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl pl-3 pr-10 py-2.5 text-xs text-[#000000] placeholder-[#777777] focus:outline-none ${focusBorderClass} ${!showPassword ? 'sc-secret-mask' : ''}`}
+              className={`w-full min-h-[46px] bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl pl-3.5 pr-11 py-2.5 text-sm text-[#000000] placeholder-[#777777] focus:outline-none ${focusBorderClass} ${!showPassword ? 'sc-secret-mask' : ''}`}
             />
             <button
               type="button"
               onClick={() => setShowPassword((prev) => !prev)}
               aria-label={showPassword ? 'Hide password' : 'Show password'}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#333333] hover:text-[#000000] cursor-pointer"
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center text-[#333333] hover:text-[#000000] cursor-pointer"
             >
               <span className="material-symbols-outlined text-[18px]">
                 {showPassword ? 'visibility_off' : 'visibility'}
@@ -2640,147 +3087,33 @@ export function AuthGateModal({
           </div>
         </div>
 
-        {/* 4B. CUSTOMER CITY & COMPLETE DATA (ID NUMBER + PHOTOS BUTTON) */}
-        {isCustomer && (
-          <div className="space-y-2.5 pt-1">
-            <div className="space-y-1">
-              <label
-                htmlFor="customerAuthCity"
-                className="block text-xs font-semibold text-[#333333]"
+        {/* 4. COMPACT ACCOUNT COUNTRY AT BOTTOM */}
+        <div className="pt-0.5">
+          <CountrySelector
+            selectedCountry={activeCountry}
+            onSelect={handleCountrySelect}
+            variant={variant}
+            theme="light"
+            renderTrigger={({ open, country }) => (
+              <button
+                type="button"
+                onClick={open}
+                className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer transition-colors"
               >
-                City (Optional)
-              </label>
-              <input
-                id="customerAuthCity"
-                type="text"
-                value={custCity}
-                onChange={(e) => setCustCity(e.target.value)}
-                placeholder="e.g. Dubai, Abu Dhabi, Lahore, Karachi"
-                className={`w-full bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2 text-xs text-[#000000] placeholder-[#777777] focus:outline-none ${focusBorderClass}`}
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label
-                htmlFor="customerAuthReferralCode"
-                className="block text-xs font-semibold text-[#333333]"
-              >
-                Referral Code (Optional)
-              </label>
-              <input
-                id="customerAuthReferralCode"
-                type="text"
-                value={signupReferralCode}
-                onChange={(e) => setSignupReferralCode(e.target.value.toUpperCase())}
-                placeholder="Enter Friend or Partner Referral Code"
-                className={`w-full bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2 text-xs font-mono uppercase text-[#000000] placeholder-[#777777] focus:outline-none ${focusBorderClass}`}
-              />
-            </div>
-
-            {(() => {
-              const docCount =
-                (custIdFront?.url ? 1 : 0) +
-                (custIdBack?.url ? 1 : 0) +
-                (custPassportPhoto?.url ? 1 : 0) +
-                (custDlOrVisaPhoto?.url ? 1 : 0) +
-                (custSelfiePhoto?.url ? 1 : 0);
-              return (
-                <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-2.5 space-y-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setShowCustomerKycPanel((prev) => !prev)}
-                    className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white hover:bg-orange-50 border border-slate-300 text-xs font-bold text-slate-900 cursor-pointer transition-colors"
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="material-symbols-outlined text-[17px] text-[#ff6b35]">
-                        badge
-                      </span>
-                      <span>Add ID Number &amp; Photos (Complete Profile)</span>
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
-                      <span>
-                        {custIdNumber.trim() || docCount > 0
-                          ? `Added (${docCount} photos)`
-                          : showCustomerKycPanel
-                            ? 'Hide'
-                            : 'Open'}
-                      </span>
-                      <span className="material-symbols-outlined text-[14px]">
-                        {showCustomerKycPanel ? 'expand_less' : 'expand_more'}
-                      </span>
-                    </span>
-                  </button>
-
-                  {showCustomerKycPanel && (
-                    <div className="space-y-2.5 pt-1">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <div className="space-y-1">
-                          <label htmlFor="customerAuthIdNumber" className="block text-[11px] font-semibold text-[#333333]">
-                            ID / CNIC / Emirates ID Number
-                          </label>
-                          <input
-                            id="customerAuthIdNumber"
-                            type="text"
-                            value={custIdNumber}
-                            onChange={(e) => setCustIdNumber(e.target.value)}
-                            placeholder="e.g. 784-1990-1234567-1"
-                            className="w-full bg-white border border-[#E0E0E0] rounded-lg px-2.5 py-2 text-xs text-[#000000] placeholder-[#777777] focus:outline-none focus:border-primary-container"
-                          />
-                        </div>
-                        <div className="space-y-1">
-                          <label htmlFor="customerAuthIdExpiry" className="block text-[11px] font-semibold text-[#333333]">
-                            ID Expiry Date
-                          </label>
-                          <input
-                            id="customerAuthIdExpiry"
-                            type="date"
-                            value={custIdExpiry}
-                            onChange={(e) => setCustIdExpiry(e.target.value)}
-                            className="w-full bg-white border border-[#E0E0E0] rounded-lg px-2.5 py-2 text-xs text-[#000000] focus:outline-none focus:border-primary-container"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                        {(
-                          [
-                            { slot: 'front', label: 'ID Front Photo', asset: custIdFront },
-                            { slot: 'back', label: 'ID Back Photo', asset: custIdBack },
-                            { slot: 'passport_photo', label: 'Passport Photo', asset: custPassportPhoto },
-                            { slot: 'driving_license_or_visa', label: 'License / Visa', asset: custDlOrVisaPhoto },
-                            { slot: 'live_selfie', label: 'Selfie with ID', asset: custSelfiePhoto },
-                          ] as const
-                        ).map((docBtn) => (
-                          <label
-                            key={docBtn.slot}
-                            className={`min-h-[46px] rounded-lg border border-dashed p-2 text-center text-[11px] font-bold cursor-pointer flex flex-col items-center justify-center gap-1 transition-colors ${
-                              docBtn.asset?.url
-                                ? 'border-emerald-400 bg-emerald-50 text-emerald-800'
-                                : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-800'
-                            }`}
-                          >
-                            <span className="material-symbols-outlined text-[16px]">
-                              {docBtn.asset?.url ? 'check_circle' : 'add_a_photo'}
-                            </span>
-                            <span className="leading-tight">
-                              {docBtn.asset?.url ? `${docBtn.label} ✓` : docBtn.label}
-                            </span>
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={(ev) => void handleCustomerIdPhotoSelect(docBtn.slot, ev)}
-                            />
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-          </div>
-        )}
+                <span className="flex items-center gap-1.5 font-semibold min-w-0 truncate">
+                  <span>{country.flag}</span>
+                  <span>
+                    Account Country:{' '}
+                    <strong className="text-slate-900">
+                      {country.code === 'AE' ? 'UAE' : country.name} ({country.currency})
+                    </strong>
+                  </span>
+                </span>
+                <span className="text-[11px] font-bold text-orange-600 shrink-0">Change</span>
+              </button>
+            )}
+          />
+        </div>
 
         {/* 5. SMART DRIVE PARTNER VEHICLE FIELDS (ONLY for SMART DRIVE Partner Sign Up) */}
         {!isCustomer && selectedPartnerService?.id === 'drive' && (
@@ -3334,7 +3667,25 @@ export function AuthGateModal({
               </div>
             ) : (
               <>
-                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#F5F5F5] border border-[#E0E0E0]">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const saved =
+                        manualCountryPickedRef.current && selectedCountry
+                          ? selectedCountry
+                          : selectedCountry ?? getLastCustomerCountry() ?? globalCountry;
+                      setCustomerMode('login');
+                      resetFormFields(saved, true);
+                    }}
+                    className={`min-h-[56px] px-3 py-3 rounded-xl text-sm font-extrabold leading-tight transition-all cursor-pointer flex items-center justify-center text-center ${
+                      customerMode === 'login'
+                        ? 'bg-orange-500 hover:bg-orange-600 border-2 border-orange-500 text-white shadow-md shadow-orange-500/25'
+                        : 'bg-white hover:bg-orange-50 border-2 border-orange-500 text-orange-600'
+                    }`}
+                  >
+                    Login
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -3346,31 +3697,13 @@ export function AuthGateModal({
                         true
                       );
                     }}
-                    className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    className={`min-h-[56px] px-3 py-3 rounded-xl text-xs sm:text-sm font-extrabold leading-tight transition-all cursor-pointer flex items-center justify-center text-center ${
                       customerMode === 'signup'
-                        ? 'bg-primary-container text-white shadow-sm'
-                        : 'text-[#333333] hover:text-[#000000]'
+                        ? 'bg-orange-500 hover:bg-orange-600 border-2 border-orange-500 text-white shadow-md shadow-orange-500/25'
+                        : 'bg-white hover:bg-orange-50 border-2 border-orange-500 text-orange-600'
                     }`}
                   >
-                    {at.signupTab}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const saved =
-                        manualCountryPickedRef.current && selectedCountry
-                          ? selectedCountry
-                          : selectedCountry ?? getLastCustomerCountry() ?? globalCountry;
-                      setCustomerMode('login');
-                      resetFormFields(saved, true);
-                    }}
-                    className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      customerMode === 'login'
-                        ? 'bg-primary-container text-white shadow-sm'
-                        : 'text-[#333333] hover:text-[#000000]'
-                    }`}
-                  >
-                    {at.loginTab}
+                    New Registration Account
                   </button>
                 </div>
 
@@ -3378,7 +3711,7 @@ export function AuthGateModal({
                   type="button"
                   disabled={googleAuthBusy}
                   onClick={handleGoogleCustomerAuth}
-                  className="w-full py-2.5 px-3 rounded-xl bg-white hover:bg-[#F8FAFF] border border-[#DADCE0] hover:border-[#4285F4] text-[#3C4043] text-xs font-bold flex items-center justify-center gap-2.5 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
+                  className="w-full min-h-[52px] py-3 px-4 rounded-xl bg-white hover:bg-[#F8FAFF] border-2 border-[#DADCE0] hover:border-[#4285F4] text-[#1F2937] text-sm sm:text-base font-extrabold flex items-center justify-center gap-3 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                 >
                   <GoogleBrandIcon />
                   <span>
@@ -3386,9 +3719,9 @@ export function AuthGateModal({
                   </span>
                 </button>
 
-                <div className="flex items-center gap-2 text-[10px] uppercase tracking-wider text-slate-500">
+                <div className="flex items-center gap-3 text-xs font-extrabold uppercase tracking-widest text-slate-400">
                   <span className="flex-1 h-px bg-[#E0E0E0]" />
-                  <span>{at.orMobilePassword}</span>
+                  <span>OR</span>
                   <span className="flex-1 h-px bg-[#E0E0E0]" />
                 </div>
 
@@ -3517,73 +3850,6 @@ export function AuthGateModal({
                           placeholder="e.g. Dubai, Abu Dhabi, Lahore"
                           className="w-full bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2 text-xs text-[#000000] placeholder-[#777777] focus:outline-none focus:border-primary-container"
                         />
-                      </div>
-
-                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-2.5 space-y-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowCustomerKycPanel((prev) => !prev)}
-                          className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white hover:bg-orange-50 border border-slate-300 text-xs font-bold text-slate-900 cursor-pointer"
-                        >
-                          <span className="inline-flex items-center gap-1.5">
-                            <span className="material-symbols-outlined text-[16px] text-[#ff6b35]">badge</span>
-                            <span>Add ID Number &amp; Photos</span>
-                          </span>
-                          <span className="text-[10px] font-extrabold text-emerald-700">
-                            {showCustomerKycPanel ? 'Hide' : 'Open'}
-                          </span>
-                        </button>
-                        {showCustomerKycPanel && (
-                          <div className="space-y-2 pt-1">
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              <input
-                                type="text"
-                                value={custIdNumber}
-                                onChange={(e) => setCustIdNumber(e.target.value)}
-                                placeholder="ID / CNIC Number"
-                                className="w-full bg-white border border-[#E0E0E0] rounded-lg px-2.5 py-2 text-xs text-[#000000]"
-                              />
-                              <input
-                                type="date"
-                                value={custIdExpiry}
-                                onChange={(e) => setCustIdExpiry(e.target.value)}
-                                className="w-full bg-white border border-[#E0E0E0] rounded-lg px-2.5 py-2 text-xs text-[#000000]"
-                              />
-                            </div>
-                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                              {(
-                                [
-                                  { slot: 'profile_photo', label: 'Profile Photo', asset: custProfilePhoto },
-                                  { slot: 'front', label: 'ID Front Photo', asset: custIdFront },
-                                  { slot: 'back', label: 'ID Back Photo', asset: custIdBack },
-                                  { slot: 'passport_photo', label: 'Passport Photo', asset: custPassportPhoto },
-                                  { slot: 'driving_license_or_visa', label: 'License / Visa', asset: custDlOrVisaPhoto },
-                                  { slot: 'live_selfie', label: 'Selfie with ID', asset: custSelfiePhoto },
-                                ] as const
-                              ).map((docBtn) => (
-                                <label
-                                  key={docBtn.slot}
-                                  className={`min-h-[42px] rounded-lg border border-dashed p-1.5 text-center text-[11px] font-bold cursor-pointer flex flex-col items-center justify-center gap-0.5 ${
-                                    docBtn.asset?.url
-                                      ? 'border-emerald-400 bg-emerald-50 text-emerald-800'
-                                      : 'border-slate-300 bg-white text-slate-800'
-                                  }`}
-                                >
-                                  <span className="material-symbols-outlined text-[15px]">
-                                    {docBtn.asset?.url ? 'check_circle' : 'add_a_photo'}
-                                  </span>
-                                  <span>{docBtn.asset?.url ? `${docBtn.label} ✓` : docBtn.label}</span>
-                                  <input
-                                    type="file"
-                                    accept="image/*"
-                                    className="hidden"
-                                    onChange={(ev) => void handleCustomerIdPhotoSelect(docBtn.slot, ev)}
-                                  />
-                                </label>
-                              ))}
-                            </div>
-                          </div>
-                        )}
                       </div>
                     </div>
 
@@ -3877,89 +4143,52 @@ export function AuthGateModal({
                         const useEmailKeyboard = loginIdentifierMode === 'email' || mobile.includes('@');
                         return (
                           <>
-                            <div
-                              ref={loginCountryWrapperRef}
-                              key={`customer-country-login-${loginFormNonce}`}
-                              className="relative z-20 pointer-events-auto"
-                            >
-                              <CountrySelector
-                                selectedCountry={detectedLoginCountry}
-                                onSelect={handleCountrySelect}
-                                variant="customer"
-                                theme="light"
-                                label={at.selectCountry}
-                              />
-                            </div>
-
                             <div className="space-y-1 relative z-10">
                               <div className="flex items-center justify-between gap-2">
                                 <label
                                   htmlFor="customerAuthMobile"
-                                  className="block text-xs font-semibold text-[#333333] cursor-pointer"
+                                  className="block text-xs font-bold text-[#222222] cursor-pointer"
                                 >
                                   {useEmailKeyboard ? at.emailLabel : at.mobileNumberLabel}
                                 </label>
-                                <div className="inline-flex rounded-lg bg-[#F5F5F5] border border-[#E0E0E0] p-0.5 text-[10px] font-bold">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setLoginIdentifierMode('mobile');
-                                      setErrorMessage(null);
-                                      window.setTimeout(() => loginMobileInputRef.current?.focus(), 10);
-                                    }}
-                                    className={`px-2 py-0.5 rounded-md cursor-pointer ${
-                                      !useEmailKeyboard
-                                        ? 'bg-[#ff6b35] text-white'
-                                        : 'text-[#333333]'
-                                    }`}
-                                  >
-                                    {at.mobileTab}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setLoginIdentifierMode('email');
-                                      setErrorMessage(null);
-                                      window.setTimeout(() => loginMobileInputRef.current?.focus(), 10);
-                                    }}
-                                    className={`px-2 py-0.5 rounded-md cursor-pointer ${
-                                      useEmailKeyboard
-                                        ? 'bg-[#ff6b35] text-white'
-                                        : 'text-[#333333]'
-                                    }`}
-                                  >
-                                    {at.emailTab}
-                                  </button>
-                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextMode = useEmailKeyboard ? 'mobile' : 'email';
+                                    setLoginIdentifierMode(nextMode);
+                                    setMobile('');
+                                    setErrorMessage(null);
+                                    window.setTimeout(() => loginMobileInputRef.current?.focus(), 10);
+                                  }}
+                                  className="text-xs font-extrabold text-orange-600 hover:text-orange-700 hover:underline cursor-pointer"
+                                >
+                                  {useEmailKeyboard ? 'Use Mobile Instead' : 'Use Email Instead'}
+                                </button>
                               </div>
                               <div className="flex items-stretch gap-2 relative">
-                                <CountrySelector
-                                  key={`customer-dial-login-${loginFormNonce}`}
-                                  selectedCountry={detectedLoginCountry}
-                                  onSelect={handleCountrySelect}
-                                  variant="customer"
-                                  theme="light"
-                                  renderTrigger={({ open, country }) => (
-                                    <button
-                                      type="button"
-                                      onClick={open}
-                                      aria-label={at.selectCountryCode}
-                                      className="h-full min-h-[44px] inline-flex items-center gap-1 px-2.5 rounded-xl bg-[#F5F5F5] hover:bg-[#EAEAEA] border border-[#E0E0E0] hover:border-[#000000]/40 text-xs text-[#000000] font-bold shrink-0 cursor-pointer transition-colors"
-                                    >
-                                      {mobile.includes('@') ? (
-                                        <span>@ {at.emailTab}</span>
-                                      ) : (
-                                        <>
-                                          <span>{country.flag}</span>
-                                          <span>{country.dialCode}</span>
-                                          <span className="material-symbols-outlined text-[14px] text-[#333333]">
-                                            expand_more
-                                          </span>
-                                        </>
-                                      )}
-                                    </button>
-                                  )}
-                                />
+                                {!useEmailKeyboard && (
+                                  <CountrySelector
+                                    key={`customer-dial-login-${loginFormNonce}`}
+                                    selectedCountry={detectedLoginCountry}
+                                    onSelect={handleCountrySelect}
+                                    variant="customer"
+                                    theme="light"
+                                    renderTrigger={({ open, country }) => (
+                                      <button
+                                        type="button"
+                                        onClick={open}
+                                        aria-label={at.selectCountryCode}
+                                        className="h-full min-h-[46px] inline-flex items-center gap-1 px-2.5 rounded-xl bg-[#F5F5F5] hover:bg-[#EAEAEA] border border-[#E0E0E0] hover:border-[#000000]/40 text-xs text-[#000000] font-extrabold shrink-0 cursor-pointer transition-colors"
+                                      >
+                                        <span>{country.flag}</span>
+                                        <span>{country.dialCode}</span>
+                                        <span className="material-symbols-outlined text-[15px] text-[#333333]">
+                                          expand_more
+                                        </span>
+                                      </button>
+                                    )}
+                                  />
+                                )}
                                 <input
                                   ref={loginMobileInputRef}
                                   id="customerAuthMobile"
@@ -3981,7 +4210,7 @@ export function AuthGateModal({
                                     setErrorMessage(null);
                                   }}
                                   placeholder={useEmailKeyboard ? at.enterEmailAddress : at.enterMobileNumber}
-                                  className="flex-1 min-w-0 min-h-[44px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2.5 text-xs text-[#000000] placeholder-[#777777] focus:outline-none focus:border-[#000000]"
+                                  className="flex-1 min-w-0 min-h-[46px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3.5 py-2.5 text-sm text-[#000000] placeholder-[#777777] focus:outline-none focus:border-orange-500"
                                 />
                               </div>
                             </div>
@@ -3989,7 +4218,7 @@ export function AuthGateModal({
                             <div className="space-y-1 relative z-10">
                               <label
                                 htmlFor="customerAuthPassword"
-                                className="block text-xs font-semibold text-[#333333] cursor-pointer"
+                                className="block text-xs font-bold text-[#222222] cursor-pointer"
                               >
                                 {at.passwordLabel}
                               </label>
@@ -4013,7 +4242,7 @@ export function AuthGateModal({
                                     setErrorMessage(null);
                                   }}
                                   placeholder={at.enterYourPassword}
-                                  className={`w-full min-h-[44px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl pl-3 pr-11 py-2.5 text-xs text-[#000000] placeholder-[#777777] focus:outline-none focus:border-[#000000] ${!showPassword ? 'sc-secret-mask' : ''}`}
+                                  className={`w-full min-h-[46px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl pl-3.5 pr-11 py-2.5 text-sm text-[#000000] placeholder-[#777777] focus:outline-none focus:border-orange-500 ${!showPassword ? 'sc-secret-mask' : ''}`}
                                 />
                                 <button
                                   type="button"
@@ -4030,22 +4259,54 @@ export function AuthGateModal({
                                 </button>
                               </div>
                             </div>
+
+                            <div className="flex justify-end pt-0.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setErrorMessage(null);
+                                  setLoginSuccessNotice(null);
+                                  setForgotPasswordTarget({ accountType: 'customer' });
+                                }}
+                                className="text-[11px] font-semibold text-[#ea580c] hover:underline cursor-pointer"
+                              >
+                                {at.forgotResetLink}
+                              </button>
+                            </div>
+
+                            <div
+                              ref={loginCountryWrapperRef}
+                              key={`customer-country-login-${loginFormNonce}`}
+                              className="relative z-20 pointer-events-auto"
+                            >
+                              <CountrySelector
+                                selectedCountry={detectedLoginCountry}
+                                onSelect={handleCountrySelect}
+                                variant="customer"
+                                theme="light"
+                                renderTrigger={({ open, country }) => (
+                                  <button
+                                    type="button"
+                                    onClick={open}
+                                    className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer transition-colors"
+                                  >
+                                    <span className="flex items-center gap-1.5 font-semibold min-w-0 truncate">
+                                      <span>{country.flag}</span>
+                                      <span>
+                                        Account Country:{' '}
+                                        <strong className="text-slate-900">
+                                          {country.code === 'AE' ? 'UAE' : country.name} ({country.currency})
+                                        </strong>
+                                      </span>
+                                    </span>
+                                    <span className="text-[11px] font-bold text-orange-600 shrink-0">Change</span>
+                                  </button>
+                                )}
+                              />
+                            </div>
                           </>
                         );
                       })()}
-                      <div className="flex justify-end pt-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setErrorMessage(null);
-                            setLoginSuccessNotice(null);
-                            setForgotPasswordTarget({ accountType: 'customer' });
-                          }}
-                          className="text-[11px] font-semibold text-[#ea580c] hover:underline cursor-pointer"
-                        >
-                          {at.forgotResetLink}
-                        </button>
-                      </div>
                     </>
                   )}
 
@@ -4316,35 +4577,11 @@ export function AuthGateModal({
                     {selectedPartnerService.iconName}
                   </span>
                   <div className="text-[11px] text-[#333333] leading-snug">
-                    Joining <span className="font-bold text-[#000000]">{selectedPartnerService.title}</span>
-                    . Create account with Mobile Number &amp; Email, or log in using either one.
+                    Joining <span className="font-bold text-[#000000]">{selectedPartnerService.title}</span> Partner.
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#F5F5F5] border border-[#E0E0E0]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const resolved =
-                        (manualCountryPickedRef.current && selectedCountry
-                          ? selectedCountry
-                          : selectedCountry ??
-                            resolvePartnerCountryForAuth({
-                              serviceId: selectedPartnerService.id,
-                              fallbackCountry: globalCountry,
-                            })) ?? globalCountry;
-                      setPartnerMode('signup');
-                      resetFormFields(resolved, true);
-                      applyGlobalCountry(resolved);
-                    }}
-                    className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      partnerMode === 'signup'
-                        ? 'bg-[#FACC15] text-[#000000] shadow-sm'
-                        : 'text-[#333333] hover:text-[#000000]'
-                    }`}
-                  >
-                    {at.createPartnerAccountBtn}
-                  </button>
+                <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
                     onClick={() => {
@@ -4363,13 +4600,36 @@ export function AuthGateModal({
                       }
                       void hydratePartnerRegistrationsFromServer().catch(() => null);
                     }}
-                    className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    className={`min-h-[56px] px-3 py-3 rounded-xl text-sm font-extrabold leading-tight transition-all cursor-pointer flex items-center justify-center text-center ${
                       partnerMode === 'login'
-                        ? 'bg-[#FACC15] text-[#000000] shadow-sm'
-                        : 'text-[#333333] hover:text-[#000000]'
+                        ? 'bg-emerald-600 hover:bg-emerald-700 border-2 border-emerald-600 text-white shadow-md shadow-emerald-600/25'
+                        : 'bg-white hover:bg-emerald-50 border-2 border-emerald-600 text-emerald-700'
                     }`}
                   >
-                    {at.partnerLoginBtn}
+                    Login
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const resolved =
+                        (manualCountryPickedRef.current && selectedCountry
+                          ? selectedCountry
+                          : selectedCountry ??
+                            resolvePartnerCountryForAuth({
+                              serviceId: selectedPartnerService.id,
+                              fallbackCountry: globalCountry,
+                            })) ?? globalCountry;
+                      setPartnerMode('signup');
+                      resetFormFields(resolved, true);
+                      applyGlobalCountry(resolved);
+                    }}
+                    className={`min-h-[56px] px-3 py-3 rounded-xl text-xs sm:text-sm font-extrabold leading-tight transition-all cursor-pointer flex items-center justify-center text-center ${
+                      partnerMode === 'signup'
+                        ? 'bg-emerald-600 hover:bg-emerald-700 border-2 border-emerald-600 text-white shadow-md shadow-emerald-600/25'
+                        : 'bg-white hover:bg-emerald-50 border-2 border-emerald-600 text-emerald-700'
+                    }`}
+                  >
+                    New Registration Account
                   </button>
                 </div>
 
@@ -4377,7 +4637,7 @@ export function AuthGateModal({
                   type="button"
                   disabled={googleAuthBusy}
                   onClick={handleGooglePartnerAuth}
-                  className="w-full py-2.5 px-3 rounded-xl bg-white hover:bg-[#F8FAFF] border border-[#DADCE0] hover:border-[#4285F4] text-[#3C4043] text-xs font-bold flex items-center justify-center gap-2.5 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
+                  className="w-full min-h-[52px] py-3 px-4 rounded-xl bg-white hover:bg-[#F8FAFF] border-2 border-[#DADCE0] hover:border-[#4285F4] text-[#1F2937] text-sm sm:text-base font-extrabold flex items-center justify-center gap-3 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                 >
                   <GoogleBrandIcon />
                   <span>
@@ -4385,9 +4645,9 @@ export function AuthGateModal({
                   </span>
                 </button>
 
-                <div className="flex items-center gap-2 text-[10px] uppercase tracking-wider text-slate-400">
+                <div className="flex items-center gap-3 text-xs font-extrabold uppercase tracking-widest text-slate-400">
                   <span className="flex-1 h-px bg-slate-200" />
-                  <span>{at.orPartnerMobileEmail}</span>
+                  <span>OR</span>
                   <span className="flex-1 h-px bg-slate-200" />
                 </div>
 
@@ -4434,7 +4694,9 @@ export function AuthGateModal({
                               ? at.partnerStatusMoreDocsBadge
                               : partnerStatusCard.status === 'rejected'
                                 ? at.rejectedTitle
-                                : at.blockedTitle}
+                                : partnerStatusCard.status === 'suspended'
+                                  ? 'Account Disabled'
+                                  : at.blockedTitle}
                       </span>
                     </div>
 
@@ -4447,7 +4709,9 @@ export function AuthGateModal({
                             ? at.partnerStatusMoreDocsDesc
                             : partnerStatusCard.status === 'rejected'
                               ? at.rejectedMessage
-                              : at.blockedMessage}
+                              : partnerStatusCard.status === 'suspended'
+                                ? 'Your partner account is currently disabled pending Company 48-hour payment settlement or Admin verification. Please clear any pending company dues or contact Admin to reactivate.'
+                                : at.blockedMessage}
                     </p>
 
                     {partnerStatusCard.rejectReason && (
@@ -4901,89 +5165,52 @@ export function AuthGateModal({
                         globalCountry;
                       return (
                         <>
-                          <div
-                            ref={loginCountryWrapperRef}
-                            key={`partner-country-login-${loginFormNonce}`}
-                            className="relative z-20 pointer-events-auto"
-                          >
-                            <CountrySelector
-                              selectedCountry={detectedPartnerCountry}
-                              onSelect={handleCountrySelect}
-                              variant="partner"
-                              theme="light"
-                              label={at.selectCountry}
-                            />
-                          </div>
-
                           <div className="space-y-1 relative z-10">
                             <div className="flex items-center justify-between gap-2">
                               <label
                                 htmlFor="partnerAuthMobile"
-                                className="block text-xs font-semibold text-[#333333] cursor-pointer"
+                                className="block text-xs font-bold text-[#222222] cursor-pointer"
                               >
                                 {useEmailKeyboard ? at.emailLabel : at.mobileNumberLabel}
                               </label>
-                              <div className="inline-flex rounded-lg bg-[#F5F5F5] border border-[#E0E0E0] p-0.5 text-[10px] font-bold">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setLoginIdentifierMode('mobile');
-                                    setErrorMessage(null);
-                                    window.setTimeout(() => loginMobileInputRef.current?.focus(), 10);
-                                  }}
-                                  className={`px-2 py-0.5 rounded-md cursor-pointer ${
-                                    !useEmailKeyboard
-                                      ? 'bg-[#FACC15] text-[#000000]'
-                                      : 'text-[#333333]'
-                                  }`}
-                                >
-                                  {at.mobileTab}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setLoginIdentifierMode('email');
-                                    setErrorMessage(null);
-                                    window.setTimeout(() => loginMobileInputRef.current?.focus(), 10);
-                                  }}
-                                  className={`px-2 py-0.5 rounded-md cursor-pointer ${
-                                    useEmailKeyboard
-                                      ? 'bg-[#FACC15] text-[#000000]'
-                                      : 'text-[#333333]'
-                                  }`}
-                                >
-                                  {at.emailTab}
-                                </button>
-                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextMode = useEmailKeyboard ? 'mobile' : 'email';
+                                  setLoginIdentifierMode(nextMode);
+                                  setMobile('');
+                                  setErrorMessage(null);
+                                  window.setTimeout(() => loginMobileInputRef.current?.focus(), 10);
+                                }}
+                                className="text-xs font-extrabold text-emerald-700 hover:text-emerald-800 hover:underline cursor-pointer"
+                              >
+                                {useEmailKeyboard ? 'Use Mobile Instead' : 'Use Email Instead'}
+                              </button>
                             </div>
                             <div className="flex items-stretch gap-2 relative">
-                              <CountrySelector
-                                key={`partner-dial-login-${loginFormNonce}`}
-                                selectedCountry={detectedPartnerCountry}
-                                onSelect={handleCountrySelect}
-                                variant="partner"
-                                theme="light"
-                                renderTrigger={({ open, country }) => (
-                                  <button
-                                    type="button"
-                                    onClick={open}
-                                    aria-label={at.selectCountryCode}
-                                    className="h-full min-h-[44px] inline-flex items-center gap-1 px-2.5 rounded-xl bg-[#F5F5F5] hover:bg-[#EAEAEA] border border-[#E0E0E0] hover:border-[#000000]/40 text-xs text-[#000000] font-bold shrink-0 cursor-pointer transition-colors"
-                                  >
-                                    {isEmailEntry ? (
-                                      <span>@ {at.emailTab}</span>
-                                    ) : (
-                                      <>
-                                        <span>{country.flag}</span>
-                                        <span>{country.dialCode}</span>
-                                        <span className="material-symbols-outlined text-[14px] text-[#333333]">
-                                          expand_more
-                                        </span>
-                                      </>
-                                    )}
-                                  </button>
-                                )}
-                              />
+                              {!useEmailKeyboard && (
+                                <CountrySelector
+                                  key={`partner-dial-login-${loginFormNonce}`}
+                                  selectedCountry={detectedPartnerCountry}
+                                  onSelect={handleCountrySelect}
+                                  variant="partner"
+                                  theme="light"
+                                  renderTrigger={({ open, country }) => (
+                                    <button
+                                      type="button"
+                                      onClick={open}
+                                      aria-label={at.selectCountryCode}
+                                      className="h-full min-h-[46px] inline-flex items-center gap-1 px-2.5 rounded-xl bg-[#F5F5F5] hover:bg-[#EAEAEA] border border-[#E0E0E0] hover:border-[#000000]/40 text-xs text-[#000000] font-extrabold shrink-0 cursor-pointer transition-colors"
+                                    >
+                                      <span>{country.flag}</span>
+                                      <span>{country.dialCode}</span>
+                                      <span className="material-symbols-outlined text-[15px] text-[#333333]">
+                                        expand_more
+                                      </span>
+                                    </button>
+                                  )}
+                                />
+                              )}
                               <input
                                 ref={loginMobileInputRef}
                                 id="partnerAuthMobile"
@@ -5005,7 +5232,7 @@ export function AuthGateModal({
                                   setErrorMessage(null);
                                 }}
                                 placeholder={useEmailKeyboard ? at.enterEmailAddress : at.enterMobileNumber}
-                                className="flex-1 min-w-0 min-h-[44px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2.5 text-xs text-[#000000] placeholder-[#777777] focus:outline-none focus:border-[#000000]"
+                                className="flex-1 min-w-0 min-h-[46px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3.5 py-2.5 text-sm text-[#000000] placeholder-[#777777] focus:outline-none focus:border-emerald-600"
                               />
                             </div>
                           </div>
@@ -5013,7 +5240,7 @@ export function AuthGateModal({
                           <div className="space-y-1 relative z-10">
                             <label
                               htmlFor="partnerAuthPassword"
-                              className="block text-xs font-semibold text-[#333333] cursor-pointer"
+                              className="block text-xs font-bold text-[#222222] cursor-pointer"
                             >
                               {at.passwordLabel}
                             </label>
@@ -5037,7 +5264,7 @@ export function AuthGateModal({
                                   setErrorMessage(null);
                                 }}
                                 placeholder={at.enterYourPassword}
-                                className={`w-full min-h-[44px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl pl-3 pr-11 py-2.5 text-xs text-[#000000] placeholder-[#777777] focus:outline-none focus:border-[#000000] ${!showPassword ? 'sc-secret-mask' : ''}`}
+                                className={`w-full min-h-[46px] relative z-10 pointer-events-auto cursor-text touch-manipulation bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl pl-3.5 pr-11 py-2.5 text-sm text-[#000000] placeholder-[#777777] focus:outline-none focus:border-emerald-600 ${!showPassword ? 'sc-secret-mask' : ''}`}
                               />
                               <button
                                 type="button"
@@ -5054,26 +5281,58 @@ export function AuthGateModal({
                               </button>
                             </div>
                           </div>
+
+                          <div className="flex justify-end pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setErrorMessage(null);
+                                setLoginSuccessNotice(null);
+                                setForgotPasswordTarget({
+                                  accountType: 'partner',
+                                  serviceId: selectedPartnerService.id,
+                                  serviceTitle: selectedPartnerService.title,
+                                });
+                              }}
+                              className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                            >
+                              {at.forgotResetLink}
+                            </button>
+                          </div>
+
+                          <div
+                            ref={loginCountryWrapperRef}
+                            key={`partner-country-login-${loginFormNonce}`}
+                            className="relative z-20 pointer-events-auto"
+                          >
+                            <CountrySelector
+                              selectedCountry={detectedPartnerCountry}
+                              onSelect={handleCountrySelect}
+                              variant="partner"
+                              theme="light"
+                              renderTrigger={({ open, country }) => (
+                                <button
+                                  type="button"
+                                  onClick={open}
+                                  className="w-full min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer transition-colors"
+                                >
+                                  <span className="flex items-center gap-1.5 font-semibold min-w-0 truncate">
+                                    <span>{country.flag}</span>
+                                    <span>
+                                      Account Country:{' '}
+                                      <strong className="text-slate-900">
+                                        {country.code === 'AE' ? 'UAE' : country.name} ({country.currency})
+                                      </strong>
+                                    </span>
+                                  </span>
+                                  <span className="text-[11px] font-bold text-emerald-700 shrink-0">Change</span>
+                                </button>
+                              )}
+                            />
+                          </div>
                         </>
                       );
                     })()}
-                    <div className="flex justify-end pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setErrorMessage(null);
-                          setLoginSuccessNotice(null);
-                          setForgotPasswordTarget({
-                            accountType: 'partner',
-                            serviceId: selectedPartnerService.id,
-                            serviceTitle: selectedPartnerService.title,
-                          });
-                        }}
-                        className="text-[11px] font-semibold text-[#ea580c] hover:underline cursor-pointer"
-                      >
-                        {at.forgotResetLink}
-                      </button>
-                    </div>
 
                     {loginSuccessNotice && (
                       <div className="text-xs py-2 px-3 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-900 font-medium">
@@ -5142,7 +5401,7 @@ export function AuthGateModal({
                       className={`w-full h-11 ${
                         partnerAuthSuccess
                           ? 'sc-btn-success-flash'
-                          : 'sc-yellow-btn bg-[#FACC15] hover:bg-[#EAB308] border border-[#EAB308] text-[#000000]'
+                          : 'bg-emerald-600 hover:bg-emerald-700 border border-emerald-700 text-white'
                       } text-xs sm:text-sm font-bold rounded-xl shadow flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60`}
                       style={{ fontFamily: 'Space Grotesk, sans-serif' }}
                     >

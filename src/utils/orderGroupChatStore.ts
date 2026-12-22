@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { subscribeSseEvents } from './sharedSseClient';
+import { subscribeSseEvents, subscribeSseReconnect } from './sharedSseClient';
 
 export type OrderGroupChatRole = 'customer' | 'partner' | 'delivery' | 'admin';
 export type OrderGroupChatMsgType = 'text' | 'image' | 'voice' | 'location';
@@ -12,8 +12,10 @@ export interface OrderGroupChatRoom {
   customerPhoto?: string;
   partnerId?: string;
   partnerName?: string;
+  partnerPhoto?: string;
   riderId?: string;
   riderName?: string;
+  riderPhoto?: string;
   riderMobile?: string;
   orderSummary?: string;
   orderStatus?: string;
@@ -48,9 +50,118 @@ const GROUP_CHAT_STORAGE_KEY = 'sc_order_group_chats_v1';
 const GROUP_CHAT_EVENT = 'sc-order-group-chat-updated';
 const GROUP_CHAT_BC_NAME = 'sc_order_group_chat_bc_v1';
 
+let memoryState: OrderGroupChatState | null = null;
 let sseStarted = false;
 let hydrationInFlight: Promise<void> | null = null;
 let lastHydratedAtMs = 0;
+let activeChatViewCount = 0;
+let fallbackPollTimer: number | null = null;
+
+export function normalizeChatRole(raw?: string | null): OrderGroupChatRole {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (clean === 'partner' || clean === 'driver' || clean === 'captain' || clean === 'provider' || clean === 'vendor' || clean === 'merchant') {
+    return 'partner';
+  }
+  if (clean === 'delivery' || clean === 'rider' || clean === 'courier') {
+    return 'delivery';
+  }
+  if (clean === 'admin' || clean === 'support') {
+    return 'admin';
+  }
+  return 'customer';
+}
+
+export function normalizeChatServiceId(raw?: string | null): string {
+  const clean = String(raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!clean) return '';
+  if (clean === 'smart_eats' || clean === 'food' || clean === 'restaurant' || clean === 'eats') return 'eats';
+  if (clean === 'smart_mart' || clean === 'grocery' || clean === 'mart') return 'mart';
+  if (clean === 'smart_drive' || clean === 'smartdrive' || clean === 'drive' || clean === 'courier') return 'drive';
+  if (clean === 'city_taxi' || clean === 'taxi_service' || clean === 'ride' || clean === 'taxi') return 'taxi';
+  if (clean === 'spa_center' || clean === 'wellness' || clean === 'salon' || clean === 'spa') return 'spa';
+  if (clean === 'home_service' || clean === 'home_services' || clean === 'homeservice' || clean === 'homeservices') return 'homeservices';
+  if (clean === 'market' || clean === 'shop' || clean === 'marketplace') return 'marketplace';
+  if (clean === 'delivery_boy' || clean === 'rider' || clean === 'delivery') return 'delivery';
+  return clean;
+}
+
+export interface OrderChatFilterOptions {
+  partnerIdFilter?: string;
+  partnerNameFilter?: string;
+  riderIdFilter?: string;
+  riderNameFilter?: string;
+  customerNameFilter?: string;
+  fallbackOrderIds?: string[];
+  initialOrderId?: string | null;
+}
+
+export function filterOrderChatRooms(
+  roomList: OrderGroupChatRoom[],
+  viewerRole: 'customer' | 'partner' | 'delivery' | 'admin',
+  serviceFilter?: string | string[],
+  options?: OrderChatFilterOptions
+): OrderGroupChatRoom[] {
+  const svcSet = (() => {
+    if (!serviceFilter) return null;
+    const arr = Array.isArray(serviceFilter) ? serviceFilter : [serviceFilter];
+    const cleaned = arr.map((s) => normalizeChatServiceId(s)).filter(Boolean);
+    return cleaned.length > 0 && !cleaned.includes('all') ? new Set(cleaned) : null;
+  })();
+
+  const fallbackIdSet = new Set(
+    (options?.fallbackOrderIds || []).map((id) => String(id || '').trim()).filter(Boolean)
+  );
+  const initialOrderId = String(options?.initialOrderId || '').trim();
+  const pidLow = (options?.partnerIdFilter || '').trim().toLowerCase();
+  const pnameLow = (options?.partnerNameFilter || '').trim().toLowerCase();
+  const ridLow = (options?.riderIdFilter || '').trim().toLowerCase();
+  const rnameLow = (options?.riderNameFilter || '').trim().toLowerCase();
+  const cnameLow = (options?.customerNameFilter || '').trim().toLowerCase();
+
+  const baseList = roomList.filter((r) => {
+    if (initialOrderId && r.orderId === initialOrderId) return true;
+    if (fallbackIdSet.has(r.orderId)) return true;
+    if (svcSet && !svcSet.has(normalizeChatServiceId(r.serviceId))) return false;
+    if (viewerRole === 'partner') {
+      const matchPid = pidLow && (r.partnerId || '').toLowerCase() === pidLow;
+      const matchPname =
+        pnameLow &&
+        (r.partnerName || '').trim() !== '' &&
+        ((r.partnerName || '').toLowerCase().includes(pnameLow) ||
+          pnameLow.includes((r.partnerName || '').toLowerCase()));
+      if (pidLow || pnameLow) {
+        if (!matchPid && !matchPname) return false;
+      }
+    }
+    if (viewerRole === 'delivery') {
+      const matchRid = ridLow && (r.riderId || '').toLowerCase() === ridLow;
+      const matchRname =
+        rnameLow &&
+        (r.riderName || '').trim() !== '' &&
+        (r.riderName || '').toLowerCase() === rnameLow;
+      if (ridLow || rnameLow) {
+        if (!matchRid && !matchRname) return false;
+      }
+    }
+    if (viewerRole === 'customer' && cnameLow) {
+      const cName = (r.customerName || '').toLowerCase();
+      if (cName && !cName.includes(cnameLow) && !cnameLow.includes(cName)) {
+        if (initialOrderId && r.orderId === initialOrderId) return true;
+      }
+    }
+    return true;
+  });
+
+  const seenIds = new Set<string>();
+  const deduped: OrderGroupChatRoom[] = [];
+  for (const r of baseList) {
+    const normId = String(r.orderId || '').trim().replace(/^#+/, '').toUpperCase();
+    if (!normId || seenIds.has(normId)) continue;
+    seenIds.add(normId);
+    deduped.push(r);
+  }
+  return deduped;
+}
 
 function sanitizeRiderName(raw?: string | null): string {
   const clean = String(raw || '').trim();
@@ -76,7 +187,7 @@ function emptyState(): OrderGroupChatState {
   return { rooms: {}, messagesByOrderId: {} };
 }
 
-function readState(): OrderGroupChatState {
+function readFromLocalStorage(): OrderGroupChatState {
   if (typeof window === 'undefined') return emptyState();
   try {
     const raw = window.localStorage.getItem(GROUP_CHAT_STORAGE_KEY);
@@ -94,22 +205,81 @@ function readState(): OrderGroupChatState {
   }
 }
 
-function writeState(next: OrderGroupChatState) {
+function mergeStates(a: OrderGroupChatState, b: OrderGroupChatState): OrderGroupChatState {
+  const rooms: Record<string, OrderGroupChatRoom> = { ...a.rooms };
+  for (const [oid, room] of Object.entries(b.rooms)) {
+    if (!room?.orderId) continue;
+    rooms[oid] = rooms[oid] ? mergeRoom(rooms[oid], room) : room;
+  }
+  const messagesByOrderId: Record<string, OrderGroupChatMessage[]> = { ...a.messagesByOrderId };
+  for (const [oid, list] of Object.entries(b.messagesByOrderId)) {
+    if (!Array.isArray(list)) continue;
+    messagesByOrderId[oid] = mergeMessages(messagesByOrderId[oid] || [], list);
+  }
+  return { rooms, messagesByOrderId };
+}
+
+function readState(): OrderGroupChatState {
+  if (typeof window === 'undefined') return emptyState();
+  if (!memoryState) {
+    memoryState = readFromLocalStorage();
+  }
+  return memoryState;
+}
+
+/**
+ * Compact state ONLY for localStorage persistence so voice/image base64 notes
+ * never blow past the 5MB quota and silently break chat persistence.
+ * Full media stays intact in `memoryState` and on the server.
+ */
+function buildStorageSafeSnapshot(state: OrderGroupChatState): OrderGroupChatState {
+  const compactedMsgs: Record<string, OrderGroupChatMessage[]> = {};
+  for (const [oid, list] of Object.entries(state.messagesByOrderId)) {
+    const tail = list.slice(-40);
+    let mediaKept = 0;
+    const out = new Array<OrderGroupChatMessage>(tail.length);
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      const m = tail[i];
+      if (m.mediaData && m.mediaData.length > 512) {
+        if (mediaKept < 4) {
+          mediaKept += 1;
+          out[i] = m;
+        } else {
+          out[i] = { ...m, mediaData: null };
+        }
+      } else {
+        out[i] = m;
+      }
+    }
+    compactedMsgs[oid] = out;
+  }
+  return { rooms: state.rooms, messagesByOrderId: compactedMsgs };
+}
+
+function writeState(next: OrderGroupChatState, options?: { broadcastLocal?: boolean }) {
+  memoryState = next;
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(GROUP_CHAT_STORAGE_KEY, JSON.stringify(next));
   } catch {
-    // storage quota guard
+    try {
+      const safe = buildStorageSafeSnapshot(next);
+      window.localStorage.setItem(GROUP_CHAT_STORAGE_KEY, JSON.stringify(safe));
+    } catch {
+      // Keep working cleanly from in-memory state + server even if localStorage is full/blocked
+    }
   }
   window.dispatchEvent(new CustomEvent(GROUP_CHAT_EVENT));
-  try {
-    if (typeof BroadcastChannel !== 'undefined') {
-      const bc = new BroadcastChannel(GROUP_CHAT_BC_NAME);
-      bc.postMessage({ type: 'sync', updatedAt: Date.now() });
-      bc.close();
+  if (options?.broadcastLocal !== false) {
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const bc = new BroadcastChannel(GROUP_CHAT_BC_NAME);
+        bc.postMessage({ type: 'sync', updatedAt: Date.now() });
+        bc.close();
+      }
+    } catch {
+      // ignore BroadcastChannel failures
     }
-  } catch {
-    // ignore BroadcastChannel failures
   }
 }
 
@@ -127,24 +297,66 @@ function mergeRoom(
     sanitizePartnerName(existing?.partnerName) ||
     'Partner Store';
   const nextPartnerId = String(patch.partnerId || '').trim() || String(existing?.partnerId || '');
+  const nextCustomerName =
+    String(patch.customerName || '').trim() &&
+    String(patch.customerName || '').trim().toLowerCase() !== 'customer'
+      ? String(patch.customerName).trim()
+      : String(existing?.customerName || patch.customerName || 'Customer').trim() || 'Customer';
+
+  const existingUpdated = existing?.updatedAtIso ? Date.parse(existing.updatedAtIso) : 0;
+  const patchUpdated = patch.updatedAtIso ? Date.parse(patch.updatedAtIso) : 0;
+  const bestUpdated =
+    Number.isFinite(patchUpdated) && patchUpdated >= existingUpdated
+      ? patch.updatedAtIso!
+      : existing?.updatedAtIso || patch.updatedAtIso || nowIso;
+
+  const rawPatchService = String(patch.serviceId || '').trim();
+  const rawExistingService = String(existing?.serviceId || '').trim();
+  const resolvedServiceId =
+    rawPatchService && !(rawPatchService.toLowerCase() === 'eats' && rawExistingService && rawExistingService.toLowerCase() !== 'eats')
+      ? rawPatchService
+      : rawExistingService || 'eats';
 
   return {
     orderId: patch.orderId,
-    serviceId: String(patch.serviceId || existing?.serviceId || 'eats'),
-    customerName: String(patch.customerName || existing?.customerName || 'Customer'),
+    serviceId: resolvedServiceId,
+    customerName: nextCustomerName,
     customerPhone: String(patch.customerPhone || existing?.customerPhone || ''),
     customerPhoto: String(patch.customerPhoto || existing?.customerPhoto || ''),
     partnerId: nextPartnerId,
     partnerName: nextPartnerName,
+    partnerPhoto: String(patch.partnerPhoto || existing?.partnerPhoto || ''),
     riderId: nextRiderId,
     riderName: nextRiderName,
+    riderPhoto: String(patch.riderPhoto || existing?.riderPhoto || ''),
     riderMobile: nextRiderMobile,
     orderSummary: String(patch.orderSummary || existing?.orderSummary || `Order #${patch.orderId}`),
     orderStatus: String(patch.orderStatus || existing?.orderStatus || 'Order Placed'),
     countryCode: String(patch.countryCode || existing?.countryCode || 'AE').toUpperCase(),
-    createdAtIso: String(patch.createdAtIso || existing?.createdAtIso || nowIso),
-    updatedAtIso: String(patch.updatedAtIso || nowIso),
+    createdAtIso: String(existing?.createdAtIso || patch.createdAtIso || nowIso),
+    updatedAtIso: bestUpdated,
   };
+}
+
+function roomsEqual(a: OrderGroupChatRoom | undefined, b: OrderGroupChatRoom): boolean {
+  if (!a) return false;
+  return (
+    a.orderId === b.orderId &&
+    a.serviceId === b.serviceId &&
+    a.customerName === b.customerName &&
+    (a.customerPhone || '') === (b.customerPhone || '') &&
+    (a.customerPhoto || '') === (b.customerPhoto || '') &&
+    (a.partnerId || '') === (b.partnerId || '') &&
+    (a.partnerName || '') === (b.partnerName || '') &&
+    (a.partnerPhoto || '') === (b.partnerPhoto || '') &&
+    (a.riderId || '') === (b.riderId || '') &&
+    (a.riderName || '') === (b.riderName || '') &&
+    (a.riderPhoto || '') === (b.riderPhoto || '') &&
+    (a.riderMobile || '') === (b.riderMobile || '') &&
+    (a.orderSummary || '') === (b.orderSummary || '') &&
+    (a.orderStatus || '') === (b.orderStatus || '') &&
+    (a.countryCode || '') === (b.countryCode || '')
+  );
 }
 
 function mergeMessages(
@@ -156,7 +368,14 @@ function mergeMessages(
     if (m?.id) byId.set(m.id, m);
   }
   for (const m of incoming) {
-    if (m?.id) byId.set(m.id, m);
+    if (!m?.id) continue;
+    const prev = byId.get(m.id);
+    // Never overwrite existing mediaData with null/empty from compacted storage
+    if (prev && prev.mediaData && !m.mediaData) {
+      byId.set(m.id, { ...m, mediaData: prev.mediaData });
+    } else {
+      byId.set(m.id, m);
+    }
   }
   return Array.from(byId.values()).sort(
     (a, b) => Date.parse(a.createdAtIso || '') - Date.parse(b.createdAtIso || '')
@@ -204,16 +423,28 @@ function seedRoomsFromLocalOrderStores(cur: OrderGroupChatState): OrderGroupChat
         const riderMobile = String(
           ord.assignedRiderMobile || disp?.assignedRiderMobile || ''
         ).trim();
+        const metaObj = (ord.meta && typeof ord.meta === 'object' ? ord.meta : {}) as Record<string, unknown>;
+        const hbMeta = (metaObj.homeBooking && typeof metaObj.homeBooking === 'object' ? metaObj.homeBooking : {}) as Record<string, unknown>;
+        const spaMeta = (metaObj.spaBooking && typeof metaObj.spaBooking === 'object' ? metaObj.spaBooking : {}) as Record<string, unknown>;
+        const rawPartnerPhoto =
+          ord.partnerPhoto ||
+          ord.therapistPhoto ||
+          hbMeta.partnerPhoto ||
+          spaMeta.specialistPhoto ||
+          undefined;
+        const rawRiderPhoto = ord.riderPhoto || ord.assignedRiderPhoto || undefined;
         const merged = mergeRoom(nextRooms[oid], {
           orderId: oid,
-          serviceId: String(ord.serviceId || 'eats'),
+          serviceId: String(ord.rawServiceId || ord.serviceId || 'eats'),
           customerName: String(ord.customerName || 'Customer'),
           customerPhone: ord.customerPhone ? String(ord.customerPhone) : undefined,
           customerPhoto: ord.customerPhoto ? String(ord.customerPhoto) : undefined,
           partnerId: ord.partnerId ? String(ord.partnerId) : undefined,
           partnerName: ord.partnerName ? String(ord.partnerName) : undefined,
+          partnerPhoto: rawPartnerPhoto ? String(rawPartnerPhoto) : undefined,
           riderId: riderId || undefined,
           riderName: riderName || undefined,
+          riderPhoto: rawRiderPhoto ? String(rawRiderPhoto) : undefined,
           riderMobile: riderMobile || undefined,
           orderSummary: String(ord.summary || `Order #${oid}`),
           orderStatus: String(ord.flowStageLabel || ord.bookingStatus || 'Order Placed'),
@@ -223,14 +454,7 @@ function seedRoomsFromLocalOrderStores(cur: OrderGroupChatState): OrderGroupChat
             ord.deliveredAt || ord.acceptedAt || ord.createdAtIso || new Date().toISOString()
           ),
         });
-        const prev = nextRooms[oid];
-        if (
-          !prev ||
-          prev.riderName !== merged.riderName ||
-          prev.riderId !== merged.riderId ||
-          prev.partnerName !== merged.partnerName ||
-          prev.orderStatus !== merged.orderStatus
-        ) {
+        if (!roomsEqual(nextRooms[oid], merged)) {
           nextRooms[oid] = merged;
           changed = true;
         }
@@ -269,13 +493,7 @@ function seedRoomsFromLocalOrderStores(cur: OrderGroupChatState): OrderGroupChat
       countryCode: String(disp.countryCode || 'AE'),
       createdAtIso: String(disp.createdAtIso || new Date().toISOString()),
     });
-    const prev = nextRooms[oid];
-    if (
-      !prev ||
-      prev.riderName !== merged.riderName ||
-      prev.riderId !== merged.riderId ||
-      prev.orderStatus !== merged.orderStatus
-    ) {
+    if (!roomsEqual(nextRooms[oid], merged)) {
       nextRooms[oid] = merged;
       changed = true;
     }
@@ -291,14 +509,17 @@ export function ensureOrderGroupChatRoom(
 ): OrderGroupChatRoom {
   const cleanId = String(patch.orderId || '').trim();
   const state = readState();
-  const merged = mergeRoom(state.rooms[cleanId], { ...patch, orderId: cleanId });
-  writeState({
-    ...state,
-    rooms: {
-      ...state.rooms,
-      [cleanId]: merged,
-    },
-  });
+  const prev = state.rooms[cleanId];
+  const merged = mergeRoom(prev, { ...patch, orderId: cleanId });
+  if (!roomsEqual(prev, merged)) {
+    writeState({
+      ...state,
+      rooms: {
+        ...state.rooms,
+        [cleanId]: merged,
+      },
+    });
+  }
 
   if (!options?.skipRemote && typeof window !== 'undefined' && cleanId) {
     void fetch('/api/order-group-chats/upsert', {
@@ -310,6 +531,45 @@ export function ensureOrderGroupChatRoom(
     });
   }
   return merged;
+}
+
+/**
+ * Batch upsert rooms without causing redundant writes or re-render loops.
+ */
+export function ensureOrderGroupChatRooms(
+  patches: Array<Partial<OrderGroupChatRoom> & { orderId: string }>,
+  options?: { skipRemote?: boolean }
+): void {
+  if (!patches.length) return;
+  const state = readState();
+  let changed = false;
+  const nextRooms = { ...state.rooms };
+  const changedList: OrderGroupChatRoom[] = [];
+  for (const patch of patches) {
+    const cleanId = String(patch?.orderId || '').trim();
+    if (!cleanId) continue;
+    const prev = nextRooms[cleanId];
+    const merged = mergeRoom(prev, { ...patch, orderId: cleanId });
+    if (!roomsEqual(prev, merged)) {
+      nextRooms[cleanId] = merged;
+      changedList.push(merged);
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeState({ ...state, rooms: nextRooms });
+    if (!options?.skipRemote && typeof window !== 'undefined') {
+      for (const room of changedList) {
+        void fetch('/api/order-group-chats/upsert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ room }),
+        }).catch(() => {
+          // non-fatal background sync
+        });
+      }
+    }
+  }
 }
 
 export function sendOrderGroupChatMessage(params: {
@@ -325,13 +585,16 @@ export function sendOrderGroupChatMessage(params: {
   lng?: number | null;
   address?: string | null;
   roomMeta?: Partial<OrderGroupChatRoom>;
+  onDelivered?: (msg: OrderGroupChatMessage) => void;
+  onError?: (errMessage: string) => void;
 }): OrderGroupChatMessage {
   const orderId = String(params.orderId || '').trim();
   const nowIso = new Date().toISOString();
+  const normalizedRole = normalizeChatRole(params.senderRole);
   const msg: OrderGroupChatMessage = {
     id: `ogm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     orderId,
-    senderRole: params.senderRole,
+    senderRole: normalizedRole,
     senderId: params.senderId || '',
     senderName: params.senderName.trim() || 'Participant',
     msgType: params.msgType,
@@ -362,32 +625,67 @@ export function sendOrderGroupChatMessage(params: {
       [orderId]: mergeMessages(existingMsgs, [msg]),
     },
   });
+  // Sender has obviously read their own conversation up to this sent message
+  markOrderChatRead(orderId, normalizedRole, params.senderId, Date.parse(nowIso) || Date.now());
 
   if (typeof window !== 'undefined' && orderId) {
-    void fetch(`/api/order-group-chats/${encodeURIComponent(orderId)}/messages`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...msg,
-        roomMeta: room,
-      }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((resData: { room?: OrderGroupChatRoom; message?: OrderGroupChatMessage } | null) => {
-        if (!resData) return;
+    const postOnce = async (): Promise<{
+      ok: boolean;
+      error?: string;
+      room?: OrderGroupChatRoom;
+      message?: OrderGroupChatMessage;
+    }> => {
+      const res = await fetch(`/api/order-group-chats/${encodeURIComponent(orderId)}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...msg,
+          roomMeta: room,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        room?: OrderGroupChatRoom;
+        message?: OrderGroupChatMessage;
+      } | null;
+      if (!res.ok || !json?.ok) {
+        return {
+          ok: false,
+          error: json?.error || `Server error (HTTP ${res.status})`,
+        };
+      }
+      return { ok: true, room: json.room, message: json.message };
+    };
+
+    void (async () => {
+      try {
+        let result = await postOnce();
+        if (!result.ok) {
+          // One automatic retry after short pause for transient mobile drops
+          await new Promise((r) => window.setTimeout(r, 800));
+          result = await postOnce();
+        }
+        if (!result.ok) {
+          params.onError?.(result.error || 'Message could not reach the server. Please retry.');
+          return;
+        }
         const latest = readState();
-        const nextRoom = resData.room ? mergeRoom(latest.rooms[orderId], resData.room) : latest.rooms[orderId];
-        const nextMsgs = resData.message
-          ? mergeMessages(latest.messagesByOrderId[orderId] || [], [resData.message])
+        const nextRoom = result.room
+          ? mergeRoom(latest.rooms[orderId], result.room)
+          : latest.rooms[orderId];
+        const nextMsgs = result.message
+          ? mergeMessages(latest.messagesByOrderId[orderId] || [], [result.message])
           : latest.messagesByOrderId[orderId] || [];
         writeState({
           rooms: nextRoom ? { ...latest.rooms, [orderId]: nextRoom } : latest.rooms,
           messagesByOrderId: { ...latest.messagesByOrderId, [orderId]: nextMsgs },
         });
-      })
-      .catch(() => {
-        // offline / local persistence already succeeded
-      });
+        params.onDelivered?.(result.message || msg);
+      } catch {
+        params.onError?.('Network issue sending message. Check internet connection.');
+      }
+    })();
   }
 
   return msg;
@@ -401,7 +699,7 @@ export async function hydrateOrderGroupChatsFromServer(force = false): Promise<v
 
   hydrationInFlight = (async () => {
     try {
-      const res = await fetch('/api/order-group-chats');
+      const res = await fetch('/api/order-group-chats', { cache: 'no-store' });
       if (!res.ok) return;
       const data = (await res.json()) as {
         ok?: boolean;
@@ -420,7 +718,7 @@ export async function hydrateOrderGroupChatsFromServer(force = false): Promise<v
         nextMsgs[oid] = mergeMessages(nextMsgs[oid] || [], Array.isArray(list) ? list : []);
       }
       lastHydratedAtMs = Date.now();
-      writeState({ rooms: nextRooms, messagesByOrderId: nextMsgs });
+      writeState({ rooms: nextRooms, messagesByOrderId: nextMsgs }, { broadcastLocal: false });
     } catch {
       // ignore network error
     } finally {
@@ -432,8 +730,33 @@ export async function hydrateOrderGroupChatsFromServer(force = false): Promise<v
 }
 
 let groupChatSseUnsub: (() => void) | null = null;
+let groupChatReconnectUnsub: (() => void) | null = null;
 let groupChatBroadcastChannel: BroadcastChannel | null = null;
 let groupChatPageHideBound = false;
+
+function ensureFallbackPollRunning() {
+  if (typeof window === 'undefined') return;
+  if (fallbackPollTimer !== null) return;
+  fallbackPollTimer = window.setInterval(() => {
+    if (activeChatViewCount <= 0) {
+      if (fallbackPollTimer !== null) {
+        window.clearInterval(fallbackPollTimer);
+        fallbackPollTimer = null;
+      }
+      return;
+    }
+    if (!document.hidden) {
+      void hydrateOrderGroupChatsFromServer(true);
+    }
+  }, 4000);
+}
+
+function stopFallbackPollIfIdle() {
+  if (activeChatViewCount <= 0 && fallbackPollTimer !== null && typeof window !== 'undefined') {
+    window.clearInterval(fallbackPollTimer);
+    fallbackPollTimer = null;
+  }
+}
 
 function ensureRealtimeSubscription() {
   if (typeof window === 'undefined' || sseStarted) return;
@@ -447,13 +770,16 @@ function ensureRealtimeSubscription() {
         if (!parsed?.room?.orderId) return;
         const cur = readState();
         const oid = parsed.room.orderId;
-        writeState({
-          ...cur,
-          rooms: {
-            ...cur.rooms,
-            [oid]: mergeRoom(cur.rooms[oid], parsed.room),
+        writeState(
+          {
+            ...cur,
+            rooms: {
+              ...cur.rooms,
+              [oid]: mergeRoom(cur.rooms[oid], parsed.room),
+            },
           },
-        });
+          { broadcastLocal: false }
+        );
       } catch {
         // ignore
       }
@@ -468,29 +794,44 @@ function ensureRealtimeSubscription() {
         if (!parsed?.orderId || !parsed?.message) return;
         const cur = readState();
         const oid = parsed.orderId;
+        const hadRoom = Boolean(cur.rooms[oid]);
         const nextRoom = parsed.room
           ? mergeRoom(cur.rooms[oid], parsed.room)
           : mergeRoom(cur.rooms[oid], { orderId: oid, updatedAtIso: parsed.message.createdAtIso });
-        writeState({
-          rooms: {
-            ...cur.rooms,
-            [oid]: nextRoom,
+        writeState(
+          {
+            rooms: {
+              ...cur.rooms,
+              [oid]: nextRoom,
+            },
+            messagesByOrderId: {
+              ...cur.messagesByOrderId,
+              [oid]: mergeMessages(cur.messagesByOrderId[oid] || [], [parsed.message]),
+            },
           },
-          messagesByOrderId: {
-            ...cur.messagesByOrderId,
-            [oid]: mergeMessages(cur.messagesByOrderId[oid] || [], [parsed.message]),
-          },
-        });
+          { broadcastLocal: false }
+        );
+        if (!hadRoom && !parsed.room) {
+          void hydrateOrderGroupChatsFromServer(true);
+        }
       } catch {
         // ignore
       }
     },
   });
 
+  groupChatReconnectUnsub?.();
+  groupChatReconnectUnsub = subscribeSseReconnect(({ isReconnect }) => {
+    if (isReconnect) {
+      void hydrateOrderGroupChatsFromServer(true);
+    }
+  });
+
   try {
     if (!groupChatBroadcastChannel && typeof BroadcastChannel !== 'undefined') {
       groupChatBroadcastChannel = new BroadcastChannel(GROUP_CHAT_BC_NAME);
       groupChatBroadcastChannel.onmessage = () => {
+        memoryState = mergeStates(readState(), readFromLocalStorage());
         window.dispatchEvent(new CustomEvent(GROUP_CHAT_EVENT));
       };
     }
@@ -505,6 +846,8 @@ function ensureRealtimeSubscription() {
       () => {
         groupChatSseUnsub?.();
         groupChatSseUnsub = null;
+        groupChatReconnectUnsub?.();
+        groupChatReconnectUnsub = null;
         if (groupChatBroadcastChannel) {
           try {
             groupChatBroadcastChannel.close();
@@ -512,6 +855,10 @@ function ensureRealtimeSubscription() {
             // ignore
           }
           groupChatBroadcastChannel = null;
+        }
+        if (fallbackPollTimer !== null) {
+          window.clearInterval(fallbackPollTimer);
+          fallbackPollTimer = null;
         }
         sseStarted = false;
         groupChatPageHideBound = false;
@@ -527,12 +874,15 @@ export function useOrderGroupChats() {
   );
 
   useEffect(() => {
+    activeChatViewCount += 1;
     ensureRealtimeSubscription();
+    ensureFallbackPollRunning();
+
     const refreshLocal = () => {
       setState(seedRoomsFromLocalOrderStores(readState()));
     };
     refreshLocal();
-    void hydrateOrderGroupChatsFromServer(false);
+    void hydrateOrderGroupChatsFromServer(true);
 
     const onStorage = (e: StorageEvent) => {
       if (
@@ -541,6 +891,9 @@ export function useOrderGroupChats() {
         e.key === 'sc_service_finance_ledger_v1' ||
         e.key === 'sc_delivery_boy_dispatch_v1'
       ) {
+        if (e.key === GROUP_CHAT_STORAGE_KEY) {
+          memoryState = mergeStates(readState(), readFromLocalStorage());
+        }
         refreshLocal();
       }
     };
@@ -550,7 +903,7 @@ export function useOrderGroupChats() {
       setState(seeded);
     };
     const onVisibilityChange = () => {
-      if (!document.hidden && Date.now() - lastHydratedAtMs >= 20_000) {
+      if (!document.hidden) {
         void hydrateOrderGroupChatsFromServer(true);
       }
     };
@@ -562,6 +915,8 @@ export function useOrderGroupChats() {
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
+      activeChatViewCount = Math.max(0, activeChatViewCount - 1);
+      stopFallbackPollIfIdle();
       window.removeEventListener('storage', onStorage);
       window.removeEventListener(GROUP_CHAT_EVENT, onCustom);
       window.removeEventListener('sc-service-finance-updated', onFinanceOrDispatch);
@@ -571,13 +926,168 @@ export function useOrderGroupChats() {
   }, []);
 
   const roomList = Object.values(state.rooms).sort(
-    (a, b) => Date.parse(b.updatedAtIso || b.createdAtIso || '') - Date.parse(a.updatedAtIso || a.createdAtIso || '')
+    (a, b) =>
+      Date.parse(b.updatedAtIso || b.createdAtIso || '') -
+      Date.parse(a.updatedAtIso || a.createdAtIso || '')
   );
 
   return {
     rooms: state.rooms,
     roomList,
     messagesByOrderId: state.messagesByOrderId,
+  };
+}
+
+const CHAT_READ_STORAGE_KEY = 'sc_order_chat_read_ts_v1';
+const CHAT_READ_EVENT = 'sc-order-chat-read-updated';
+
+function readKeyForViewer(viewerRole: string, viewerId?: string): string {
+  const cleanId = String(viewerId || 'default').trim().toLowerCase() || 'default';
+  return `${String(viewerRole || 'customer').toLowerCase()}:${cleanId}`;
+}
+
+function readAllChatReadMaps(): Record<string, Record<string, number>> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(CHAT_READ_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, Record<string, number>>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getChatReadMap(viewerRole: string, viewerId?: string): Record<string, number> {
+  const all = readAllChatReadMaps();
+  const key = readKeyForViewer(viewerRole, viewerId);
+  return all[key] && typeof all[key] === 'object' ? all[key] : {};
+}
+
+export function parseChatMessageMs(msg?: OrderGroupChatMessage | null): number {
+  if (!msg) return 0;
+  const parsed = Date.parse(msg.createdAtIso || '');
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function getRoomLatestMessage(
+  messages: OrderGroupChatMessage[]
+): OrderGroupChatMessage | undefined {
+  if (!messages || messages.length === 0) return undefined;
+  let latest = messages[0];
+  let latestMs = parseChatMessageMs(latest);
+  for (let i = 1; i < messages.length; i += 1) {
+    const candidate = messages[i];
+    const ms = parseChatMessageMs(candidate);
+    if (ms >= latestMs) {
+      latest = candidate;
+      latestMs = ms;
+    }
+  }
+  return latest;
+}
+
+export function getRoomLastActivityMs(
+  room: OrderGroupChatRoom,
+  messages: OrderGroupChatMessage[]
+): number {
+  let lastMsgMs = 0;
+  if (messages && messages.length > 0) {
+    for (const m of messages) {
+      const ms = parseChatMessageMs(m);
+      if (ms > lastMsgMs) lastMsgMs = ms;
+    }
+  }
+  const roomUpdatedMs = Date.parse(room.updatedAtIso || room.createdAtIso || '');
+  return Math.max(lastMsgMs, Number.isFinite(roomUpdatedMs) ? roomUpdatedMs : 0);
+}
+
+export function getRoomUnreadCount(
+  messages: OrderGroupChatMessage[],
+  viewerRole: 'customer' | 'partner' | 'delivery' | 'admin',
+  lastReadMs: number
+): number {
+  if (!messages || messages.length === 0) return 0;
+  const normalizedViewer = normalizeChatRole(viewerRole);
+  let count = 0;
+  for (const m of messages) {
+    if (normalizeChatRole(m.senderRole) === normalizedViewer) continue;
+    const ms = parseChatMessageMs(m);
+    if (ms > lastReadMs || (lastReadMs === 0 && ms === 0)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function markOrderChatRead(
+  orderId: string,
+  viewerRole: string,
+  viewerId?: string,
+  readAtMs?: number,
+  maxMessageMs?: number
+): void {
+  if (typeof window === 'undefined' || !orderId) return;
+  const key = readKeyForViewer(normalizeChatRole(viewerRole), viewerId);
+  const all = readAllChatReadMaps();
+  const existingMap = all[key] && typeof all[key] === 'object' ? all[key] : {};
+  const nextTs = Math.max(existingMap[orderId] || 0, readAtMs ?? Date.now(), maxMessageMs || 0);
+  if (existingMap[orderId] === nextTs) return;
+  all[key] = { ...existingMap, [orderId]: nextTs };
+  try {
+    window.localStorage.setItem(CHAT_READ_STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    // ignore quota errors
+  }
+  window.dispatchEvent(new CustomEvent(CHAT_READ_EVENT, { detail: { orderId, key } }));
+}
+
+export function useOrderChatUnreadCounts(
+  viewerRole: 'customer' | 'partner' | 'delivery' | 'admin',
+  viewerId?: string,
+  serviceFilter?: string | string[],
+  filterOptions?: OrderChatFilterOptions
+): {
+  readMap: Record<string, number>;
+  unreadByOrderId: Record<string, number>;
+  totalUnread: number;
+  markRead: (orderId: string, readAtMs?: number, maxMessageMs?: number) => void;
+} {
+  const { roomList, messagesByOrderId } = useOrderGroupChats();
+  const normalizedViewer = normalizeChatRole(viewerRole);
+  const [readMap, setReadMap] = useState<Record<string, number>>(() =>
+    getChatReadMap(normalizedViewer, viewerId)
+  );
+
+  useEffect(() => {
+    const syncRead = () => setReadMap(getChatReadMap(normalizedViewer, viewerId));
+    syncRead();
+    window.addEventListener(CHAT_READ_EVENT, syncRead);
+    window.addEventListener('storage', syncRead);
+    return () => {
+      window.removeEventListener(CHAT_READ_EVENT, syncRead);
+      window.removeEventListener('storage', syncRead);
+    };
+  }, [normalizedViewer, viewerId]);
+
+  const matchedRooms = filterOrderChatRooms(roomList, normalizedViewer, serviceFilter, filterOptions);
+
+  const unreadByOrderId: Record<string, number> = {};
+  let totalUnread = 0;
+
+  for (const room of matchedRooms) {
+    const msgs = messagesByOrderId[room.orderId] || [];
+    const unread = getRoomUnreadCount(msgs, normalizedViewer, readMap[room.orderId] || 0);
+    unreadByOrderId[room.orderId] = unread;
+    totalUnread += unread;
+  }
+
+  return {
+    readMap,
+    unreadByOrderId,
+    totalUnread,
+    markRead: (orderId: string, readAtMs?: number, maxMessageMs?: number) =>
+      markOrderChatRead(orderId, normalizedViewer, viewerId, readAtMs, maxMessageMs),
   };
 }
 

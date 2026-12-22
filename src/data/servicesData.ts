@@ -215,7 +215,7 @@ export interface OfferItem {
 }
 
 export const BRAND_LOGO_URL =
-  '/assets/aistudio/smart_choice_44444444_80bd4da0.png';
+  '/assets/aistudio/LOGO_NEW_GOL_b979cb9b.jpeg';
 
 export const SMART_DRIVE_VEHICLES: SmartDriveVehicleOption[] = [
   {

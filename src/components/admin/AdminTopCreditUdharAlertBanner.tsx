@@ -1,10 +1,15 @@
 import { useState } from 'react';
-import { useGlobalCurrency } from '../../context/CurrencyContext';
 import {
   type CreditUdharEntry,
   getCreditUdharAgeDays,
   getCreditUdharRemaining,
 } from '../../utils/adminPanelStore';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
+import { CountryFlagBadge } from '../CountryFlagBadge';
 
 export function AdminTopCreditUdharAlertBanner({
   entries,
@@ -15,11 +20,24 @@ export function AdminTopCreditUdharAlertBanner({
   onOpenSection: () => void;
   onMarkPaid: (entry: CreditUdharEntry) => void;
 }) {
-  const { formatPrice } = useGlobalCurrency();
   const [expanded, setExpanded] = useState(true);
   if (entries.length === 0) return null;
 
-  const totalRemaining = entries.reduce((sum, e) => sum + getCreditUdharRemaining(e), 0);
+  const entryMetas = entries.map((e) =>
+    resolveCountryMeta({
+      countryCode: e.countryCode,
+      city: e.city,
+      mobile: e.mobile,
+    })
+  );
+  const totalsByCurrency = new Map<string, number>();
+  entries.forEach((e, idx) => {
+    const cur = entryMetas[idx].currency;
+    totalsByCurrency.set(cur, (totalsByCurrency.get(cur) || 0) + getCreditUdharRemaining(e));
+  });
+  const totalSummaryText = Array.from(totalsByCurrency.entries())
+    .map(([cur, amt]) => formatAmountForCountry(amt, cur))
+    .join(' · ');
 
   return (
     <section className="rounded-2xl bg-gradient-to-r from-rose-50 via-amber-50 to-white border-2 border-rose-400 shadow-sm p-3.5 space-y-2.5">
@@ -28,7 +46,7 @@ export function AdminTopCreditUdharAlertBanner({
           <span className="w-2.5 h-2.5 rounded-full bg-rose-600 shrink-0" />
           <div className="min-w-0">
             <div className="text-xs sm:text-sm font-extrabold text-rose-950">
-              1 Month Credit / Udhar Alert ({entries.length} Partner/Customer Due · {formatPrice(totalRemaining)})
+              1 Month Credit / Udhar Alert ({entries.length} Partner/Customer Due · {totalSummaryText})
             </div>
             <div className="text-[11px] font-semibold text-rose-800">
               Automatic Top Screen List — Jin Partner / Customer ka 1 Month poora ho gaya hai:
@@ -55,9 +73,11 @@ export function AdminTopCreditUdharAlertBanner({
 
       {expanded && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-          {entries.map((entry) => {
+          {entries.map((entry, idx) => {
             const ageDays = getCreditUdharAgeDays(entry);
             const remaining = getCreditUdharRemaining(entry);
+            const eMeta = entryMetas[idx];
+            const formattedPhone = formatPhoneWithCountryCode(entry.mobile, eMeta.code);
             return (
               <div
                 key={`banner-${entry.id}`}
@@ -74,17 +94,23 @@ export function AdminTopCreditUdharAlertBanner({
                     >
                       {entry.accountType === 'partner' ? 'Partner' : 'Customer'}
                     </span>
+                    <CountryFlagBadge code={eMeta.code} flag={eMeta.flag} name={eMeta.name} size={14} />
                     <span className="font-extrabold text-slate-950 truncate">{entry.fullName}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 text-[10px] font-black">
+                      {eMeta.code} ({eMeta.dialCode}) · {eMeta.currency}
+                    </span>
                     <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-black">
                       {ageDays} Days (1M+)
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-600 font-semibold truncate">
-                    {entry.mobile} · {entry.city} · Due: {entry.dueDate}
+                    {formattedPhone} · {entry.city} · Due: {entry.dueDate}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  <span className="font-black text-rose-700">{formatPrice(remaining)}</span>
+                  <span className="font-black text-rose-700">
+                    {formatAmountForCountry(remaining, eMeta.currency)}
+                  </span>
                   <button
                     type="button"
                     onClick={() => onMarkPaid(entry)}

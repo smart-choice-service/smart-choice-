@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react';
 import { useGlobalCurrency } from '../../context/CurrencyContext';
-import { findCountryByCode } from '../../data/countriesData';
 import type { UserProfile } from '../../types';
 import {
   hydrateReferralActivityFromServer,
@@ -11,6 +10,11 @@ import {
   useReferralActivityLogs,
 } from '../../utils/adminPanelStore';
 import { CustomerAccount, PartnerAccount } from '../../utils/authStorage';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import { useAllTaxiReferralAdminData } from '../../utils/taxiAdminStore';
 import { CountryFlagBadge } from '../CountryFlagBadge';
 
@@ -260,13 +264,31 @@ export function AdminSectionReferralTracking({
     const partnerSenders = sendEvents.filter((r) => r.senderRole === 'partner').length;
     const customerJoiners = joinEvents.filter((r) => r.joinerRole !== 'partner').length;
     const partnerJoiners = joinEvents.filter((r) => r.joinerRole === 'partner').length;
-    const totalBonus = joinEvents.reduce(
-      (sum, r) =>
-        sum +
-        Number(r.senderRewardAmount || 0) +
-        Number(r.joinerRewardAmount || 0),
-      0
-    );
+    const bonusBuckets = new Map<string, number>();
+    for (const r of joinEvents) {
+      const sReward = Number(r.senderRewardAmount || 0);
+      const jReward = Number(r.joinerRewardAmount || 0);
+      if (sReward > 0) {
+        const sMeta = resolveCountryMeta({
+          countryCode: r.senderCountryCode,
+          phone: r.senderPhone,
+        });
+        bonusBuckets.set(sMeta.currency, (bonusBuckets.get(sMeta.currency) || 0) + sReward);
+      }
+      if (jReward > 0) {
+        const jMeta = resolveCountryMeta({
+          countryCode: r.joinerCountryCode || r.senderCountryCode,
+          phone: r.joinerPhone || r.senderPhone,
+        });
+        bonusBuckets.set(jMeta.currency, (bonusBuckets.get(jMeta.currency) || 0) + jReward);
+      }
+    }
+    const bonusSummary =
+      bonusBuckets.size > 0
+        ? Array.from(bonusBuckets.entries())
+            .map(([cur, amt]) => formatAmountForCountry(amt, cur))
+            .join(' · ')
+        : formatAmountForCountry(0, 'AED');
     return {
       total: combinedRecords.length,
       sendCount: sendEvents.length,
@@ -275,7 +297,7 @@ export function AdminSectionReferralTracking({
       partnerSenders,
       customerJoiners,
       partnerJoiners,
-      totalBonus,
+      bonusSummary,
     };
   }, [combinedRecords]);
 
@@ -373,19 +395,19 @@ export function AdminSectionReferralTracking({
     onNotify?.('Referrals Send & Join CSV exported!');
   };
 
-  const renderCountryTag = (code?: string) => {
+  const renderCountryTag = (code?: string, phone?: string) => {
     const clean = (code || '').trim().toUpperCase();
-    if (!clean) return null;
-    const country = findCountryByCode(clean);
+    if (!clean && !phone) return null;
+    const meta = resolveCountryMeta({ countryCode: clean, phone });
     return (
       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700">
         <CountryFlagBadge
-          code={clean}
-          flag={country?.flag || '🌐'}
-          name={country?.name || clean}
+          code={meta.code}
+          flag={meta.flag}
+          name={meta.name}
           size={14}
         />
-        <span>{country ? country.code : clean}</span>
+        <span>{meta.code} ({meta.dialCode}) · {meta.currency}</span>
       </span>
     );
   };
@@ -456,7 +478,7 @@ export function AdminSectionReferralTracking({
         <div className="rounded-2xl bg-white border border-amber-200 p-3.5 shadow-2xs">
           <div className="text-[11px] font-bold text-amber-800 uppercase">Referral Bonus Credited</div>
           <div className="text-xl font-black text-amber-950 mt-1 tabular-nums">
-            {formatPrice(stats.totalBonus)}
+            {stats.bonusSummary}
           </div>
           <div className="text-[11px] text-slate-600 mt-0.5">
             Rate: C {formatPrice(customerAmount)} · P {formatPrice(partnerAmount)}
@@ -541,8 +563,19 @@ export function AdminSectionReferralTracking({
         <div className="space-y-3">
           {filteredRecords.map((item) => {
             const isJoin = item.action === 'JOIN';
-            const totalReward =
-              Number(item.senderRewardAmount || 0) + Number(item.joinerRewardAmount || 0);
+            const senderReward = Number(item.senderRewardAmount || 0);
+            const joinerReward = Number(item.joinerRewardAmount || 0);
+            const totalReward = senderReward + joinerReward;
+            const senderMeta = resolveCountryMeta({
+              countryCode: item.senderCountryCode,
+              phone: item.senderPhone,
+            });
+            const joinerMeta = resolveCountryMeta({
+              countryCode: item.joinerCountryCode || item.senderCountryCode,
+              phone: item.joinerPhone,
+            });
+            const formattedSenderPhone = formatPhoneWithCountryCode(item.senderPhone, senderMeta.code);
+            const formattedJoinerPhone = formatPhoneWithCountryCode(item.joinerPhone, joinerMeta.code);
             const dateLabel = item.createdAtIso
               ? new Date(item.createdAtIso).toLocaleString([], {
                   year: 'numeric',
@@ -589,7 +622,10 @@ export function AdminSectionReferralTracking({
                   <div className="flex items-center gap-2 text-[11px]">
                     {totalReward > 0 && (
                       <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-extrabold">
-                        Bonus: {formatPrice(totalReward)}
+                        Bonus:{' '}
+                        {senderReward > 0 && joinerReward > 0 && senderMeta.currency !== joinerMeta.currency
+                          ? `${formatAmountForCountry(senderReward, senderMeta.currency)} + ${formatAmountForCountry(joinerReward, joinerMeta.currency)}`
+                          : formatAmountForCountry(totalReward, senderMeta.currency)}
                       </span>
                     )}
                     <span className="font-semibold text-slate-500">{dateLabel}</span>
@@ -618,11 +654,11 @@ export function AdminSectionReferralTracking({
                       <span className="text-sm font-extrabold text-slate-950">
                         {item.senderName}
                       </span>
-                      {renderCountryTag(item.senderCountryCode)}
+                      {renderCountryTag(senderMeta.code, item.senderPhone)}
                     </div>
                     <div className="text-[11px] text-slate-600 space-y-0.5">
                       <div>
-                        Mobile: <span className="font-mono font-semibold text-slate-800">{item.senderPhone || '—'}</span>
+                        Mobile: <span className="font-mono font-semibold text-slate-800">{formattedSenderPhone}</span>
                       </div>
                       {item.senderEmail && (
                         <div>
@@ -634,9 +670,9 @@ export function AdminSectionReferralTracking({
                           Account ID: {item.senderId}
                         </div>
                       )}
-                      {Number(item.senderRewardAmount || 0) > 0 && (
+                      {senderReward > 0 && (
                         <div className="text-emerald-700 font-bold">
-                          Sender Bonus Earned: +{formatPrice(Number(item.senderRewardAmount || 0))}
+                          Sender Bonus Earned: +{formatAmountForCountry(senderReward, senderMeta.currency)}
                         </div>
                       )}
                     </div>
@@ -677,13 +713,13 @@ export function AdminSectionReferralTracking({
                           <span className="text-sm font-extrabold text-slate-950">
                             {item.joinerName || 'New Joined User'}
                           </span>
-                          {renderCountryTag(item.joinerCountryCode)}
+                          {renderCountryTag(joinerMeta.code, item.joinerPhone)}
                         </div>
                         <div className="text-[11px] text-slate-600 space-y-0.5">
                           <div>
                             Mobile:{' '}
                             <span className="font-mono font-semibold text-slate-800">
-                              {item.joinerPhone || '—'}
+                              {formattedJoinerPhone}
                             </span>
                           </div>
                           {item.joinerEmail && (
@@ -699,9 +735,9 @@ export function AdminSectionReferralTracking({
                               Account ID: {item.joinerId}
                             </div>
                           )}
-                          {Number(item.joinerRewardAmount || 0) > 0 && (
+                          {joinerReward > 0 && (
                             <div className="text-emerald-700 font-bold">
-                              Joiner Welcome Bonus: +{formatPrice(Number(item.joinerRewardAmount || 0))}
+                              Joiner Welcome Bonus: +{formatAmountForCountry(joinerReward, joinerMeta.currency)}
                             </div>
                           )}
                         </div>

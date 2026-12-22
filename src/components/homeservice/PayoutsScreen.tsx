@@ -589,7 +589,7 @@ export function PayoutsScreen({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="font-headline text-[18px] font-bold text-on-surface">
-                  Admin Manager Permissions
+                  Manager Permissions
                 </h2>
                 <p className="font-body text-[12px] text-on-surface-variant">
                   Main Admin controls assigned countries, cities, KM limits,

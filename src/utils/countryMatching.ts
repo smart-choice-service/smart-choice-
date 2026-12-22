@@ -1,5 +1,34 @@
-import { ALL_COUNTRIES, findCountryByCode, findCountryByQuery } from '../data/countriesData';
+import {
+  ALL_COUNTRIES,
+  DEFAULT_COUNTRY,
+  findCountryByCode,
+  findCountryByQuery,
+  getCurrencyMeta,
+} from '../data/countriesData';
 import { getCitiesForCountry, type CityOption } from '../data/countryCityAreasData';
+import type { LanguageCode } from '../types';
+import { translateCountryBanner } from './uiPhraseDictionary';
+
+function getCurrentUiLanguage(explicitLang?: LanguageCode): LanguageCode {
+  if (explicitLang) return explicitLang;
+  if (typeof window !== 'undefined') {
+    try {
+      const saved =
+        window.localStorage.getItem('app_language') ||
+        window.localStorage.getItem('sc_app_language_v1') ||
+        window.localStorage.getItem('smartdrive_lang') ||
+        window.localStorage.getItem('smartChoiceLanguageCode');
+      if (saved) return saved as LanguageCode;
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const docLang = document.documentElement?.lang?.trim();
+    if (docLang) return docLang as LanguageCode;
+  }
+  return 'en';
+}
 
 const DIAL_CODE_COUNTRIES = [...ALL_COUNTRIES]
   .map((c) => ({
@@ -139,6 +168,15 @@ export function getCountryDialCode(input?: string | null): string {
   return '';
 }
 
+export function getCountryCurrencyCode(input?: string | null): string {
+  const iso = normalizeCountryIso(input);
+  if (iso) {
+    const item = findCountryByCode(iso);
+    if (item?.currency) return item.currency;
+  }
+  return 'AED';
+}
+
 export function isSameCountry(a?: string | null, b?: string | null): boolean {
   const isoA = normalizeCountryIso(a);
   const isoB = normalizeCountryIso(b);
@@ -168,6 +206,132 @@ export function detectCountryIsoFromPhone(phone?: string | null): string {
     }
   }
   return '';
+}
+
+export const COUNTRY_PHONE_MISMATCH_ERROR = 'Number Country se match nahi ho raha';
+
+const COUNTRY_LOCAL_MOBILE_RULES: Record<string, RegExp> = {
+  AE: /^(?:5\d{8}|[234679]\d{7})$/,
+  PK: /^3\d{9}$/,
+  SA: /^5\d{8}$/,
+  IN: /^[6-9]\d{9}$/,
+  GB: /^(?:7\d{9}|[123]\d{8,9})$/,
+  US: /^[2-9]\d{9}$/,
+  CA: /^[2-9]\d{9}$/,
+  QA: /^[3567]\d{7}$/,
+  OM: /^[79]\d{7}$/,
+  BH: /^[36]\d{7}$/,
+  KW: /^[569]\d{7}$/,
+  EG: /^1[0125]\d{8}$/,
+  BD: /^1[3-9]\d{8}$/,
+  TR: /^5\d{9}$/,
+  MY: /^1\d{8,9}$/,
+  PH: /^9\d{9}$/,
+  ID: /^8\d{8,11}$/,
+  NG: /^[789]\d{9}$/,
+  AU: /^4\d{8}$/,
+};
+
+const DISTINCT_FOREIGN_PREFIXES: Array<{ dialDigits: string; minTotalLen: number; maxTotalLen: number; iso: string }> = [
+  { dialDigits: '971', minTotalLen: 11, maxTotalLen: 12, iso: 'AE' },
+  { dialDigits: '966', minTotalLen: 11, maxTotalLen: 12, iso: 'SA' },
+  { dialDigits: '974', minTotalLen: 11, maxTotalLen: 11, iso: 'QA' },
+  { dialDigits: '968', minTotalLen: 11, maxTotalLen: 11, iso: 'OM' },
+  { dialDigits: '973', minTotalLen: 11, maxTotalLen: 11, iso: 'BH' },
+  { dialDigits: '965', minTotalLen: 11, maxTotalLen: 11, iso: 'KW' },
+  { dialDigits: '92', minTotalLen: 12, maxTotalLen: 12, iso: 'PK' },
+  { dialDigits: '91', minTotalLen: 12, maxTotalLen: 12, iso: 'IN' },
+  { dialDigits: '44', minTotalLen: 12, maxTotalLen: 12, iso: 'GB' },
+];
+
+export function validatePhoneMatchesCountry(
+  rawPhone?: string | null,
+  countryCodeOrDial?: string | null
+):
+  | { ok: true; localDigits: string; expectedIso: string }
+  | { ok: false; error: string; detectedIso?: string; expectedIso: string } {
+  const expectedIso = normalizeCountryIso(countryCodeOrDial);
+  const raw = String(rawPhone || '').trim();
+  if (!raw || raw.includes('@') || !expectedIso) {
+    return { ok: true, localDigits: '', expectedIso };
+  }
+
+  const rawDigits = raw.replace(/\D/g, '');
+  if (rawDigits.length < 6) {
+    return { ok: true, localDigits: rawDigits, expectedIso };
+  }
+
+  const expectedDial = getCountryDialCode(expectedIso).replace(/\D/g, '');
+  let localDigits = rawDigits;
+
+  const hasIntlPrefix = raw.startsWith('+') || raw.startsWith('00');
+  if (hasIntlPrefix) {
+    const intlDigits = rawDigits.startsWith('00') ? rawDigits.slice(2) : rawDigits;
+    const matchedDial = DIAL_CODE_COUNTRIES.find((d) => intlDigits.startsWith(d.dialDigits));
+    if (matchedDial) {
+      if (expectedDial && matchedDial.dialDigits !== expectedDial) {
+        return {
+          ok: false,
+          error: COUNTRY_PHONE_MISMATCH_ERROR,
+          detectedIso: matchedDial.code,
+          expectedIso,
+        };
+      }
+      localDigits = intlDigits.slice(matchedDial.dialDigits.length);
+    } else if (expectedDial && intlDigits.startsWith(expectedDial)) {
+      localDigits = intlDigits.slice(expectedDial.length);
+    } else {
+      return {
+        ok: false,
+        error: COUNTRY_PHONE_MISMATCH_ERROR,
+        expectedIso,
+      };
+    }
+  } else if (
+    expectedDial &&
+    rawDigits.startsWith(expectedDial) &&
+    rawDigits.length - expectedDial.length >= 7
+  ) {
+    localDigits = rawDigits.slice(expectedDial.length);
+  } else {
+    const foreignMatch = DISTINCT_FOREIGN_PREFIXES.find(
+      (fp) =>
+        fp.dialDigits !== expectedDial &&
+        rawDigits.startsWith(fp.dialDigits) &&
+        rawDigits.length >= fp.minTotalLen &&
+        rawDigits.length <= fp.maxTotalLen
+    );
+    if (foreignMatch) {
+      return {
+        ok: false,
+        error: COUNTRY_PHONE_MISMATCH_ERROR,
+        detectedIso: foreignMatch.iso,
+        expectedIso,
+      };
+    }
+  }
+
+  // Strip leading trunk zeros (e.g. 0588650512 -> 588650512, 03001234567 -> 3001234567)
+  localDigits = localDigits.replace(/^0+/, '');
+
+  const rule = COUNTRY_LOCAL_MOBILE_RULES[expectedIso];
+  if (rule) {
+    if (!rule.test(localDigits)) {
+      return {
+        ok: false,
+        error: COUNTRY_PHONE_MISMATCH_ERROR,
+        expectedIso,
+      };
+    }
+  } else if (localDigits.length < 6 || localDigits.length > 13) {
+    return {
+      ok: false,
+      error: COUNTRY_PHONE_MISMATCH_ERROR,
+      expectedIso,
+    };
+  }
+
+  return { ok: true, localDigits, expectedIso };
 }
 
 export function detectCountryIsoFromText(text?: string | null): string {
@@ -278,7 +442,7 @@ export function resolveCityCoordinates(
   return { lat: cities[0].lat, lng: cities[0].lng };
 }
 
-export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+export function getDistanceKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const toRad = (deg: number) => (deg * Math.PI) / 180;
   const R = 6371;
   const dLat = toRad(lat2 - lat1);
@@ -288,6 +452,10 @@ export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: numb
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return R * c;
+}
+
+export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  return getDistanceKm(lat1, lng1, lat2, lng2);
 }
 
 export function coerceCoordsToCountry(
@@ -313,19 +481,28 @@ export function coerceCoordsToCountry(
   return fallbackCoords;
 }
 
-export function getNoPartnerAvailableMessage(country?: string | null): string {
+export function getNoPartnerAvailableMessage(
+  country?: string | null,
+  lang?: LanguageCode
+): string {
   const name = getCountryDisplayName(country);
-  return `No Partner Available in ${name} Right Now, Please Try Again`;
+  return translateCountryBanner('no_partner', name, getCurrentUiLanguage(lang));
 }
 
-export function getShowingOrdersForCountryBanner(country?: string | null): string {
+export function getShowingOrdersForCountryBanner(
+  country?: string | null,
+  lang?: LanguageCode
+): string {
   const name = getCountryDisplayName(country);
-  return `Showing Orders for: ${name} Only`;
+  return translateCountryBanner('showing_orders', name, getCurrentUiLanguage(lang));
 }
 
-export function getCustomerOrdersCountryBanner(country?: string | null): string {
+export function getCustomerOrdersCountryBanner(
+  country?: string | null,
+  lang?: LanguageCode
+): string {
   const name = getCountryDisplayName(country);
-  return `Your Orders will go to ${name} Partners Only`;
+  return translateCountryBanner('going_to_partners', name, getCurrentUiLanguage(lang));
 }
 
 export function normalizePartnerServiceKey(raw?: string | null): string {
@@ -456,6 +633,11 @@ export function isPlaceholderPreferredPartnerId(pid?: string | null): boolean {
   const clean = String(pid || '').trim();
   if (!clean) return true;
   const lower = clean.toLowerCase();
+  if (lower === 'ahmed123456789' || lower === 'open-dispatch') return true;
+  // Reject display names (whitespace), emails (@), and phone numbers
+  if (/\s/.test(clean) || clean.includes('@') || /^\+?\d[\d\s\-()]{5,}$/.test(clean)) {
+    return true;
+  }
   return (
     lower.startsWith('partner-') ||
     lower.startsWith('prov-') ||
@@ -625,6 +807,8 @@ export interface RankAndMatchResult {
   blockedByAdminZone?: boolean;
   blockedByRadius?: boolean;
   distanceKm?: number;
+  nearestPartnerKm?: number;
+  maxRadiusKm?: number;
   error?: string;
   orderCountryIso: string;
   orderCountryName: string;
@@ -636,17 +820,6 @@ export interface RankAndMatchResult {
   candidate?: CountryMatchCandidate;
 }
 
-function mapServiceIdToZoneKey(serviceId: string): string {
-  const norm = normalizePartnerServiceKey(serviceId);
-  if (norm === 'homeservices') return 'homeservices';
-  if (norm === 'taxi' || norm === 'drive') return 'drive';
-  if (norm === 'spa') return 'spa';
-  if (norm === 'mart') return 'mart';
-  if (norm === 'eats') return 'eats';
-  if (norm === 'marketplace') return 'marketplace';
-  return norm || 'drive';
-}
-
 export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankAndMatchResult {
   const orderCountryIso = inferCountryIso({
     countryCode: params.orderCountryCode,
@@ -654,10 +827,16 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
     address: params.orderAddress,
   });
 
+  const maxRadiusKm =
+    typeof params.maxRadiusKm === 'number' && Number.isFinite(params.maxRadiusKm) && params.maxRadiusKm > 0
+      ? params.maxRadiusKm
+      : 100;
+
   if (!orderCountryIso) {
     return {
       matched: false,
       noPartnerAvailable: true,
+      maxRadiusKm,
       error: getNoPartnerAvailableMessage('Your Country'),
       orderCountryIso: '',
       orderCountryName: 'Your Country',
@@ -671,58 +850,18 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
   const extractedCity =
     String(params.orderCity || '').trim() ||
     extractCityFromText(params.orderAddress, orderCountryIso);
+  const hasExplicitCoords =
+    typeof params.orderLat === 'number' &&
+    Number.isFinite(params.orderLat) &&
+    typeof params.orderLng === 'number' &&
+    Number.isFinite(params.orderLng);
+  const hasExplicitCity = Boolean(extractedCity);
   const orderCoords = coerceCoordsToCountry(
     orderCountryIso,
     params.orderLat,
     params.orderLng,
-    extractedCity
+    extractedCity || params.orderAddress
   );
-
-  const zoneSvcKey = mapServiceIdToZoneKey(params.serviceId);
-  const adminZonesInCountry = (params.adminZones || []).filter((z) =>
-    isSameCountry(z.countryCode, orderCountryIso)
-  );
-  const enabledZonesInCountry = adminZonesInCountry.filter(
-    (z) => z.enabled && (z.enabledServices ? z.enabledServices[zoneSvcKey] !== false : true)
-  );
-
-  // If Admin explicitly manages zones in this country and ALL zones for this service are turned off -> reject
-  if (adminZonesInCountry.length > 0 && enabledZonesInCountry.length === 0) {
-    return {
-      matched: false,
-      noPartnerAvailable: true,
-      blockedByAdminZone: true,
-      error: getNoPartnerAvailableMessage(orderCountryIso),
-      orderCountryIso,
-      orderCountryName,
-      orderCity: extractedCity,
-      partnerId: '',
-      partnerName: '',
-    };
-  }
-
-  // If order coordinates fall inside a disabled Admin zone and NOT inside any enabled Admin zone -> reject
-  if (adminZonesInCountry.length > 0 && orderCoords) {
-    const insideEnabled = enabledZonesInCountry.some(
-      (z) => haversineKm(orderCoords.lat, orderCoords.lng, z.lat, z.lng) <= z.radiusKm
-    );
-    const insideDisabled = adminZonesInCountry
-      .filter((z) => !z.enabled || (z.enabledServices && z.enabledServices[zoneSvcKey] === false))
-      .some((z) => haversineKm(orderCoords.lat, orderCoords.lng, z.lat, z.lng) <= z.radiusKm);
-    if (insideDisabled && !insideEnabled) {
-      return {
-        matched: false,
-        noPartnerAvailable: true,
-        blockedByAdminZone: true,
-        error: getNoPartnerAvailableMessage(orderCountryIso),
-        orderCountryIso,
-        orderCountryName,
-        orderCity: extractedCity,
-        partnerId: '',
-        partnerName: '',
-      };
-    }
-  }
 
   const excludedSet = new Set(
     (params.excludedPartnerIds || []).map((id) => String(id).trim()).filter(Boolean)
@@ -736,7 +875,8 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
     : '';
 
   // 100% STRICT SAME-COUNTRY + APPROVED + ONLINE + SAME SERVICE + STRICT VEHICLE / TRADE SKILL FILTER
-  let sameCountryPool = params.candidates.filter((c) => {
+  // Distance matching relies purely on unified getDistanceKm <= maxRadiusKm (no Admin polygon or city-name blocking).
+  const sameCountryPool = params.candidates.filter((c) => {
     const candPrimaryId = String(c.partnerUid || c.id || '').trim();
     if (excludedSet.has(c.id) || (candPrimaryId && excludedSet.has(candPrimaryId))) return false;
     if (!isSameCountry(c.countryCode, orderCountryIso)) return false;
@@ -757,37 +897,11 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
     return true;
   });
 
-  // Respect Admin-enabled zones for candidate partners when zone restrictions exist in country
-  if (adminZonesInCountry.length > 0 && sameCountryPool.length > 0) {
-    const allowedByZones = sameCountryPool.filter((c) => {
-      const cCoords = coerceCoordsToCountry(
-        orderCountryIso,
-        c.lat,
-        c.lng,
-        c.area || c.city
-      );
-      if (!cCoords) return true;
-      const inDisabled = adminZonesInCountry
-        .filter((z) => !z.enabled || (z.enabledServices && z.enabledServices[zoneSvcKey] === false))
-        .some((z) => haversineKm(cCoords.lat, cCoords.lng, z.lat, z.lng) <= z.radiusKm);
-      const inEnabled = enabledZonesInCountry.some(
-        (z) => haversineKm(cCoords.lat, cCoords.lng, z.lat, z.lng) <= z.radiusKm
-      );
-      if (inDisabled && !inEnabled) return false;
-      return true;
-    });
-    if (allowedByZones.length > 0) {
-      sameCountryPool = allowedByZones;
-    } else if (enabledZonesInCountry.length > 0) {
-      // Check if any candidate is explicitly outside all disabled zones (all were inside disabled zones -> none allowed)
-      sameCountryPool = allowedByZones;
-    }
-  }
-
   if (sameCountryPool.length === 0) {
     return {
       matched: false,
       noPartnerAvailable: true,
+      maxRadiusKm,
       error: getNoPartnerAvailableMessage(orderCountryIso),
       orderCountryIso,
       orderCountryName,
@@ -821,15 +935,9 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
     );
     const distanceKm =
       orderCoords && cCoords
-        ? haversineKm(orderCoords.lat, orderCoords.lng, cCoords.lat, cCoords.lng)
-        : 9999;
+        ? getDistanceKm(orderCoords.lat, orderCoords.lng, cCoords.lat, cCoords.lng)
+        : 0;
     const isFeatured = Boolean(c.featuredUntil && Date.parse(c.featuredUntil) > nowMs);
-    const inEnabledZone =
-      enabledZonesInCountry.length > 0 && cCoords
-        ? enabledZonesInCountry.some(
-            (z) => haversineKm(cCoords.lat, cCoords.lng, z.lat, z.lng) <= z.radiusKm
-          )
-        : false;
     const matchesPrefId = Boolean(prefId && (c.id === prefId || c.partnerUid === prefId));
     const matchesPrefName = Boolean(
       prefName &&
@@ -846,7 +954,6 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
       sameCity,
       distanceKm,
       isFeatured,
-      inEnabledZone,
       matchesPref: matchesPrefId || matchesPrefName,
       matchesHint,
       rating: Number(c.rating ?? 4.8),
@@ -854,18 +961,27 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
   };
 
   const scored = sameCountryPool.map(scoreCandidate);
-  const maxRadiusKm =
-    typeof params.maxRadiusKm === 'number' && Number.isFinite(params.maxRadiusKm) && params.maxRadiusKm > 0
-      ? params.maxRadiusKm
-      : 0;
-  const filteredByRadius =
-    maxRadiusKm > 0 ? scored.filter((item) => item.distanceKm <= maxRadiusKm) : scored;
+  const validDistances = scored
+    .map((item) => item.distanceKm)
+    .filter((d) => typeof d === 'number' && Number.isFinite(d) && d < 9000);
+  const nearestPartnerKm =
+    validDistances.length > 0 ? Math.round(Math.min(...validDistances) * 10) / 10 : undefined;
 
-  if (filteredByRadius.length === 0) {
+  const filteredByRadius = scored.filter((item) => item.distanceKm <= maxRadiusKm);
+  const effectivePool =
+    filteredByRadius.length > 0
+      ? filteredByRadius
+      : !hasExplicitCoords && !hasExplicitCity
+        ? scored
+        : [];
+
+  if (effectivePool.length === 0) {
     return {
       matched: false,
       noPartnerAvailable: true,
       blockedByRadius: true,
+      nearestPartnerKm,
+      maxRadiusKm,
       error: `No partner available within ${maxRadiusKm} KM range in ${orderCountryName}.`,
       orderCountryIso,
       orderCountryName,
@@ -875,18 +991,21 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
     };
   }
 
-  filteredByRadius.sort((a, b) => {
+  effectivePool.sort((a, b) => {
     // Tier 0: Customer-selected explicit preferred partner (already passed country + online + vehicle/skill + radius checks)
     if (a.matchesPref !== b.matchesPref) return a.matchesPref ? -1 : 1;
-    // Tier 1: Same City always beats Nearby City
+    // Tier 1: Live registered / Firestore partners take priority over seeded admin_provider entries
+    const isRealSource = (s?: string) =>
+      s === 'firestore' || s === 'local_account' || s === 'server_user';
+    const aReal = isRealSource(a.candidate.source) && !isPlaceholderPreferredPartnerId(a.candidate.id);
+    const bReal = isRealSource(b.candidate.source) && !isPlaceholderPreferredPartnerId(b.candidate.id);
+    if (aReal !== bReal) return aReal ? -1 : 1;
+    // Tier 2: Closest distance within country (or same city tie-break)
+    if (Math.abs(a.distanceKm - b.distanceKm) > 1) return a.distanceKm - b.distanceKm;
     if (a.sameCity !== b.sameCity) return a.sameCity ? -1 : 1;
-    // Admin enabled zone priority
-    if (a.inEnabledZone !== b.inEnabledZone) return a.inEnabledZone ? -1 : 1;
     // Specialty / vehicle hint
     if (a.matchesHint !== b.matchesHint) return a.matchesHint ? -1 : 1;
-    // Distance within same country (nearest city / nearest partner)
-    if (Math.abs(a.distanceKm - b.distanceKm) > 1) return a.distanceKm - b.distanceKm;
-    // Live Firestore/Account partner priority over seeded directory
+    // Source rank tie-breaker among live sources
     const sourceRank = (s?: string) =>
       s === 'firestore' ? 0 : s === 'local_account' ? 1 : s === 'server_user' ? 2 : 3;
     const srDiff = sourceRank(a.candidate.source) - sourceRank(b.candidate.source);
@@ -896,8 +1015,11 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
     return b.rating - a.rating;
   });
 
-  const best = filteredByRadius[0];
-  const partnerId = best.candidate.partnerUid || best.candidate.id;
+  const best = effectivePool[0];
+  const partnerId =
+    best.candidate.source === 'firestore'
+      ? best.candidate.id || best.candidate.partnerUid || ''
+      : best.candidate.partnerUid || best.candidate.id;
   const partnerName = best.candidate.businessName || best.candidate.name;
   const matchTier: RankAndMatchResult['matchTier'] = best.sameCity
     ? best.matchesPref
@@ -914,6 +1036,8 @@ export function rankAndMatchPartnerCandidates(params: RankAndMatchParams): RankA
       typeof best.distanceKm === 'number' && Number.isFinite(best.distanceKm) && best.distanceKm < 9000
         ? Math.round(best.distanceKm * 10) / 10
         : undefined,
+    nearestPartnerKm,
+    maxRadiusKm,
     orderCountryIso,
     orderCountryName,
     orderCity: extractedCity,
@@ -932,6 +1056,7 @@ export function isOrderWithinKmRange(params: {
   orderAddress?: string | null;
   orderLat?: number;
   orderLng?: number;
+  hasExplicitLocation?: boolean;
   orderDistanceKm?: number;
   partnerLat?: number;
   partnerLng?: number;
@@ -957,6 +1082,18 @@ export function isOrderWithinKmRange(params: {
     city: params.orderCity,
     address: params.orderAddress,
   });
+  const hasRealOrderLatLng =
+    typeof params.orderLat === 'number' &&
+    Number.isFinite(params.orderLat) &&
+    typeof params.orderLng === 'number' &&
+    Number.isFinite(params.orderLng) &&
+    params.hasExplicitLocation !== false;
+  const recognizedOrderCity =
+    String(params.orderCity || '').trim() ||
+    extractCityFromText(params.orderAddress, iso);
+  if (!hasRealOrderLatLng && !recognizedOrderCity) {
+    return { allowed: true };
+  }
   const orderCoords = coerceCoordsToCountry(
     iso,
     params.orderLat,
@@ -979,4 +1116,168 @@ export function isOrderWithinKmRange(params: {
   }
   return { allowed: true };
 }
+
+export interface ResolvedCountryMeta {
+  code: string;
+  name: string;
+  flag: string;
+  dialCode: string;
+  currency: string;
+  currencySymbol: string;
+}
+
+const CURRENCY_TO_PRIMARY_COUNTRY: Record<string, string> = {
+  AED: 'AE',
+  PKR: 'PK',
+  USD: 'US',
+  SAR: 'SA',
+  INR: 'IN',
+  GBP: 'GB',
+  EUR: 'DE',
+  QAR: 'QA',
+  OMR: 'OM',
+  BHD: 'BH',
+  KWD: 'KW',
+  AFN: 'AF',
+  IRR: 'IR',
+  CAD: 'CA',
+  AUD: 'AU',
+  MYR: 'MY',
+  BDT: 'BD',
+  EGP: 'EG',
+  TRY: 'TR',
+  CNY: 'CN',
+  JPY: 'JP',
+};
+
+export function resolveCountryMeta(record: {
+  countryCode?: string | null;
+  country?: string | null;
+  currency?: string | null;
+  mobile?: string | null;
+  contactNumber?: string | null;
+  phone?: string | null;
+  city?: string | null;
+  area?: string | null;
+  areaName?: string | null;
+  address?: string | null;
+  fallback?: string;
+}): ResolvedCountryMeta {
+  const rawCode = String(record.countryCode || '').trim().toUpperCase();
+  const explicitIso =
+    rawCode && rawCode !== 'ALL'
+      ? normalizeCountryIso(rawCode)
+      : normalizeCountryIso(record.country);
+
+  const phoneRaw = record.contactNumber || record.mobile || record.phone || '';
+  const cityRaw = record.city || '';
+  const areaRaw = [record.area, record.areaName, record.address].filter(Boolean).join(' ');
+
+  let iso =
+    explicitIso ||
+    inferCountryIso({
+      countryCode: rawCode === 'ALL' ? '' : record.countryCode,
+      country: record.country,
+      phone: phoneRaw,
+      city: cityRaw,
+      address: areaRaw,
+    });
+
+  if (!iso && record.currency) {
+    const cur = String(record.currency).trim().toUpperCase();
+    iso = CURRENCY_TO_PRIMARY_COUNTRY[cur] || '';
+  }
+
+  if (!iso) {
+    iso = normalizeCountryIso(record.fallback) || 'AE';
+  }
+
+  const countryItem = findCountryByCode(iso) ?? DEFAULT_COUNTRY;
+  const currency = (
+    (record.currency && record.currency.trim().toUpperCase()) ||
+    countryItem.currency ||
+    'AED'
+  ).toUpperCase();
+  const currencyMeta = getCurrencyMeta(currency);
+
+  return {
+    code: countryItem.code.toUpperCase(),
+    name: countryItem.name,
+    flag: countryItem.flag || '🏳️',
+    dialCode: countryItem.dialCode || '+971',
+    currency: currencyMeta.code,
+    currencySymbol: currencyMeta.symbol || currencyMeta.code,
+  };
+}
+
+export function formatAmountForCountry(
+  amount: number,
+  countryOrCurrencyCode?: string | null
+): string {
+  const safeNum = Number.isFinite(Number(amount)) ? Number(amount) : 0;
+  const raw = String(countryOrCurrencyCode || '').trim().toUpperCase();
+  let cur = 'AED';
+  if (raw && raw !== 'ALL') {
+    const byCountry = findCountryByCode(raw) ?? findCountryByQuery(raw);
+    if (byCountry?.currency && raw.length !== 3) {
+      cur = byCountry.currency.toUpperCase();
+    } else if (raw.length === 3 && raw !== 'USA' && raw !== 'UAE' && raw !== 'PAK' && raw !== 'ARE') {
+      // Could be explicit 3-letter currency code like PKR, AED, USD, SAR, EUR, GBP
+      cur = raw;
+    } else if (byCountry?.currency) {
+      cur = byCountry.currency.toUpperCase();
+    } else {
+      const iso = normalizeCountryIso(raw);
+      cur = (iso && findCountryByCode(iso)?.currency) || raw;
+    }
+  }
+  return `${cur} ${safeNum.toFixed(2)}`;
+}
+
+export function formatPhoneWithCountryCode(
+  phone?: string | null,
+  countryCode?: string | null
+): string {
+  const raw = String(phone || '').trim();
+  if (!raw || raw === '—' || raw === '-') return '—';
+
+  const iso =
+    normalizeCountryIso(countryCode) || detectCountryIsoFromPhone(raw) || '';
+  const countryItem = iso ? findCountryByCode(iso) : undefined;
+  const dialCode = countryItem?.dialCode || '';
+  const dialDigits = dialCode.replace(/\D/g, '');
+
+  if (!dialCode || !dialDigits) {
+    return raw;
+  }
+
+  let working = raw;
+  if (working.startsWith('00')) {
+    working = `+${working.slice(2)}`;
+  }
+
+  const digits = working.replace(/\D/g, '');
+  if (!digits) return raw;
+
+  if (working.startsWith('+')) {
+    if (digits.startsWith(dialDigits)) {
+      const rest = digits.slice(dialDigits.length);
+      return rest ? `${dialCode} ${rest}` : dialCode;
+    }
+    // If phone was stored with a different dial code while account country is known,
+    // keep cleanly formatted +phone if it's clearly another valid intl number,
+    // otherwise normalize local tail with account dialCode
+    return working;
+  }
+
+  if (digits.startsWith(dialDigits) && digits.length > dialDigits.length + 5) {
+    const rest = digits.slice(dialDigits.length).replace(/^0+/, '');
+    return rest ? `${dialCode} ${rest}` : dialCode;
+  }
+
+  // Strip a single leading trunk '0' for local formats (e.g. 0300... -> 300..., 050... -> 50...)
+  const localDigits = digits.startsWith('0') ? digits.replace(/^0+/, '') : digits;
+  return `${dialCode} ${localDigits}`;
+}
+
 

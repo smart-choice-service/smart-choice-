@@ -599,7 +599,7 @@ export const AdminEightServicesControlCenter: React.FC<AdminEightServicesControl
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {visibleServicesCatalog.map((svc, idx) => {
             const modes = getServiceControlModes(panel, svc.id);
-            const currentKm = zoneState.serviceRadiusKm[svc.id as ZoneServiceId] ?? 50;
+            const currentKm = zoneState.serviceRadiusKm[svc.id as ZoneServiceId] ?? 100;
             const draftKm = kmDrafts[svc.id] ?? String(currentKm);
             const nextKm = Math.max(1, Math.min(5000, Math.round(Number(draftKm) || currentKm)));
 

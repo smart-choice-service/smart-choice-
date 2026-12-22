@@ -26,10 +26,7 @@ import {
   VEHICLE_ORDER,
   VEHICLE_SPECS,
 } from '../utils/i18nAndCurrency';
-import {
-  useBalanceVisibilityControl,
-  useGlobalAccountVisibility,
-} from '../utils/adminPanelStore';
+import { useBalanceVisibilityControl } from '../utils/adminPanelStore';
 import { getCombinedCustomerBalance } from '../utils/customerWalletLedger';
 import { useServiceAppBanner } from '../utils/adminServicesStore';
 import { getAppTranslations } from '../utils/appTranslations';
@@ -130,15 +127,6 @@ export const CustomerHomeScreen: React.FC<{ onBack?: () => void }> = ({ onBack }
   }, [liveGpsCoords, gpsStatus]);
 
   const bankingConfig = getCountryBankingConfig(countryCode);
-  const savedMobileAccounts = savedCards.filter((c) => c.network === 'MOBILE_ACCOUNT');
-  const [selectedMobileProvider, setSelectedMobileProvider] = useState<string>(() => bankingConfig.defaultMobileAccount);
-  const [selectedMobileNumber, setSelectedMobileNumber] = useState<string>(
-    () => savedMobileAccounts[0]?.accountNumber || ''
-  );
-
-  useEffect(() => {
-    setSelectedMobileProvider(getCountryBankingConfig(countryCode).defaultMobileAccount);
-  }, [countryCode]);
 
   const visibleVehicles = VEHICLE_ORDER.map((id) =>
     getResolvedVehicleSpec(id, masterConfig.vehiclePricing)
@@ -148,13 +136,8 @@ export const CustomerHomeScreen: React.FC<{ onBack?: () => void }> = ({ onBack }
     ? selectedVehicleId
     : visibleVehicles[0]?.id || 'pickup1ton';
 
-  const { globalBankEnabled } = useGlobalAccountVisibility();
   const [selectedPayMethod, setSelectedPayMethod] = useState<PaymentMethodType>('cash');
-  useEffect(() => {
-    if (!globalBankEnabled && selectedPayMethod === 'company_global') {
-      setSelectedPayMethod('company_bank');
-    }
-  }, [globalBankEnabled, selectedPayMethod]);
+  const [cashPayer, setCashPayer] = useState<'sender' | 'receiver'>('sender');
   const [selectedCardId, setSelectedCardId] = useState<string>(
     () => savedCards.find((c) => c.isDefault)?.id || savedCards[0]?.id || ''
   );
@@ -736,23 +719,16 @@ export const CustomerHomeScreen: React.FC<{ onBack?: () => void }> = ({ onBack }
       return;
     }
 
-    const activeMobileLabel = selectedMobileNumber.trim() || activeCustomer.phone || bankingConfig.defaultMobilePlaceholder;
+    const cashPayerLabel =
+      cashPayer === 'receiver' ? 'Receiver Pays (On Delivery)' : 'Sender Pays (At Pickup)';
     const payLabel =
       selectedPayMethod === 'cash'
-        ? `Cash Payment — Pay ${formatAmount(fare.totalAmount)} Cash to Driver`
-        : selectedPayMethod === 'mobile_account'
-          ? `Mobile Account (${selectedMobileProvider} · ${activeMobileLabel})`
-          : selectedPayMethod === 'card'
-            ? `Card — ${displayBankName} (•••• ${chosenCard?.last4 || '4820'})`
-            : selectedPayMethod === 'apple'
-              ? 'Apple Pay Express'
-              : selectedPayMethod === 'company_bank'
-                ? 'Company Bank Account Transfer'
-                : selectedPayMethod === 'company_mobile'
-                  ? 'Company Mobile Payment'
-                  : selectedPayMethod === 'company_global'
-                    ? 'Global Bank Account (All 195 Countries)'
-                    : `SMART DRIVE Wallet / ${bankingConfig.defaultBank}`;
+        ? `Cash Payment (${cashPayerLabel}) — Pay ${formatAmount(fare.totalAmount)} Cash to Driver`
+        : selectedPayMethod === 'card'
+          ? `Card Payment — ${displayBankName} (•••• ${chosenCard?.last4 || '4820'})`
+          : selectedPayMethod === 'online'
+            ? 'Online Payment'
+            : 'Wallet Payment';
 
     bookingSubmitRef.current = true;
     setBookingBusy(true);
@@ -781,7 +757,7 @@ export const CustomerHomeScreen: React.FC<{ onBack?: () => void }> = ({ onBack }
         showToast(
           `Booking Confirmed: ${fare.spec.shortName}`,
           selectedPayMethod === 'cash'
-            ? `Pay ${formatAmount(fare.totalAmount)} Cash on Delivery · ${dispatchMsg}`
+            ? `Cash (${cashPayer === 'receiver' ? 'Receiver Pays' : 'Sender Pays'}) ${formatAmount(fare.totalAmount)} · ${dispatchMsg}`
             : `${formatAmount(fare.totalAmount)} confirmed · ${dispatchMsg}`,
           'success'
         );
@@ -1467,7 +1443,7 @@ export const CustomerHomeScreen: React.FC<{ onBack?: () => void }> = ({ onBack }
                 )}
               </div>
 
-              {/* PAYMENT OPTIONS: CASH, COUNTRY BANK/CARD, MOBILE ACCOUNT (UPI/PAYTM/JAZZCASH), APPLE PAY, WALLET */}
+              {/* PAYMENT OPTIONS: CASH (SENDER/RECEIVER), CARD, ONLINE, WALLET */}
               <div className="bg-white/10 p-3 rounded-xl border border-white/15 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-headline font-bold text-orange uppercase tracking-wider">
@@ -1478,7 +1454,7 @@ export const CustomerHomeScreen: React.FC<{ onBack?: () => void }> = ({ onBack }
                     onClick={() => navigate('wallet')}
                     className="text-[10px] text-emerald-300 underline cursor-pointer font-bold"
                   >
-                    Manage Banks
+                    Manage Cards
                   </button>
                 </div>
 
@@ -1486,51 +1462,26 @@ export const CustomerHomeScreen: React.FC<{ onBack?: () => void }> = ({ onBack }
                   {[
                     {
                       id: 'cash' as const,
-                      title: tr('cashPayment', language),
+                      title: 'Cash Payment',
                       icon: 'local_atm',
-                      badge: 'Default',
-                    },
-                    {
-                      id: 'mobile_account' as const,
-                      title: `Mobile Account (${bankingConfig.mobileAccounts.map((m) => m.name).join(' / ')})`,
-                      icon: 'smartphone',
-                      badge: 'Instant',
                     },
                     {
                       id: 'card' as const,
-                      title: `${tr('cardPayment', language)} (${displayBankName} •••• ${chosenCard?.last4 || '4820'})`,
+                      title: `Card Payment (${displayBankName} •••• ${chosenCard?.last4 || '4820'})`,
                       icon: 'credit_card',
                     },
-                    { id: 'apple' as const, title: tr('applePay', language), icon: 'phone_iphone' },
+                    {
+                      id: 'online' as const,
+                      title: 'Online Payment',
+                      icon: 'language',
+                    },
                     {
                       id: 'wallet' as const,
                       title: balanceVisibility.showCustomerBalance
-                        ? `Wallet / ${bankingConfig.defaultBank} (Your Balance: ${formatAmount(getCombinedCustomerBalance(activeCustomer.walletBalance, activeCustomer.bonusBalance), 0)})`
-                        : `Wallet / ${bankingConfig.defaultBank}`,
+                        ? `Wallet Payment (Balance: ${formatAmount(getCombinedCustomerBalance(activeCustomer.walletBalance, activeCustomer.bonusBalance), 0)})`
+                        : 'Wallet Payment',
                       icon: 'account_balance_wallet',
                     },
-                    {
-                      id: 'company_bank' as const,
-                      title: 'Company Bank Account (Direct Transfer / IBAN)',
-                      icon: 'account_balance',
-                      badge: 'Company',
-                    },
-                    {
-                      id: 'company_mobile' as const,
-                      title: 'Company Mobile Payment (Wallet / Mobile No.)',
-                      icon: 'mobile_friendly',
-                      badge: 'Company',
-                    },
-                    ...(globalBankEnabled
-                      ? [
-                          {
-                            id: 'company_global' as const,
-                            title: 'Global Bank Account (All 195 Countries · Multi-Currency)',
-                            icon: 'public',
-                            badge: 'Global',
-                          },
-                        ]
-                      : []),
                   ].map((opt) => {
                     const active = selectedPayMethod === opt.id;
                     return (
@@ -1551,44 +1502,47 @@ export const CustomerHomeScreen: React.FC<{ onBack?: () => void }> = ({ onBack }
                           <span className="material-symbols-outlined text-sm text-orange shrink-0">{opt.icon}</span>
                           <span className="font-semibold text-white text-[11px] truncate">{opt.title}</span>
                         </div>
-                        {opt.badge && (
-                          <span className="text-[9px] bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded font-bold shrink-0">
-                            {opt.badge}
-                          </span>
-                        )}
                       </label>
                     );
                   })}
                 </div>
 
-                {selectedPayMethod === 'mobile_account' && (
-                  <div className="pt-1 space-y-1.5 bg-navy-dark/80 p-2.5 rounded-lg border border-emerald-400/30 text-xs">
-                    <div className="flex flex-wrap gap-1.5">
-                      {bankingConfig.mobileAccounts.map((m) => (
-                        <button
-                          key={m.name}
-                          type="button"
-                          onClick={() => setSelectedMobileProvider(m.name)}
-                          className={`px-2.5 py-1 rounded-md text-[10px] font-bold cursor-pointer ${
-                            selectedMobileProvider === m.name
-                              ? 'bg-emerald-500 text-white'
-                              : 'bg-white/10 text-slate-200'
-                          }`}
-                        >
-                          📱 {m.name}
-                        </button>
-                      ))}
+                {selectedPayMethod === 'cash' && (
+                  <div className="pt-1 bg-navy-dark/80 p-2.5 rounded-lg border border-orange/40 space-y-1.5 text-xs">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-orange block">
+                      Who Will Pay Cash?
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCashPayer('sender')}
+                        className={`px-2.5 py-2 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                          cashPayer === 'sender'
+                            ? 'bg-orange text-white border-orange shadow-sm'
+                            : 'bg-white/5 text-slate-200 border-white/15 hover:bg-white/10'
+                        }`}
+                      >
+                        <span className="material-symbols-outlined text-[15px]">upload</span>
+                        <span>Sender Pays</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCashPayer('receiver')}
+                        className={`px-2.5 py-2 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                          cashPayer === 'receiver'
+                            ? 'bg-orange text-white border-orange shadow-sm'
+                            : 'bg-white/5 text-slate-200 border-white/15 hover:bg-white/10'
+                        }`}
+                      >
+                        <span className="material-symbols-outlined text-[15px]">download</span>
+                        <span>Receiver Pays</span>
+                      </button>
                     </div>
-                    <input
-                      type="text"
-                      value={selectedMobileNumber}
-                      onChange={(e) => setSelectedMobileNumber(e.target.value)}
-                      placeholder={
-                        bankingConfig.mobileAccounts.find((m) => m.name === selectedMobileProvider)?.placeholder ||
-                        bankingConfig.defaultMobilePlaceholder
-                      }
-                      className="w-full bg-white text-navy rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold outline-none"
-                    />
+                    <p className="text-[10px] text-slate-300">
+                      {cashPayer === 'sender'
+                        ? 'Delivery send karne wala pickup par cash pay karega.'
+                        : 'Delivery receive karne wala drop-off par cash pay karega.'}
+                    </p>
                   </div>
                 )}
 

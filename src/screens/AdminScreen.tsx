@@ -16,8 +16,10 @@ import { getCustomerAccounts, getPartnerAccounts } from '../utils/authStorage';
 import {
   runSixHourAutoApproveSweepNow,
   setAutoApproveDocs6HoursEnabled,
+  setBalanceVisibilityControl,
   updateAdminReferralAmounts,
   useAutoApproveDocs6Hours,
+  useBalanceVisibilityControl,
   useReferralActivityLogs,
   useSuperAdminPanel,
 } from '../utils/adminPanelStore';
@@ -149,6 +151,7 @@ export const AdminScreen: React.FC = () => {
   const { panel: superAdminPanel, customers: superCustomers, partners: superPartners } =
     useSuperAdminPanel();
   const referralLogs = useReferralActivityLogs();
+  const balanceVisibility = useBalanceVisibilityControl();
 
   const isManager = adminSession?.type === 'manager';
   const isSuperAdmin = !isManager;
@@ -467,6 +470,9 @@ export const AdminScreen: React.FC = () => {
     whoPaidCountryName: string;
     whoPaidFlag: string;
     whoReceivedName: string;
+    whoReceivedMobile?: string;
+    whoReceivedEmail?: string;
+    whoReceivedIdNumber?: string;
     whoReceivedPhoto: string;
     whoReceivedRole: 'Driver' | 'Customer' | 'Company HQ' | 'Mobile Account';
     whoReceivedCountryName: string;
@@ -608,6 +614,10 @@ export const AdminScreen: React.FC = () => {
           whoPaidCountryName: companyCountry.name,
           whoPaidFlag: companyCountry.flag,
           whoReceivedName: targetUser?.name || (tx.roleScope === 'driver' ? 'Driver' : 'Customer'),
+          whoReceivedMobile: targetUser?.phone || '',
+          whoReceivedEmail: targetUser?.email || '',
+          whoReceivedIdNumber:
+            ((targetUser as unknown as { idNumber?: string } | undefined)?.idNumber || '').trim(),
           whoReceivedPhoto:
             targetUser?.photo || (tx.roleScope === 'driver' ? IMAGES.driverAvatar : IMAGES.customerAvatar),
           whoReceivedRole: tx.roleScope === 'driver' ? 'Driver' : 'Customer',
@@ -650,6 +660,10 @@ export const AdminScreen: React.FC = () => {
           whoPaidCountryName: senderCountry.name,
           whoPaidFlag: senderCountry.flag,
           whoReceivedName: matchedRecipient?.name || tx.iban || 'Mobile Account Recipient',
+          whoReceivedMobile: matchedRecipient?.phone || tx.iban || '',
+          whoReceivedEmail: matchedRecipient?.email || '',
+          whoReceivedIdNumber:
+            ((matchedRecipient as unknown as { idNumber?: string } | undefined)?.idNumber || '').trim(),
           whoReceivedPhoto: matchedRecipient?.photo || IMAGES.logo,
           whoReceivedRole: 'Mobile Account',
           whoReceivedCountryName: recCountry.name,
@@ -1386,6 +1400,42 @@ export const AdminScreen: React.FC = () => {
           >
             {isManager ? 'Manager Operations' : 'Admin Master Control'} • VAT {vatPct}% • Comm {commissionPct}%
           </p>
+          {(() => {
+            const anyShown =
+              balanceVisibility.showPartnerBalance ||
+              balanceVisibility.showCustomerBalance ||
+              balanceVisibility.showCompanyBalance;
+            return (
+              <button
+                type="button"
+                onClick={() => {
+                  const nextVisible = !anyShown;
+                  setBalanceVisibilityControl({
+                    showPartnerBalance: nextVisible,
+                    showCustomerBalance: nextVisible,
+                    showCompanyBalance: nextVisible,
+                  });
+                  showToast(
+                    'Balance Visibility',
+                    nextVisible
+                      ? 'All sub-app balances set to SHOW.'
+                      : 'All sub-app balances set to HIDE.',
+                    'info'
+                  );
+                }}
+                className={`mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-extrabold shadow-xs cursor-pointer transition-colors ${
+                  anyShown
+                    ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-700 text-white'
+                    : 'bg-rose-600 hover:bg-rose-700 border-rose-700 text-white'
+                }`}
+              >
+                <span className="material-symbols-outlined text-[14px]">
+                  {anyShown ? 'visibility' : 'visibility_off'}
+                </span>
+                <span>All Sub-App Balances: {anyShown ? 'SHOW' : 'HIDE'}</span>
+              </button>
+            );
+          })()}
         </div>
       </header>
 
@@ -4421,6 +4471,11 @@ export const AdminScreen: React.FC = () => {
                           Who Received ({p.whoReceivedRole})
                         </span>
                         <strong className="text-navy text-xs block truncate">{p.whoReceivedName}</strong>
+                        {(p.whoReceivedMobile || p.whoReceivedEmail || p.whoReceivedIdNumber) && (
+                          <span className="text-[10px] text-slate-600 block break-words">
+                            Mobile: <strong className="font-mono text-slate-900">{p.whoReceivedMobile || '—'}</strong> · Gmail: <strong className="text-slate-900">{p.whoReceivedEmail || '—'}</strong> · ID Card: <strong className="font-mono text-slate-900">{p.whoReceivedIdNumber || '—'}</strong>
+                          </span>
+                        )}
                       </div>
                     </div>
                     <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-900 shrink-0">

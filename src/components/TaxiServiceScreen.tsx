@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { SubAppMenuButton } from './SubAppMenuButton';
 import { formatDynamicCurrency, useGlobalCurrency } from '../context/CurrencyContext';
 import { useAppTranslations } from '../utils/appTranslations';
 import { CountryItem, findCountryByCode } from '../data/countriesData';
@@ -28,8 +29,11 @@ import {
   requestMicrophoneAccess,
 } from '../utils/microphonePermission';
 import { playIphoneBellSound } from '../utils/notificationSound';
+import { useOrderChatUnreadCounts } from '../utils/orderGroupChatStore';
+import { OrderGroupChatView } from './OrderGroupChatView';
 import { usePartnerPortal } from '../utils/partnerPortalStore';
 import {
+  hydratePartnerRegistrationsFromServer,
   hydrateServiceOrdersFromServer,
   resolveAssignedPartner,
   subscribeIncomingServiceOrders,
@@ -38,9 +42,9 @@ import {
 import {
   advanceFinanceOrderFlow,
   cancelFinanceOrder,
-  checkCountryPartnerAvailability,
   type CollectedPaymentType,
   completeFinanceOrderWithPayment,
+  ensureCountryPartnerAvailabilityWithServer,
   getOrderPaymentBadgeType,
   getOrderPaymentClearLabel,
   getServiceFinanceState,
@@ -49,9 +53,11 @@ import {
   recordServiceOrderToFinanceLedger,
   setOrderLiveTrackingStage,
   submitOrderRatingAndReview,
+  TAXI_LIVE_TRACKING_STEPS,
   useServiceFinance,
 } from '../utils/serviceFinanceStore';
 import {
+  extractCityFromText,
   extractPartnerVehicleType,
   getCustomerOrdersCountryBanner,
   isSameCountry,
@@ -59,6 +65,7 @@ import {
 } from '../utils/countryMatching';
 import type { ServiceBillData } from '../utils/pdfGenerator';
 import { ServiceInvoiceModal } from './ServiceInvoiceModal';
+import { CustomerRangeDebugBanner } from './CustomerRangeDebugBanner';
 import {
   applyTaxiFriendReferralCode,
   dedupeTaxiRides,
@@ -233,6 +240,19 @@ export function TaxiServiceScreen({
   } | null>(null);
   const [routeLoading, setRouteLoading] = useState(false);
   const finance = useServiceFinance();
+  const taxiChatViewerId = (
+    session.customer?.id ||
+    session.customer?.mobile ||
+    session.customer?.email ||
+    'rider'
+  )
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  const { totalUnread: taxiUnreadChatCount } = useOrderChatUnreadCounts(
+    'customer',
+    taxiChatViewerId,
+    'taxi'
+  );
   const [driverProgress, setDriverProgress] = useState(0.32);
   const [bottomTab, setBottomTab] = useState<'home' | 'booking' | 'chat' | 'profile'>('home');
   const taxiTabHistRef = useRef<Array<'home' | 'booking' | 'chat' | 'profile'>>([]);
@@ -253,7 +273,7 @@ export function TaxiServiceScreen({
   const [bookingFilter, setBookingFilter] = useState<'all' | 'active' | 'completed' | 'cancelled'>('all');
   const [paymentModalRide, setPaymentModalRide] = useState<PaymentCollectionModalOrder | null>(null);
   const balanceVisibility = useBalanceVisibilityControl();
-  const [walletBalance, setWalletBalance] = useState<number>(() => reconcileSuperAppCustomerWallet().balance);
+  const [walletBalance, setWalletBalance] = useState<number>(() => reconcileSuperAppCustomerWallet('taxi').balance);
   const [timingMode, setTimingMode] = useState<TaxiTimingMode>('now');
   const [scheduledDate, setScheduledDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [scheduledTime, setScheduledTime] = useState('14:30');
@@ -484,6 +504,7 @@ export function TaxiServiceScreen({
   ]);
   const [chatInput, setChatInput] = useState('');
   const [isWalletOpen, setIsWalletOpen] = useState(false);
+  const [selectedTripDetailId, setSelectedTripDetailId] = useState<string | null>(null);
   const [invoiceBill, setInvoiceBill] = useState<ServiceBillData | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [bookingBusy, setBookingBusy] = useState(false);
@@ -708,7 +729,7 @@ export function TaxiServiceScreen({
 
   useEffect(() => {
     const syncWallet = () => {
-      setWalletBalance(reconcileSuperAppCustomerWallet().balance);
+      setWalletBalance(reconcileSuperAppCustomerWallet('taxi').balance);
     };
     syncWallet();
     window.addEventListener(SUPERAPP_WALLET_UPDATED_EVENT, syncWallet);
@@ -785,10 +806,16 @@ export function TaxiServiceScreen({
             const existingIdx = next.findIndex((r) => r.id === ord.id);
             if (existingIdx >= 0) {
               const cur = next[existingIdx];
+              const curCapIsPlaceholder =
+                !cur.captainName || cur.captainName.toLowerCase().includes('finding partner');
               const nextCap =
                 mappedStatus === 'searching'
                   ? at.findingPartner
-                  : ord.partnerName || cur.captainName;
+                  : ord.partnerName && !ord.partnerName.toLowerCase().includes('finding partner')
+                    ? ord.partnerName
+                    : curCapIsPlaceholder
+                      ? 'Taxi Captain'
+                      : cur.captainName;
               const nextPlate =
                 mappedStatus === 'searching'
                   ? cur.plateNumber
@@ -1289,7 +1316,11 @@ export function TaxiServiceScreen({
     setPromoFeedback('Invalid code. Try TAXI20 or DRIVE15.');
   };
 
-  const handleBookTaxi = () => {
+  useEffect(() => {
+    void hydratePartnerRegistrationsFromServer({ summary: true });
+  }, []);
+
+  const handleBookTaxi = async () => {
     if (bookingSubmitRef.current || bookingBusy) return;
     if (!pickupText.trim() || !dropoffText.trim()) {
       setStatusNotice('Please enter both Pickup and Drop-off locations.');
@@ -1304,38 +1335,36 @@ export function TaxiServiceScreen({
     setBookingSuccessFlash(false);
     setStatusNotice(null);
 
-    const requestedTaxiVeh = selectedClass.id === 'bike-taxi' ? 'bike' : 'taxi';
-    const captainSource = approvedCaptains[0];
-    const availability = checkCountryPartnerAvailability({
-      serviceId: 'taxi',
-      countryCode: session.customer?.countryCode || countryCodeUpper,
-      address: pickupText.trim(),
-      customerLat: pickupCoords.lat,
-      customerLng: pickupCoords.lng,
-      distanceKm: hasValidRoute ? distanceKm : undefined,
-      preferredPartnerId: captainSource?.id,
-      preferredPartnerName: captainSource?.name,
-      specialtyHint: selectedClass.id,
-      vehicleType: requestedTaxiVeh,
-    });
-    if (!availability.matched) {
-      bookingSubmitRef.current = false;
-      setBookingBusy(false);
-      setStatusNotice(availability.message);
-      onOrderConfirmed(availability.message);
-      return;
-    }
+    try {
+      const requestedTaxiVeh = selectedClass.id === 'bike-taxi' ? 'bike' : 'taxi';
+      const captainSource = approvedCaptains[0];
+      const availability = await ensureCountryPartnerAvailabilityWithServer({
+        serviceId: 'taxi',
+        countryCode: session.customer?.countryCode || countryCodeUpper,
+        address: pickupText.trim(),
+        customerLat: pickupCoords.lat,
+        customerLng: pickupCoords.lng,
+        distanceKm: hasValidRoute ? distanceKm : undefined,
+        preferredPartnerId: captainSource?.id,
+        preferredPartnerName: captainSource?.name,
+        specialtyHint: selectedClass.id,
+        vehicleType: requestedTaxiVeh,
+      });
+      if (!availability.matched) {
+        setStatusNotice(availability.message);
+        onOrderConfirmed(availability.message);
+        return;
+      }
 
     if (paymentMethod === 'Wallet') {
       const walletCharge = processSuperAppCustomerPayment({
         serviceLabel: 'TAXI SERVICE',
+        serviceScope: 'taxi',
         orderId: `TX-${Date.now().toString().slice(-6)}`,
         amount: fareSummary.totalAed,
         paymentMethod: 'Wallet',
       });
       if (!walletCharge.ok) {
-        bookingSubmitRef.current = false;
-        setBookingBusy(false);
         setStatusNotice(walletCharge.error || 'Insufficient wallet balance. Choose Cash/Card or top up.');
         return;
       }
@@ -1448,7 +1477,7 @@ export function TaxiServiceScreen({
       customerPhone: newRide.riderPhone,
       customerPhoto: session.customer?.photoUrl,
       customerAddress: `${pickupText.trim()} → ${dropoffText.trim()}`,
-      partnerId: resolvedTaxiPartner.partnerId ?? availability.partnerId ?? captainSource?.id,
+      partnerId: resolvedTaxiPartner.partnerId || availability.partnerId || '',
       partnerName: resolvedTaxiPartner.partnerName || captainName,
       summary: `${pickupText.trim()} → ${dropoffText.trim()} (${distanceKm} km)`,
       orderPhoto: selectedClass.imageUrl,
@@ -1456,7 +1485,7 @@ export function TaxiServiceScreen({
       paymentMethod,
       countryCode: availability.countryCode,
       orderCountry: availability.orderCountry,
-      orderCity: resolvedTaxiPartner.partnerCity ?? availability.partnerCity,
+      orderCity: extractCityFromText(pickupText, availability.countryCode) || undefined,
       date: timingMode === 'scheduled' ? scheduledDate : undefined,
       time: timingMode === 'scheduled' ? scheduledTime : undefined,
       vehicleType: requestedTaxiVeh,
@@ -1464,6 +1493,9 @@ export function TaxiServiceScreen({
       plateNumber: resolvedTaxiPartner.plateNumber || plateNumber,
       customerLat: pickupCoords.lat,
       customerLng: pickupCoords.lng,
+      hasExplicitLocation: Boolean(
+        pickupResolvedCoords || extractCityFromText(pickupText, availability.countryCode)
+      ),
       meta: { taxiRide: newRide },
     });
     setChatMessages([
@@ -1474,12 +1506,14 @@ export function TaxiServiceScreen({
         time: 'Now',
       },
     ]);
-    bookingSubmitRef.current = false;
-    setBookingBusy(false);
-    setBookingSuccessFlash(true);
-    window.setTimeout(() => setBookingSuccessFlash(false), 1600);
-    playIphoneBellSound();
-    onOrderConfirmed(`${at.taxiBookedSuccess} ${at.findingPartner} PIN: ${bookingPin}`);
+      setBookingSuccessFlash(true);
+      window.setTimeout(() => setBookingSuccessFlash(false), 1600);
+      playIphoneBellSound();
+      onOrderConfirmed(`${at.taxiBookedSuccess} ${at.findingPartner} PIN: ${bookingPin}`);
+    } finally {
+      bookingSubmitRef.current = false;
+      setBookingBusy(false);
+    }
   };
 
   const advanceRideStatus = (
@@ -2022,14 +2056,11 @@ export function TaxiServiceScreen({
       {/* Top Bar */}
       <header className="sticky top-0 z-40 bg-white border-b border-slate-200 px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4">
         <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={handleTaxiBack}
-            className="min-h-[40px] px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-900 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-          >
-            <span className="material-symbols-outlined text-[16px]">arrow_back</span>
-            <span>Back</span>
-          </button>
+          <SubAppMenuButton
+            currentServiceId="taxi"
+            onGoHome={handleTaxiBack}
+            variant="light"
+          />
           <div className="flex items-center gap-1.5 min-w-0">
             <span className="material-symbols-outlined text-[20px] text-amber-500 shrink-0">
               local_taxi
@@ -2198,7 +2229,7 @@ export function TaxiServiceScreen({
                   <span className="text-[11px] font-bold text-amber-700 tabular-nums">
                     {hasValidRoute
                       ? `${distanceKm} km · Total: ${formatTaxiPrice(fareSummary.totalAed)}`
-                      : `Total: ${formatTaxiPrice(fareSummary.totalAed)}`}
+                      : 'Enter pickup & drop-off'}
                   </span>
                 </div>
                 <div
@@ -2493,16 +2524,19 @@ export function TaxiServiceScreen({
                             {cls.tagline}
                           </div>
                           <div className="text-[11px] text-amber-800 font-bold mt-0.5 tabular-nums">
-                            ETA {cls.etaMins} mins · {cls.seats} {cls.seats === 1 ? 'rider' : 'seats'}
+                            {hasValidRoute ? `ETA ${cls.etaMins} mins · ` : ''}
+                            {cls.seats} {cls.seats === 1 ? 'rider' : 'seats'}
                           </div>
                         </div>
                       </div>
                       <div className="text-right shrink-0">
                         <div className="text-xs sm:text-sm font-extrabold text-slate-900 tabular-nums">
-                          Total {formatTaxiPrice(estTotal)}
+                          {hasValidRoute ? `Total ${formatTaxiPrice(estTotal)}` : '—'}
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          {cls.bags} bag{cls.bags === 1 ? '' : 's'}
+                          {hasValidRoute
+                            ? `${cls.bags} bag${cls.bags === 1 ? '' : 's'}`
+                            : 'Enter locations'}
                         </div>
                       </div>
                     </button>
@@ -2625,31 +2659,76 @@ export function TaxiServiceScreen({
             </div>
 
             {/* Active Ride Live Card */}
-            {activeRide && (
+            {activeRide && (() => {
+              const finRec = finance.orders.find((f) => f.id === activeRide.id);
+              const isAssignedOrBeyond =
+                activeRide.status !== 'searching' ||
+                Boolean(
+                  finRec &&
+                    (finRec.flowStageIndex >= 1 ||
+                      finRec.bookingStatus === 'accepted' ||
+                      finRec.bookingStatus === 'in_progress' ||
+                      finRec.bookingStatus === 'completed')
+                );
+              const rawCapName = (activeRide.captainName || '').trim();
+              const finPartnerName = (finRec?.partnerName || '').trim();
+              const resolvedCaptainName =
+                rawCapName && !rawCapName.toLowerCase().includes('finding partner')
+                  ? rawCapName
+                  : finPartnerName && !finPartnerName.toLowerCase().includes('finding partner')
+                    ? finPartnerName
+                    : 'Taxi Captain';
+              const fallbackIdx =
+                activeRide.status === 'completed'
+                  ? 5
+                  : activeRide.status === 'on_trip'
+                    ? 4
+                    : activeRide.status === 'arriving'
+                      ? 2
+                      : isAssignedOrBeyond
+                        ? 1
+                        : 0;
+              const stageIdx =
+                typeof finRec?.flowStageIndex === 'number'
+                  ? finRec.flowStageIndex
+                  : fallbackIdx;
+              const payBadge = finRec
+                ? getOrderPaymentBadgeType(finRec)
+                : (activeRide.paymentMethod || '').toLowerCase().includes('cash')
+                  ? 'CASH'
+                  : (activeRide.paymentMethod || '').toLowerCase().includes('card')
+                    ? 'CARD'
+                    : 'ONLINE';
+              const clearLabel = finRec ? getOrderPaymentClearLabel(finRec) : undefined;
+              const isEnRouteOrAssigned =
+                isAssignedOrBeyond &&
+                activeRide.status !== 'on_trip' &&
+                activeRide.status !== 'completed' &&
+                activeRide.status !== 'cancelled';
+
+              return (
               <div className="bg-white rounded-2xl border border-amber-300 shadow-sm p-4 space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <div className="text-xs font-bold text-amber-700 uppercase tracking-wide flex items-center gap-1.5">
                       <span>Active Ride #{activeRide.id}</span>
-                      {activeRide.status === 'searching' && (
+                      {!isAssignedOrBeyond && (
                         <span className="inline-block w-2 h-2 rounded-full bg-amber-500 animate-ping" />
                       )}
                     </div>
                     <h2 className="text-base font-extrabold text-slate-900 mt-0.5">
-                      {activeRide.status === 'searching'
+                      {!isAssignedOrBeyond
                         ? at.findingPartner
-                        : activeRide.status === 'assigned'
-                          ? at.partnerFoundLabel
-                          : activeRide.status === 'arriving'
-                            ? at.partnerOnWayLabel
+                        : activeRide.status === 'cancelled'
+                          ? 'Ride Cancelled'
+                          : activeRide.status === 'completed'
+                            ? 'Dropped Off / Completed'
                             : activeRide.status === 'on_trip'
-                              ? 'Trip In Progress'
-                              : activeRide.status === 'cancelled'
-                                ? 'Ride Cancelled'
-                                : 'Trip Completed'}
+                              ? 'On Trip'
+                              : 'Captain is on the way to your pickup location'}
                     </h2>
                     <p className="text-xs text-slate-600 mt-0.5">
-                      {activeRide.status === 'searching'
+                      {!isAssignedOrBeyond
                         ? `${activeRide.taxiClassName} · Matching nearby online partner`
                         : `${activeRide.vehicleModel} · Plate ${activeRide.plateNumber}`}
                     </p>
@@ -2662,40 +2741,15 @@ export function TaxiServiceScreen({
                   </div>
                 </div>
 
-                {(() => {
-                  const finRec = finance.orders.find((f) => f.id === activeRide.id);
-                  const fallbackIdx =
-                    activeRide.status === 'completed'
-                      ? 5
-                      : activeRide.status === 'on_trip'
-                        ? 3
-                        : activeRide.status === 'arriving'
-                          ? 2
-                          : activeRide.status === 'assigned'
-                            ? 1
-                            : 0;
-                  const payBadge = finRec
-                    ? getOrderPaymentBadgeType(finRec)
-                    : (activeRide.paymentMethod || '').toLowerCase().includes('cash')
-                      ? 'CASH'
-                      : (activeRide.paymentMethod || '').toLowerCase().includes('card')
-                        ? 'CARD'
-                        : 'ONLINE';
-                  const clearLabel = finRec ? getOrderPaymentClearLabel(finRec) : undefined;
-                  return (
-                    <LiveOrderTrackingBar
-                      compact
-                      stageIndex={
-                        typeof finRec?.flowStageIndex === 'number'
-                          ? finRec.flowStageIndex
-                          : fallbackIdx
-                      }
-                      bookingStatus={finRec?.bookingStatus}
-                      collectedPaymentType={payBadge}
-                      paymentClearStatus={clearLabel}
-                    />
-                  );
-                })()}
+                <LiveOrderTrackingBar
+                  compact
+                  serviceId="taxi"
+                  steps={TAXI_LIVE_TRACKING_STEPS}
+                  stageIndex={stageIdx}
+                  bookingStatus={finRec?.bookingStatus}
+                  collectedPaymentType={payBadge}
+                  paymentClearStatus={clearLabel}
+                />
 
                 <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
                   <div className="flex items-center gap-3 min-w-0">
@@ -2711,14 +2765,16 @@ export function TaxiServiceScreen({
                     </div>
                     <div className="min-w-0">
                       <div className="text-sm font-bold text-slate-900 truncate">
-                        {activeRide.status === 'searching'
+                        {!isAssignedOrBeyond
                           ? at.findingPartner
-                          : activeRide.captainName}
+                          : resolvedCaptainName}
                       </div>
                       <div className="text-xs text-slate-600 tabular-nums">
-                        {activeRide.status === 'searching'
+                        {!isAssignedOrBeyond
                           ? `${activeRide.taxiClassName} · Waiting for online partner acceptance`
-                          : `★ ${activeRide.captainRating} · ${activeRide.vehicleModel} · ${activeRide.plateNumber}`}
+                          : isEnRouteOrAssigned
+                            ? `Captain is on the way to your pickup location · ${activeRide.plateNumber}`
+                            : `★ ${activeRide.captainRating} · ${activeRide.vehicleModel} · ${activeRide.plateNumber}`}
                       </div>
                     </div>
                   </div>
@@ -2730,7 +2786,7 @@ export function TaxiServiceScreen({
                   </div>
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-2 pb-2">
                   <div className="max-h-32 overflow-y-auto space-y-1.5 rounded-xl bg-slate-50 p-2.5 border border-slate-200">
                     {chatMessages.map((m) => (
                       <div
@@ -2767,7 +2823,8 @@ export function TaxiServiceScreen({
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 pt-1">
+                {/* Sticky Bottom Action Bar — cleanly separated below Message box */}
+                <div className="sticky bottom-[calc(4.75rem+env(safe-area-inset-bottom))] sm:bottom-3 z-20 -mx-4 -mb-4 mt-2 px-4 py-3 bg-white/95 backdrop-blur-md border-t border-amber-200 rounded-b-2xl shadow-[0_-6px_20px_rgba(15,23,42,0.08)] flex flex-wrap items-center gap-2">
                   {activeRide.status !== 'completed' && (
                     <button
                       type="button"
@@ -2782,7 +2839,6 @@ export function TaxiServiceScreen({
                     </button>
                   )}
                   {activeRide.status === 'completed' && (() => {
-                    const finRec = finance.orders.find((f) => f.id === activeRide.id);
                     const savedRating = finRec?.customerRating ?? activeRide.passengerRating;
                     const savedReview = finRec?.customerReview;
                     return (
@@ -2836,7 +2892,7 @@ export function TaxiServiceScreen({
                         customerName: activeRide.riderName || session.customer?.name || 'Taxi Rider',
                         customerPhone: activeRide.riderPhone || session.customer?.mobile,
                         customerAddress: `${activeRide.pickup} → ${activeRide.dropoff}`,
-                        partnerName: activeRide.captainName || 'Taxi Captain',
+                        partnerName: resolvedCaptainName,
                         vehicleInfo: `${activeRide.taxiClassName} · ${activeRide.vehicleModel} · ${activeRide.plateNumber}`,
                         createdAt: activeRide.createdAt || 'Today',
                         status: activeRide.status.replace('_', ' ').toUpperCase(),
@@ -2867,7 +2923,8 @@ export function TaxiServiceScreen({
                   )}
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* 5. PROMO, FARE SUMMARY, PAYMENT METHOD (INCLUDING MOBILE PAYMENT) & CONFIRM */}
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-3.5 sm:p-5 space-y-4">
@@ -2978,7 +3035,11 @@ export function TaxiServiceScreen({
                   }flex justify-between text-sm font-extrabold text-slate-900`}
                 >
                   <span>Total</span>
-                  <span className="tabular-nums">{formatTaxiPrice(fareSummary.totalAed)}</span>
+                  <span className="tabular-nums">
+                    {hasValidRoute
+                      ? formatTaxiPrice(fareSummary.totalAed)
+                      : 'Enter pickup & drop-off'}
+                  </span>
                 </div>
               </div>
 
@@ -3040,6 +3101,20 @@ export function TaxiServiceScreen({
                 )}
               </div>
 
+              <CustomerRangeDebugBanner
+                serviceId="taxi"
+                countryCode={session.customer?.countryCode || countryCodeUpper}
+                address={pickupText.trim()}
+                lat={pickupCoords.lat}
+                lng={pickupCoords.lng}
+                distanceKm={hasValidRoute ? distanceKm : undefined}
+                preferredPartnerId={approvedCaptains[0]?.id}
+                preferredPartnerName={approvedCaptains[0]?.name}
+                specialtyHint={selectedClass.id}
+                vehicleType={selectedClass.id === 'bike-taxi' ? 'bike' : 'taxi'}
+                theme="light"
+              />
+
               {/* Confirm Book CTA */}
               <button
                 type="button"
@@ -3066,7 +3141,9 @@ export function TaxiServiceScreen({
                   <>
                     <span className="material-symbols-outlined text-[20px]">local_taxi</span>
                     <span>
-                      {`Book ${selectedClass.name} · Total ${formatTaxiPrice(fareSummary.totalAed)}`}
+                      {hasValidRoute
+                        ? `Book ${selectedClass.name} · Total ${formatTaxiPrice(fareSummary.totalAed)}`
+                        : `Book ${selectedClass.name}`}
                     </span>
                   </>
                 )}
@@ -3095,6 +3172,77 @@ export function TaxiServiceScreen({
 
             {(() => {
               const uniqueRides = dedupeTaxiRides(rides);
+              const resolveTaxiStageIdx = (ride: (typeof uniqueRides)[number]): number => {
+                const finRec = finance.orders.find((f) => f.id === ride.id);
+                if (ride.status === 'cancelled') return 0;
+                if (ride.status === 'completed') return 5;
+                if (finRec && typeof finRec.flowStageIndex === 'number' && finRec.flowStageIndex >= 0) {
+                  return Math.min(5, Math.max(0, finRec.flowStageIndex));
+                }
+                if (ride.status === 'on_trip') return 4;
+                if (ride.status === 'arriving') return 2;
+                if (ride.status === 'assigned') return 1;
+                return 0;
+              };
+              const getTaxiStatusMeta = (ride: (typeof uniqueRides)[number], stageIdx: number) => {
+                if (ride.status === 'cancelled') {
+                  return {
+                    label: 'Cancelled',
+                    badgeCls: 'bg-red-100 text-red-700 border-red-300',
+                    dotCls: 'bg-red-600',
+                  };
+                }
+                if (ride.status === 'completed' || stageIdx >= 5) {
+                  return {
+                    label: 'Completed',
+                    badgeCls: 'bg-green-800 text-white border-green-900',
+                    dotCls: 'bg-green-300',
+                  };
+                }
+                if (ride.status === 'on_trip' || stageIdx === 4) {
+                  return {
+                    label: 'On Trip',
+                    badgeCls: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+                    dotCls: 'bg-emerald-500 animate-pulse',
+                  };
+                }
+                if (stageIdx === 3) {
+                  return {
+                    label: 'Picked Up',
+                    badgeCls: 'bg-purple-100 text-purple-800 border-purple-300',
+                    dotCls: 'bg-purple-500',
+                  };
+                }
+                if (ride.status === 'arriving' || stageIdx === 2) {
+                  return {
+                    label: 'On Way',
+                    badgeCls: 'bg-blue-100 text-blue-800 border-blue-300',
+                    dotCls: 'bg-blue-500 animate-pulse',
+                  };
+                }
+                if (ride.status === 'assigned' || stageIdx === 1) {
+                  return {
+                    label: 'Assigned',
+                    badgeCls: 'bg-orange-100 text-orange-800 border-orange-300',
+                    dotCls: 'bg-orange-500',
+                  };
+                }
+                return {
+                  label: 'Placed',
+                  badgeCls: 'bg-slate-100 text-slate-700 border-slate-300',
+                  dotCls: 'bg-slate-500',
+                };
+              };
+              const formatShortTripDate = (ride: (typeof uniqueRides)[number]): string => {
+                if (ride.createdAtIso) {
+                  const d = new Date(ride.createdAtIso);
+                  if (!Number.isNaN(d.getTime())) {
+                    return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+                  }
+                }
+                return (ride.createdAt || 'Today').split(',')[0].slice(0, 12);
+              };
+
               const filteredRides = uniqueRides.filter((r) => {
                 if (bookingFilter === 'active') {
                   return r.status !== 'completed' && r.status !== 'cancelled';
@@ -3103,6 +3251,12 @@ export function TaxiServiceScreen({
                 if (bookingFilter === 'cancelled') return r.status === 'cancelled';
                 return true;
               });
+              const activeList = filteredRides.filter(
+                (r) => r.status !== 'completed' && r.status !== 'cancelled'
+              );
+              const pastList = filteredRides.filter(
+                (r) => r.status === 'completed' || r.status === 'cancelled'
+              );
 
               return (
                 <>
@@ -3150,105 +3304,192 @@ export function TaxiServiceScreen({
                       </p>
                     </div>
                   ) : (
-                    <div className="space-y-3">
-                      {filteredRides.map((ride) => (
-                        <div
-                          key={ride.id}
-                          className="rounded-xl border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                        >
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                              <span className="font-bold text-slate-900">#{ride.id}</span>
-                              <span className="text-slate-300">|</span>
-                              <span className="font-semibold text-slate-700">{ride.taxiClassName}</span>
-                              <span className="text-slate-300">|</span>
-                              <span
-                                className={`capitalize font-bold ${
-                                  ride.status === 'cancelled'
-                                    ? 'text-red-600'
-                                    : ride.status === 'completed'
-                                      ? 'text-emerald-700'
-                                      : 'text-amber-700'
-                                }`}
-                              >
-                                {ride.status.replace('_', ' ')}
-                              </span>
-                            </div>
-                            <div className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                              {ride.pickup} → {ride.dropoff}
-                            </div>
-                            <div className="text-xs text-slate-600 tabular-nums">
-                              {ride.captainName.toLowerCase().startsWith('captain')
+                    <div className="space-y-4">
+                      {/* 1. ACTIVE / RUNNING ORDER(S) — Big Detailed Card on Top */}
+                      {activeList.length > 0 && (
+                        <div className="space-y-3">
+                          {activeList.map((ride) => {
+                            const stageIdx = resolveTaxiStageIdx(ride);
+                            const statusMeta = getTaxiStatusMeta(ride, stageIdx);
+                            const captainLabel =
+                              stageIdx >= 1 && ride.captainName && !/finding/i.test(ride.captainName)
                                 ? ride.captainName
-                                : `Captain ${ride.captainName}`}{' '}
-                              · {ride.distanceKm} km · {ride.paymentMethod} · PIN {ride.bookingPin}
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            <span className="text-sm font-extrabold text-slate-900 tabular-nums">
-                              {formatTaxiPrice(ride.totalAed)}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setActiveRideId(ride.id);
-                                setBottomTab('home');
-                              }}
-                              className="min-h-[38px] px-3 rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer"
-                            >
-                              Track
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setActiveRideId(ride.id);
-                                setBottomTab('chat');
-                              }}
-                              className="min-h-[38px] px-3 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-bold cursor-pointer"
-                            >
-                              Chat
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setInvoiceBill({
-                                  orderId: ride.id,
-                                  serviceId: 'taxi',
-                                  customerName: ride.riderName || session.customer?.name || 'Taxi Rider',
-                                  customerPhone: ride.riderPhone || session.customer?.mobile,
-                                  customerAddress: `${ride.pickup} → ${ride.dropoff}`,
-                                  partnerName: ride.captainName || 'Taxi Captain',
-                                  vehicleInfo: `${ride.taxiClassName} · ${ride.vehicleModel} · ${ride.plateNumber}`,
-                                  createdAt: ride.createdAt || 'Today',
-                                  status: ride.status.replace('_', ' ').toUpperCase(),
-                                  countryCode: ride.countryCode || selectedCountry.code,
-                                  paymentMethod: ride.paymentMethod,
-                                  deliveryOtp: ride.bookingPin,
-                                  distanceKm: ride.distanceKm,
-                                  summary: `${ride.taxiClassName}: ${ride.pickup} → ${ride.dropoff}`,
-                                  totalAmount: ride.totalAed,
-                                  viewerRole: 'customer',
-                                })
-                              }
-                              className="min-h-[38px] px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <span className="material-symbols-outlined text-[14px]">
-                                receipt_long
-                              </span>
-                              <span>Bill / Print</span>
-                            </button>
-                            {ride.status !== 'completed' && ride.status !== 'cancelled' && (
-                              <button
-                                type="button"
-                                onClick={() => cancelRide(ride.id)}
-                                className="min-h-[38px] px-3 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold cursor-pointer"
+                                : stageIdx >= 1
+                                  ? 'Assigned Captain'
+                                  : 'Assigning Captain...';
+                            return (
+                              <div
+                                key={ride.id}
+                                className="rounded-2xl border-2 border-amber-300 bg-amber-50/40 p-4 space-y-3 shadow-sm"
                               >
-                                Cancel
-                              </button>
-                            )}
+                                {/* Top: #TX-XXXXX + City Taxi + Status Badge */}
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="text-sm font-black font-mono text-slate-900">
+                                      #{ride.id}
+                                    </span>
+                                    <span className="text-slate-300">·</span>
+                                    <span className="text-xs font-extrabold text-slate-700 truncate">
+                                      {ride.taxiClassName || 'City Taxi'}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-extrabold ${statusMeta.badgeCls}`}
+                                  >
+                                    <span className={`w-1.5 h-1.5 rounded-full ${statusMeta.dotCls}`} />
+                                    <span>{statusMeta.label}</span>
+                                  </span>
+                                </div>
+
+                                {/* Captain Name + Car Plate + PIN */}
+                                <div className="grid grid-cols-3 gap-2 rounded-xl bg-white border border-amber-200 p-2.5 text-xs">
+                                  <div className="min-w-0">
+                                    <div className="text-[10px] font-bold uppercase text-slate-400">
+                                      Captain
+                                    </div>
+                                    <div className="font-extrabold text-slate-900 truncate">
+                                      {captainLabel}
+                                    </div>
+                                  </div>
+                                  <div className="min-w-0 border-x border-slate-100 px-2">
+                                    <div className="text-[10px] font-bold uppercase text-slate-400">
+                                      Car Plate
+                                    </div>
+                                    <div className="font-extrabold font-mono text-slate-900 truncate">
+                                      {ride.plateNumber || 'TBD'}
+                                    </div>
+                                  </div>
+                                  <div className="min-w-0 text-right">
+                                    <div className="text-[10px] font-bold uppercase text-slate-400">
+                                      Ride PIN
+                                    </div>
+                                    <div className="font-black font-mono text-amber-700 tracking-wider">
+                                      {ride.bookingPin}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {/* Full Pickup -> Drop Address */}
+                                <div className="space-y-1.5 text-xs bg-white/80 rounded-xl border border-slate-200 p-3">
+                                  <div className="flex items-start gap-2">
+                                    <span className="w-2 h-2 mt-1.5 rounded-full bg-emerald-500 shrink-0" />
+                                    <span className="font-semibold text-slate-800 break-words">
+                                      {ride.pickup}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-start gap-2">
+                                    <span className="w-2 h-2 mt-1.5 rounded-full bg-red-500 shrink-0" />
+                                    <span className="font-semibold text-slate-800 break-words">
+                                      {ride.dropoff}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                {/* Step-by-Step Color Tracking Bar */}
+                                <LiveOrderTrackingBar
+                                  stageIndex={stageIdx}
+                                  serviceId="taxi"
+                                  bookingStatus={ride.status}
+                                  steps={TAXI_LIVE_TRACKING_STEPS}
+                                  compact
+                                  showPaymentSummary={false}
+                                />
+
+                                {/* Fare + Payment */}
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <div className="font-black text-slate-900 text-sm tabular-nums">
+                                    Fare: {formatTaxiPrice(ride.totalAed)}
+                                  </div>
+                                  <span className="px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 font-bold text-slate-700">
+                                    Payment: {ride.paymentMethod || 'Cash'}
+                                  </span>
+                                </div>
+
+                                {/* Buttons: Track, Chat, Cancel ONLY */}
+                                <div className="grid grid-cols-3 gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveRideId(ride.id);
+                                      setBottomTab('home');
+                                    }}
+                                    className="min-h-[40px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold cursor-pointer"
+                                  >
+                                    Track
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveRideId(ride.id);
+                                      setBottomTab('chat');
+                                    }}
+                                    className="min-h-[40px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold cursor-pointer"
+                                  >
+                                    Chat
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => cancelRide(ride.id)}
+                                    className="min-h-[40px] rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-extrabold cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* 2. OLD / COMPLETED / CANCELLED ORDERS — Single Row WhatsApp-Style List */}
+                      {pastList.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-extrabold uppercase tracking-wide text-slate-500 px-1">
+                            Past Trips ({pastList.length})
+                          </div>
+                          <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100 overflow-hidden">
+                            {pastList.map((ride) => {
+                              const stageIdx = resolveTaxiStageIdx(ride);
+                              const statusMeta = getTaxiStatusMeta(ride, stageIdx);
+                              return (
+                                <button
+                                  key={ride.id}
+                                  type="button"
+                                  onClick={() => setSelectedTripDetailId(ride.id)}
+                                  className="w-full px-3 py-2.5 flex items-center gap-3 text-left hover:bg-slate-50 active:bg-slate-100 transition-colors cursor-pointer"
+                                >
+                                  {/* Left: #TX-XXXXX + Date */}
+                                  <div className="shrink-0 w-[86px] sm:w-[104px]">
+                                    <div className="text-[11px] font-black font-mono text-slate-900 truncate">
+                                      #{ride.id}
+                                    </div>
+                                    <div className="text-[10px] font-medium text-slate-500 truncate">
+                                      {formatShortTripDate(ride)}
+                                    </div>
+                                  </div>
+
+                                  {/* Middle: Pickup -> Drop (1 line short) */}
+                                  <div className="flex-1 min-w-0 text-xs font-semibold text-slate-700 truncate">
+                                    {ride.pickup} → {ride.dropoff}
+                                  </div>
+
+                                  {/* Right: Amount + Status Badge */}
+                                  <div className="shrink-0 flex flex-col items-end gap-0.5">
+                                    <span className="text-xs font-black text-slate-900 tabular-nums">
+                                      {formatTaxiPrice(ride.totalAed)}
+                                    </span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full border text-[9px] font-extrabold leading-none ${statusMeta.badgeCls}`}
+                                    >
+                                      {statusMeta.label}
+                                    </span>
+                                  </div>
+                                </button>
+                              );
+                            })}
                           </div>
                         </div>
-                      ))}
+                      )}
                     </div>
                   )}
                 </>
@@ -3257,315 +3498,62 @@ export function TaxiServiceScreen({
           </div>
         )}
 
-        {bottomTab === 'chat' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-            <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
-              <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-full bg-amber-400 text-slate-950 font-black text-xs flex items-center justify-center shrink-0">
-                    <span className="material-symbols-outlined text-[20px]">local_taxi</span>
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-extrabold truncate">
-                      {activeRide
-                        ? `Captain ${activeRide.captainName} · ${activeRide.plateNumber}`
-                        : 'Taxi Captain & Dispatch Chat'}
-                    </h2>
-                    <p className="text-[11px] text-amber-300 truncate">
-                      {activeRide
-                        ? `Ride #${activeRide.id} · Boarding PIN ${activeRide.bookingPin}`
-                        : '24/7 Live Taxi Dispatch Support'}
-                    </p>
-                  </div>
-                </div>
-                <span className="px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[10px] font-bold shrink-0">
-                  Online
-                </span>
-              </div>
-
-              <div className="p-4 space-y-2.5 max-h-[380px] min-h-[260px] overflow-y-auto bg-slate-50">
-                {chatMessages.map((m) => {
-                  const type = m.msgType || 'text';
-                  const isRider = m.sender === 'rider';
-
-                  if (type === 'image' && m.mediaData) {
-                    return (
-                      <div
-                        key={m.id}
-                        className={`text-xs p-2 rounded-2xl max-w-[78%] shadow-2xs space-y-1.5 ${
-                          isRider
-                            ? 'ml-auto bg-slate-900 text-white'
-                            : 'bg-white border border-slate-200 text-slate-800'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setPreviewImageUrl(m.mediaData ?? null)}
-                          className="block rounded-xl overflow-hidden bg-black/15 cursor-pointer"
-                        >
-                          <img
-                            src={m.mediaData}
-                            alt={m.text}
-                            className="max-h-52 w-full object-cover block"
-                          />
-                        </button>
-                        <div className="flex items-center justify-between gap-2 px-1 text-[10px] opacity-80">
-                          <span className="truncate">{m.text}</span>
-                          <span className="shrink-0">{m.time}</span>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  if (type === 'voice' && m.mediaData) {
-                    return (
-                      <div
-                        key={m.id}
-                        className={`text-xs px-3 py-2.5 rounded-2xl max-w-[86%] shadow-2xs space-y-1.5 ${
-                          isRider
-                            ? 'ml-auto bg-slate-900 text-white'
-                            : 'bg-white border border-slate-200 text-slate-800'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
-                          <span className="inline-flex items-center gap-1">
-                            <span className="material-symbols-outlined text-[15px] text-amber-400">
-                              graphic_eq
-                            </span>
-                            <span>{m.text}</span>
-                          </span>
-                          <span className="text-[10px] opacity-70">{m.time}</span>
-                        </div>
-                        <audio controls src={m.mediaData} className="w-full max-w-[240px] h-8" />
-                      </div>
-                    );
-                  }
-
-                  if (type === 'location' && typeof m.lat === 'number' && typeof m.lng === 'number') {
-                    return (
-                      <div
-                        key={m.id}
-                        className={`text-xs p-2 rounded-2xl max-w-[90%] shadow-2xs space-y-1.5 ${
-                          isRider
-                            ? 'ml-auto bg-slate-900 text-white'
-                            : 'bg-white border border-slate-200 text-slate-800'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2 px-1 text-[11px] font-bold">
-                          <span className="inline-flex items-center gap-1">
-                            <span className="material-symbols-outlined text-[15px] text-emerald-400">
-                              location_on
-                            </span>
-                            <span>{m.text}</span>
-                          </span>
-                          <span className="text-[10px] opacity-70">{m.time}</span>
-                        </div>
-                        <LocationPinCard
-                          apiKey={mapsApiKey}
-                          quotaExceeded={quotaExceeded}
-                          lat={m.lat}
-                          lng={m.lng}
-                          title={activeRide ? 'Taxi Pickup Pin' : 'Shared GPS Location'}
-                          address={m.address || `${m.lat.toFixed(4)}, ${m.lng.toFixed(4)}`}
-                          region={countryCodeUpper}
-                          heightClass="h-36"
-                        />
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div
-                      key={m.id}
-                      className={`text-xs px-3 py-2 rounded-xl max-w-[85%] shadow-2xs ${
-                        isRider
-                          ? 'ml-auto bg-slate-900 text-white'
-                          : 'bg-white border border-slate-200 text-slate-800'
-                      }`}
-                    >
-                      <div>{m.text}</div>
-                      <div className="text-[10px] opacity-65 mt-1">{m.time}</div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="p-3 bg-white border-t border-slate-200 space-y-2.5">
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    'I am waiting at pickup',
-                    'Please call when you arrive',
-                    'Need luggage help',
-                    'On my way out now',
-                  ].map((quickMsg) => (
-                    <button
-                      key={quickMsg}
-                      type="button"
-                      onClick={() => handleSendChat(quickMsg)}
-                      className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-[11px] font-semibold cursor-pointer"
-                    >
-                      {quickMsg}
-                    </button>
-                  ))}
-                </div>
-
-                {isRecording || recordedVoiceDraft ? (
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={cancelVoiceRecording}
-                      className="min-h-[42px] px-3 rounded-xl bg-red-100 hover:bg-red-200 text-red-700 text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
-                    >
-                      <span className="material-symbols-outlined text-[16px]">delete</span>
-                      <span>Delete</span>
-                    </button>
-                    <div className="flex-1 min-h-[42px] px-3 rounded-xl bg-rose-50 border border-rose-300 flex items-center gap-2 text-xs font-bold text-rose-700 min-w-0 font-mono tabular-nums">
-                      {isRecording && (
-                        <span className="w-2.5 h-2.5 rounded-full bg-red-600 animate-ping shrink-0" />
-                      )}
-                      <span className="truncate">
-                        {isRecording
-                          ? `Recording ${formatTimerMMSS(recordSecs)}`
-                          : `Voice Ready (${formatTimerMMSS(recordedVoiceDraft?.durationSec || 1)})`}
-                      </span>
-                    </div>
-                    {isRecording && (
-                      <button
-                        type="button"
-                        onClick={() => stopOrSendVoice('stopOnly')}
-                        className="min-h-[42px] px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
-                      >
-                        <span className="material-symbols-outlined text-[16px]">stop</span>
-                        <span>Stop</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => stopOrSendVoice('send')}
-                      className="min-h-[42px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1 cursor-pointer shrink-0"
-                    >
-                      <span className="material-symbols-outlined text-[16px]">send</span>
-                      <span>Send</span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={chatInput}
-                      onChange={(e) => setChatInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') handleSendChat();
-                      }}
-                      placeholder="Message your captain or taxi support..."
-                      className="flex-1 min-h-[42px] rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 focus:outline-none focus:border-slate-900"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleSendChat()}
-                      className="min-h-[42px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold whitespace-nowrap cursor-pointer"
-                    >
-                      Send
-                    </button>
-                  </div>
-                )}
-
-                {/* Camera, Gallery, Voice Recording & Location Send Buttons */}
-                <div className="grid grid-cols-4 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void openTaxiCamera()}
-                    className="min-h-[48px] py-2 px-1 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-900 flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors"
-                  >
-                    <span className="material-symbols-outlined text-[19px] text-sky-600">
-                      photo_camera
-                    </span>
-                    <span className="text-[10px] font-bold whitespace-nowrap">Camera</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => galleryInputRef.current?.click()}
-                    className="min-h-[48px] py-2 px-1 rounded-xl bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-900 flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors"
-                  >
-                    <span className="material-symbols-outlined text-[19px] text-purple-600">
-                      photo_library
-                    </span>
-                    <span className="text-[10px] font-bold whitespace-nowrap">Gallery</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (isRecording) {
-                        stopOrSendVoice('send');
-                      } else {
-                        void startVoiceRecording();
-                      }
-                    }}
-                    className={`min-h-[48px] py-2 px-1 rounded-xl border flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors ${
-                      isRecording
-                        ? 'bg-red-600 border-red-700 text-white animate-pulse'
-                        : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-900'
-                    }`}
-                  >
-                    <span
-                      className={`material-symbols-outlined text-[19px] ${
-                        isRecording ? 'text-white' : 'text-emerald-600'
-                      }`}
-                    >
-                      mic
-                    </span>
-                    <span className="text-[10px] font-bold whitespace-nowrap">
-                      {isRecording ? formatTimerMMSS(recordSecs) : 'Voice'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={locatingChatGps}
-                    onClick={handleSendChatLocation}
-                    className="min-h-[48px] py-2 px-1 rounded-xl bg-amber-50 hover:bg-amber-100 disabled:opacity-60 border border-amber-300 text-amber-950 flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors"
-                  >
-                    <span className="material-symbols-outlined text-[19px] text-amber-600">
-                      my_location
-                    </span>
-                    <span className="text-[10px] font-bold whitespace-nowrap">
-                      {locatingChatGps ? 'Locating...' : 'Location'}
-                    </span>
-                  </button>
-                </div>
-              </div>
+        {bottomTab === 'chat' && (() => {
+          const viewerId = (
+            session.customer?.id ||
+            session.customer?.mobile ||
+            session.customer?.email ||
+            'rider'
+          )
+            .trim()
+            .replace(/[^a-zA-Z0-9_-]/g, '');
+          const riderName = session.customer?.name || 'Smart Choice Rider';
+          const uniqueChatRides = dedupeTaxiRides(rides);
+          const taxiRooms =
+            uniqueChatRides.length > 0
+              ? uniqueChatRides.map((r) => ({
+                  orderId: r.id,
+                  serviceId: 'taxi',
+                  customerName: r.riderName || riderName,
+                  customerPhone: r.riderPhone || session.customer?.mobile || '',
+                  customerPhoto: session.customer?.photoUrl || undefined,
+                  partnerName: r.captainName || undefined,
+                  orderSummary: `${r.pickup} → ${r.dropoff}`,
+                  orderStatus: r.status,
+                  countryCode: r.countryCode || selectedCountry.code,
+                  createdAtIso: r.createdAtIso,
+                }))
+              : [
+                  {
+                    orderId: `TAXI-CHAT-${viewerId || 'guest'}`,
+                    serviceId: 'taxi',
+                    customerName: riderName,
+                    customerPhone: session.customer?.mobile || '',
+                    customerPhoto: session.customer?.photoUrl || undefined,
+                    orderSummary: 'Taxi Captain & Customer Live Chat',
+                    orderStatus: 'Active',
+                    countryCode: selectedCountry.code,
+                  },
+                ];
+          return (
+            <div className="w-full">
+              <OrderGroupChatView
+                viewerRole="customer"
+                viewerId={viewerId}
+                viewerName={riderName}
+                theme="light"
+                serviceFilter="taxi"
+                customerNameFilter={riderName}
+                initialOrderId={activeRide?.id || undefined}
+                fallbackRooms={taxiRooms}
+                hasBottomNav={true}
+                onToast={(msg) => setStatusNotice(msg)}
+                emptyTitle="No Taxi Chats Yet"
+                emptySubtitle="Book a ride to chat directly with your taxi captain."
+              />
             </div>
-
-            <div className="lg:col-span-5 space-y-4">
-              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-3">
-                <h3 className="text-sm font-extrabold text-slate-900">24/7 Taxi Dispatch Help Center</h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Need help with a lost item, airport gate pickup, or corporate taxi billing? Reach our dispatch team anytime.
-                </p>
-                <CompanyWhatsAppBadge variant="light" audience="Help Center" />
-              </div>
-
-              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-3">
-                <h3 className="text-sm font-extrabold text-slate-900">24/7 Passenger Safety</h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Protected by a 4-digit boarding PIN, verified driver ID, live GPS monitoring, and Ladies Pink Taxi availability.
-                </p>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setStatusNotice('Emergency Safety Desk alerted. Stay inside a safe well-lit area.')
-                  }
-                  className="w-full min-h-[44px] rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-[18px]">sos</span>
-                  <span>Trigger Emergency Safety Alert</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {bottomTab === 'profile' && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -3590,26 +3578,46 @@ export function TaxiServiceScreen({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 pt-1">
-                  <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-center">
-                    <div className="text-lg font-extrabold text-slate-900 tabular-nums">
-                      {rides.length}
+                {(() => {
+                  const uniqueProfileRides = dedupeTaxiRides(rides);
+                  const activeCount = uniqueProfileRides.filter(
+                    (r) => r.status !== 'completed' && r.status !== 'cancelled'
+                  ).length;
+                  const completedCount = uniqueProfileRides.filter(
+                    (r) => r.status === 'completed'
+                  ).length;
+                  const cancelledCount = uniqueProfileRides.filter(
+                    (r) => r.status === 'cancelled'
+                  ).length;
+                  return (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                      <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-center">
+                        <div className="text-lg font-extrabold text-slate-900 tabular-nums">
+                          {uniqueProfileRides.length}
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-semibold">Total Rides</div>
+                      </div>
+                      <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-center">
+                        <div className="text-lg font-extrabold text-amber-800 tabular-nums">
+                          {activeCount}
+                        </div>
+                        <div className="text-[11px] text-amber-700 font-semibold">Active</div>
+                      </div>
+                      <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-center">
+                        <div className="text-lg font-extrabold text-emerald-800 tabular-nums">
+                          {completedCount}
+                        </div>
+                        <div className="text-[11px] text-emerald-700 font-semibold">Completed</div>
+                      </div>
+                      <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-center">
+                        <div className="text-lg font-extrabold text-red-700 tabular-nums">
+                          {cancelledCount}
+                        </div>
+                        <div className="text-[11px] text-red-600 font-semibold">Cancelled</div>
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-500 font-semibold">Total Rides</div>
-                  </div>
-                  <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-center">
-                    <div className="text-lg font-extrabold text-amber-800 tabular-nums">
-                      {rides.filter((r) => r.status !== 'completed' && r.status !== 'cancelled').length}
-                    </div>
-                    <div className="text-[11px] text-amber-700 font-semibold">Active</div>
-                  </div>
-                  <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-center">
-                    <div className="text-lg font-extrabold text-emerald-800 tabular-nums">
-                      {rides.filter((r) => r.status === 'completed').length}
-                    </div>
-                    <div className="text-[11px] text-emerald-700 font-semibold">Completed</div>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 <div className="rounded-xl bg-slate-900 text-white p-4 flex items-center justify-between gap-3">
                   {balanceVisibility.showCustomerBalance ? (
@@ -3851,6 +3859,8 @@ export function TaxiServiceScreen({
                             amountAed: Number(withdrawAmountInput),
                             method: withdrawMethod,
                             accountDetail: withdrawAccountInput,
+                            userEmail: session.customer?.email || '',
+                            userIdNumber: session.customer?.idNumber || '',
                           });
                           setReferralNotice(res.message);
                           if (res.ok) {
@@ -4043,7 +4053,9 @@ export function TaxiServiceScreen({
                       >
                         <div className="truncate">{cls.name}</div>
                         <div className="text-[10px] font-medium text-slate-500 mt-0.5 tabular-nums">
-                          Total {formatTaxiPrice(clsBaseTotal)} · {cls.etaMins} mins
+                          {hasValidRoute
+                            ? `Total ${formatTaxiPrice(clsBaseTotal)} · ${cls.etaMins} mins`
+                            : `${cls.seats} ${cls.seats === 1 ? 'rider' : 'seats'} · ${cls.bags} bag${cls.bags === 1 ? '' : 's'}`}
                         </div>
                       </button>
                     );
@@ -4077,9 +4089,9 @@ export function TaxiServiceScreen({
             const isActive = bottomTab === item.id;
             const badgeCount =
               item.id === 'booking'
-                ? rides.length
+                ? dedupeTaxiRides(rides).length
                 : item.id === 'chat'
-                  ? chatMessages.length
+                  ? taxiUnreadChatCount
                   : 0;
             return (
               <button
@@ -4108,7 +4120,13 @@ export function TaxiServiceScreen({
                     {item.icon}
                   </span>
                   {badgeCount > 0 && (
-                    <span className="absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-slate-950 text-[9px] font-black flex items-center justify-center leading-none">
+                    <span
+                      className={`absolute -top-1 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-[9px] font-black flex items-center justify-center leading-none tabular-nums ${
+                        item.id === 'chat'
+                          ? 'bg-red-600 text-white shadow'
+                          : 'bg-amber-500 text-slate-950'
+                      }`}
+                    >
                       {badgeCount > 99 ? '99+' : badgeCount}
                     </span>
                   )}
@@ -4233,7 +4251,7 @@ export function TaxiServiceScreen({
       <ServiceWalletProfileModal
         isOpen={isWalletOpen}
         onClose={() => setIsWalletOpen(false)}
-        serviceId="drive"
+        serviceId="taxi"
         serviceTitle="TAXI SERVICE"
         session={session}
         defaultAmount={fareSummary.totalAed}
@@ -4259,6 +4277,173 @@ export function TaxiServiceScreen({
         bill={invoiceBill}
         onNotify={(msg) => setStatusNotice(msg)}
       />
+
+      {selectedTripDetailId && (() => {
+        const ride = rides.find((r) => r.id === selectedTripDetailId);
+        if (!ride) return null;
+        const finRec = finance.orders.find((f) => f.id === ride.id);
+        const stageIdx =
+          ride.status === 'cancelled'
+            ? 0
+            : ride.status === 'completed'
+              ? 5
+              : finRec && typeof finRec.flowStageIndex === 'number' && finRec.flowStageIndex >= 0
+                ? Math.min(5, Math.max(0, finRec.flowStageIndex))
+                : ride.status === 'on_trip'
+                  ? 4
+                  : ride.status === 'arriving'
+                    ? 2
+                    : ride.status === 'assigned'
+                      ? 1
+                      : 0;
+        const badgeCls =
+          ride.status === 'cancelled'
+            ? 'bg-red-100 text-red-700 border-red-300'
+            : ride.status === 'completed'
+              ? 'bg-green-800 text-white border-green-900'
+              : ride.status === 'on_trip' || stageIdx === 4
+                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                : stageIdx === 3
+                  ? 'bg-purple-100 text-purple-800 border-purple-300'
+                  : ride.status === 'arriving' || stageIdx === 2
+                    ? 'bg-blue-100 text-blue-800 border-blue-300'
+                    : ride.status === 'assigned' || stageIdx === 1
+                      ? 'bg-orange-100 text-orange-800 border-orange-300'
+                      : 'bg-slate-100 text-slate-700 border-slate-300';
+        const statusLabel =
+          ride.status === 'cancelled'
+            ? 'Cancelled'
+            : ride.status === 'completed'
+              ? 'Completed'
+              : ride.status === 'on_trip' || stageIdx === 4
+                ? 'On Trip'
+                : stageIdx === 3
+                  ? 'Picked Up'
+                  : ride.status === 'arriving' || stageIdx === 2
+                    ? 'On Way'
+                    : ride.status === 'assigned' || stageIdx === 1
+                      ? 'Assigned'
+                      : 'Placed';
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+            onClick={() => setSelectedTripDetailId(null)}
+          >
+            <div
+              className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-2xl max-h-[88dvh] overflow-y-auto"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-black font-mono text-slate-900">#{ride.id}</div>
+                  <div className="text-xs text-slate-500">
+                    {ride.taxiClassName || 'City Taxi'} · {ride.createdAt || 'Today'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className={`px-2.5 py-0.5 rounded-full border text-[11px] font-extrabold ${badgeCls}`}>
+                    {statusLabel}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTripDetailId(null)}
+                    aria-label="Close trip details"
+                    className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[18px]">close</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-bold uppercase text-slate-400">Captain</div>
+                  <div className="font-extrabold text-slate-900 truncate">
+                    {ride.captainName || 'Taxi Captain'}
+                  </div>
+                </div>
+                <div className="min-w-0 border-x border-slate-200 px-2">
+                  <div className="text-[10px] font-bold uppercase text-slate-400">Car Plate</div>
+                  <div className="font-extrabold font-mono text-slate-900 truncate">
+                    {ride.plateNumber || 'TBD'}
+                  </div>
+                </div>
+                <div className="min-w-0 text-right">
+                  <div className="text-[10px] font-bold uppercase text-slate-400">Ride PIN</div>
+                  <div className="font-black font-mono text-amber-700">{ride.bookingPin}</div>
+                </div>
+              </div>
+
+              <div className="space-y-2 text-xs bg-slate-50 rounded-xl border border-slate-200 p-3">
+                <div className="flex items-start gap-2">
+                  <span className="w-2 h-2 mt-1.5 rounded-full bg-emerald-500 shrink-0" />
+                  <span className="font-semibold text-slate-800">{ride.pickup}</span>
+                </div>
+                <div className="flex items-start gap-2">
+                  <span className="w-2 h-2 mt-1.5 rounded-full bg-red-500 shrink-0" />
+                  <span className="font-semibold text-slate-800">{ride.dropoff}</span>
+                </div>
+              </div>
+
+              <LiveOrderTrackingBar
+                stageIndex={stageIdx}
+                serviceId="taxi"
+                bookingStatus={ride.status}
+                steps={TAXI_LIVE_TRACKING_STEPS}
+                compact
+                showPaymentSummary={false}
+              />
+
+              <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-100">
+                <span className="font-semibold text-slate-600">
+                  {ride.distanceKm} km · {ride.paymentMethod || 'Cash'}
+                </span>
+                <span className="text-base font-black text-slate-900 tabular-nums">
+                  {formatTaxiPrice(ride.totalAed)}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedTripDetailId(null);
+                    setInvoiceBill({
+                      orderId: ride.id,
+                      serviceId: 'taxi',
+                      customerName: ride.riderName || session.customer?.name || 'Taxi Rider',
+                      customerPhone: ride.riderPhone || session.customer?.mobile,
+                      customerAddress: `${ride.pickup} → ${ride.dropoff}`,
+                      partnerName: ride.captainName || 'Taxi Captain',
+                      vehicleInfo: `${ride.taxiClassName} · ${ride.vehicleModel} · ${ride.plateNumber}`,
+                      createdAt: ride.createdAt || 'Today',
+                      status: statusLabel.toUpperCase(),
+                      countryCode: ride.countryCode || selectedCountry.code,
+                      paymentMethod: ride.paymentMethod,
+                      deliveryOtp: ride.bookingPin,
+                      distanceKm: ride.distanceKm,
+                      summary: `${ride.taxiClassName}: ${ride.pickup} → ${ride.dropoff}`,
+                      totalAmount: ride.totalAed,
+                      viewerRole: 'customer',
+                    });
+                  }}
+                  className="flex-1 min-h-[42px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[16px]">receipt_long</span>
+                  <span>View Bill / Print</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedTripDetailId(null)}
+                  className="min-h-[42px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

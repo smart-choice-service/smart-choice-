@@ -1,9 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  EatsMartBottomNav,
+  type EatsMartNavTab,
+  EatsMartTopBar,
+  ProfileRiderSectionCard,
+} from './EatsMartChrome';
 import { generateServiceBillPdf, type ServiceBillData } from '../utils/pdfGenerator';
 import { ServiceInvoiceModal } from './ServiceInvoiceModal';
+import { WalletAddFundsModal, WalletTopUpHistoryList } from './WalletAddFundsModal';
+import { CustomerRangeDebugBanner } from './CustomerRangeDebugBanner';
 import { useGlobalCurrency } from '../context/CurrencyContext';
 import { useAppTranslations } from '../utils/appTranslations';
 import { CountryItem } from '../data/countriesData';
+import {
+  getCitiesForCountry,
+  getDefaultCoordsForCountry,
+} from '../data/countryCityAreasData';
 import {
   MART_CATEGORIES,
   MART_IMAGES,
@@ -16,7 +28,8 @@ import {
   MartProduct,
 } from '../data/martData';
 import { clampBannerDisplaySeconds, ServiceItem } from '../data/servicesData';
-import { AuthSession, getAuthSession } from '../utils/authStorage';
+import { AuthSession, getAuthSession, getPartnerAccounts } from '../utils/authStorage';
+import { auth } from '../firebase';
 import {
   getApprovedProvidersForService,
   useBalanceVisibilityControl,
@@ -32,9 +45,11 @@ import {
 import { usePartnerPortal } from '../utils/partnerPortalStore';
 import { playIphoneBellSound } from '../utils/notificationSound';
 import {
+  buildPartnerIdAliasSet,
   doesPendingOrderMatchPartner,
   findLatestUnalertedPendingOrder,
   getPartnerCoordinatesForKmCheck,
+  hydratePartnerRegistrationsFromServer,
   hydrateServiceOrdersFromServer,
   markPartnerOrderAlerted,
   resolveAssignedPartner,
@@ -45,9 +60,9 @@ import {
   advanceFinanceOrderFlow,
   BOOKINGS_SYNCED_EVENT,
   cancelFinanceOrder,
-  checkCountryPartnerAvailability,
   type CollectedPaymentType,
   completeFinanceOrderWithPayment,
+  ensureCountryPartnerAvailabilityWithServer,
   getCountryPaymentLabels,
   getOrderPaymentBadgeType,
   getOrderPaymentClearLabel,
@@ -63,6 +78,7 @@ import {
   useDeliveryBoyStore,
 } from '../utils/deliveryBoyStore';
 import {
+  extractCityFromText,
   getCustomerOrdersCountryBanner,
   isSameCountry,
   normalizeCountryIso,
@@ -86,6 +102,7 @@ import {
 import { CustomerAssignedRiderCard } from './CustomerAssignedRiderCard';
 import { CustomerPaymentProofBox } from './CustomerPaymentProofBox';
 import { LiveOrderTrackingBar } from './LiveOrderTrackingBar';
+import { useOrderChatUnreadCounts } from '../utils/orderGroupChatStore';
 import { OrderGroupChatView } from './OrderGroupChatView';
 import { PartnerAccountShell } from './PartnerAccountShell';
 import {
@@ -109,7 +126,7 @@ interface MartScreenProps {
   onOrderConfirmed: (message: string) => void;
 }
 
-type MartBottomTab = 'home' | 'categories' | 'cart' | 'chat' | 'orders' | 'profile';
+type MartBottomTab = 'home' | 'categories' | 'cart' | 'chat' | 'orders' | 'wallet' | 'profile';
 type ProfileSubMode = 'account' | 'saved';
 type SortMode = 'featured' | 'price-asc' | 'price-desc' | 'rating';
 
@@ -313,6 +330,11 @@ export function MartScreen({
     session.activeRole === 'partner' ? session.partnersByService[service.id] : undefined;
 
   const [bottomTab, setBottomTab] = useState<MartBottomTab>('home');
+  const { totalUnread: martUnreadChatCount } = useOrderChatUnreadCounts(
+    'customer',
+    session.customer?.id || session.customer?.email || 'customer',
+    'mart'
+  );
   const [profileSubMode, setProfileSubMode] = useState<ProfileSubMode>('account');
   const martTabHistRef = useRef<MartBottomTab[]>([]);
   const martLastTabRef = useRef<MartBottomTab>('home');
@@ -343,6 +365,10 @@ export function MartScreen({
   const mapsConfig = useGoogleMapsClientConfig();
   const [showMartStoresMap, setShowMartStoresMap] = useState(false);
   const [expandedMapOrderId, setExpandedMapOrderId] = useState<string | null>(null);
+  const placeOrderLockRef = useRef(false);
+  useEffect(() => {
+    void hydratePartnerRegistrationsFromServer({ summary: true });
+  }, []);
   const martRule = finance.rules.mart;
   const countryPay = getCountryPaymentLabels(selectedCountry.code);
 
@@ -482,12 +508,14 @@ export function MartScreen({
       const raw = localStorage.getItem(MART_ACCOUNT_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as { city?: string };
-        if (parsed.city) return parsed.city;
+        if (parsed.city && extractCityFromText(parsed.city, selectedCountry.code)) {
+          return parsed.city;
+        }
       }
     } catch {
       // ignore
     }
-    return selectedCountry.code === 'PK' ? 'Islamabad' : 'Dubai';
+    return getCitiesForCountry(selectedCountry.code)[0]?.name || selectedCountry.name;
   });
 
   const [area, setArea] = useState<string>(() => {
@@ -495,12 +523,12 @@ export function MartScreen({
       const raw = localStorage.getItem(MART_ACCOUNT_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as { area?: string };
-        if (parsed.area) return parsed.area;
+        if (parsed.area && parsed.area !== 'F-7 / Gulshan Block 13D') return parsed.area;
       }
     } catch {
       // ignore
     }
-    return 'F-7 / Gulshan Block 13D';
+    return getCitiesForCountry(selectedCountry.code)[0]?.areas?.[0]?.name || 'City Center';
   });
 
   const [building, setBuilding] = useState<string>(() => {
@@ -521,12 +549,16 @@ export function MartScreen({
       const raw = localStorage.getItem(MART_ACCOUNT_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as { address?: string };
-        if (parsed.address) return parsed.address;
+        if (parsed.address && parsed.address !== 'Street 4, House 14, Islamabad') {
+          return parsed.address;
+        }
       }
     } catch {
       // ignore
     }
-    return 'Street 4, House 14, Islamabad';
+    const defaultCity =
+      getCitiesForCountry(selectedCountry.code)[0]?.name || selectedCountry.name;
+    return `${defaultCity}, ${selectedCountry.name}`;
   });
 
   const [phone, setPhone] = useState<string>(() => {
@@ -549,13 +581,13 @@ export function MartScreen({
   const accountCameraInputRef = useRef<HTMLInputElement | null>(null);
   const accountGalleryInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Wallet & Withdraw State (synced with unified SuperApp Customer Wallet)
+  // Wallet & Withdraw State (separate per-app Customer Wallet)
   const [walletBalance, setWalletBalance] = useState<number>(
-    () => reconcileSuperAppCustomerWallet().balance
+    () => reconcileSuperAppCustomerWallet('mart').balance
   );
 
   const [walletTxs, setWalletTxs] = useState<MartWalletTx[]>(
-    () => reconcileSuperAppCustomerWallet().txs
+    () => reconcileSuperAppCustomerWallet('mart').txs
   );
 
   const [savedCards, setSavedCards] = useState<MartSavedCard[]>(() => {
@@ -578,6 +610,7 @@ export function MartScreen({
   });
 
   const [customTopUp, setCustomTopUp] = useState('');
+  const [isAddFundsOpen, setIsAddFundsOpen] = useState(false);
   const [newCardNumber, setNewCardNumber] = useState('');
   const [newCardExpiry, setNewCardExpiry] = useState('');
   const [newCardHolder, setNewCardHolder] = useState('');
@@ -607,10 +640,10 @@ export function MartScreen({
   const [globAccount, setGlobAccount] = useState('');
 
   // Live GPS Tracking Pin State (exact feature from video!)
-  const [gpsCoords, setGpsCoords] = useState<{ lat: number; lng: number }>({
-    lat: selectedCountry.code === 'PK' ? 33.68442 : 25.358858,
-    lng: selectedCountry.code === 'PK' ? 73.047885 : 55.391779,
-  });
+  const [gpsCoords, setGpsCoords] = useState<{ lat: number; lng: number }>(() =>
+    getDefaultCoordsForCountry(selectedCountry.code, selectedCountry.name)
+  );
+  const [hasUserGpsPin, setHasUserGpsPin] = useState(false);
   const [gpsSyncing, setGpsSyncing] = useState(false);
   const [gpsAutoSync, setGpsAutoSync] = useState(true);
   const [gpsLastSyncText, setGpsLastSyncText] = useState('5s auto-sync');
@@ -949,12 +982,26 @@ export function MartScreen({
             'AE'
           );
           const myPid = partnerSession?.id || martPartner?.id;
+          const matchedMartAcc = myPid
+            ? getPartnerAccounts().find(
+                (a) => a.id === myPid || a.partnerUid === myPid || a.aliases?.includes(myPid)
+              )
+            : undefined;
+          const martAliases = Array.from(
+            buildPartnerIdAliasSet(myPid, [
+              auth.currentUser?.uid,
+              matchedMartAcc?.id,
+              matchedMartAcc?.partnerUid,
+              ...(matchedMartAcc?.aliases || []),
+            ])
+          );
           const martCoords = getPartnerCoordinatesForKmCheck(martPartner, partnerCountryIso);
           if (
             !doesPendingOrderMatchPartner(ord, {
               serviceIds: ['mart'],
               partnerCountryCode: partnerCountryIso,
               partnerId: myPid,
+              partnerAliases: martAliases,
               partnerCoords: martCoords,
               partnerCity: martCoords?.city || martPartner?.partnerCity,
             })
@@ -986,11 +1033,11 @@ export function MartScreen({
   }, [customProducts]);
 
   useEffect(() => {
-    const rec = reconcileSuperAppCustomerWallet();
+    const rec = reconcileSuperAppCustomerWallet('mart');
     setWalletBalance(rec.balance);
     setWalletTxs(rec.txs);
     const syncWallet = () => {
-      const state = getSuperAppWalletState();
+      const state = getSuperAppWalletState('mart');
       setWalletBalance(state.balance);
       setWalletTxs(state.txs);
     };
@@ -1050,6 +1097,7 @@ export function MartScreen({
               lat: pos.coords.latitude,
               lng: pos.coords.longitude,
             });
+            setHasUserGpsPin(true);
             setGpsLastSyncText(
               `Synced ${new Date().toLocaleTimeString([], {
                 hour: '2-digit',
@@ -1083,6 +1131,7 @@ export function MartScreen({
           lng: pos.coords.longitude,
         };
         setGpsCoords(next);
+        setHasUserGpsPin(true);
         setGpsSyncing(false);
         setGpsLastSyncText(
           `Synced ${new Date().toLocaleTimeString([], {
@@ -1233,18 +1282,12 @@ export function MartScreen({
     setQuickViewQty(existing?.qty && existing.qty > 0 ? existing.qty : 1);
   };
 
-  const handleWalletTopUp = (amount: number) => {
-    if (!Number.isFinite(amount) || amount <= 0) return;
-    const res = creditSuperAppWalletAllowed({
-      category: 'add_funds',
-      amount,
-      subtitle: 'Smart Choice Wallet',
-    });
-    if (res.ok) {
-      setWalletBalance(res.balance);
-      setWalletTxs(res.txs);
-      onOrderConfirmed(`Add Funds: ${formatPrice(amount)} added to Smart Choice Wallet.`);
+  const handleOpenAddFunds = (amount?: number) => {
+    const val = amount !== undefined ? amount : Number(customTopUp);
+    if (Number.isFinite(val) && val > 0) {
+      setCustomTopUp(String(val));
     }
+    setIsAddFundsOpen(true);
   };
 
   const handleAccountPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1318,6 +1361,7 @@ export function MartScreen({
       amount: amt,
       title: `Withdraw · ${providerLabel}`,
       date: nowTime,
+      serviceScope: 'mart',
     });
     if (!wdRes.ok) {
       setWdErr(wdRes.error || 'Could not process withdraw request.');
@@ -1346,28 +1390,38 @@ export function MartScreen({
     onOrderConfirmed('Listing removed from Mart Store.');
   };
 
-  const handlePlaceOrder = (e: React.FormEvent) => {
+  const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (cartLines.length === 0) return;
+    if (cartLines.length === 0 || placeOrderLockRef.current) return;
+    placeOrderLockRef.current = true;
+    try {
+      const effectiveCustomerCountry = session.customer?.countryCode || selectedCountry.code;
+      const explicitCustomerCity =
+        extractCityFromText(address.trim(), effectiveCustomerCountry) ||
+        extractCityFromText(city, effectiveCustomerCountry) ||
+        undefined;
+      const effectiveLat = hasUserGpsPin ? gpsCoords.lat : undefined;
+      const effectiveLng = hasUserGpsPin ? gpsCoords.lng : undefined;
 
-    const availability = checkCountryPartnerAvailability({
-      serviceId: 'mart',
-      countryCode: session.customer?.countryCode || selectedCountry.code,
-      city,
-      address: address.trim(),
-      customerLat: gpsCoords.lat,
-      customerLng: gpsCoords.lng,
-      preferredPartnerId: partnerSession?.id,
-      preferredPartnerName: partnerSession?.name || 'Smart Choice Mart Shop',
-    });
-    if (!availability.matched) {
-      onOrderConfirmed(availability.message);
-      return;
-    }
+      const availability = await ensureCountryPartnerAvailabilityWithServer({
+        serviceId: 'mart',
+        countryCode: effectiveCustomerCountry,
+        city: explicitCustomerCity,
+        address: address.trim(),
+        customerLat: effectiveLat,
+        customerLng: effectiveLng,
+        preferredPartnerId: partnerSession?.id,
+        preferredPartnerName: partnerSession?.name || 'Smart Choice Mart Shop',
+      });
+      if (!availability.matched) {
+        onOrderConfirmed(availability.message);
+        return;
+      }
 
     const orderId = `SCM-${Math.floor(1000 + Math.random() * 8999)}`;
     const payRes = processSuperAppCustomerPayment({
       serviceLabel: 'Mart',
+      serviceScope: 'mart',
       orderId,
       amount: totalBill,
       paymentMethod,
@@ -1437,10 +1491,10 @@ export function MartScreen({
       preferredPartnerId: availability.partnerId ?? partnerSession?.id,
       preferredPartnerName: availability.partnerName || partnerSession?.name || 'Smart Choice Mart Shop',
       countryCode: availability.countryCode,
-      city,
+      city: explicitCustomerCity,
       address: newOrder.address,
-      customerLat: gpsCoords.lat,
-      customerLng: gpsCoords.lng,
+      customerLat: effectiveLat,
+      customerLng: effectiveLng,
     });
 
     recordServiceOrderToFinanceLedger({
@@ -1464,10 +1518,11 @@ export function MartScreen({
       paymentMethod,
       countryCode: availability.countryCode,
       orderCountry: availability.orderCountry,
-      orderCity: resolvedMartPartner.partnerCity ?? availability.partnerCity,
+      orderCity: explicitCustomerCity,
       time: deliverySlot,
-      customerLat: gpsCoords.lat,
-      customerLng: gpsCoords.lng,
+      customerLat: effectiveLat,
+      customerLng: effectiveLng,
+      hasExplicitLocation: hasUserGpsPin,
       fulfillmentType,
       deliveryCharge: deliveryFee,
       distanceKm: fulfillmentType === 'delivery' ? deliveryDistanceKm : 0,
@@ -1504,6 +1559,9 @@ export function MartScreen({
     onOrderConfirmed(
       `Mart order #${newOrder.id} placed · Pending Confirmation (${formatPrice(newOrder.total)})`
     );
+    } finally {
+      placeOrderLockRef.current = false;
+    }
   };
 
   const advanceOrderStatus = (
@@ -1595,6 +1653,7 @@ export function MartScreen({
         category: 'refund',
         amount: target.total,
         subtitle: `Cancelled Mart #${orderId}`,
+        serviceScope: 'mart',
       });
       if (refRes.ok) {
         setWalletBalance(refRes.balance);
@@ -2128,72 +2187,47 @@ export function MartScreen({
     );
   }
 
-  const martTabHeading =
-    bottomTab === 'categories'
-      ? 'Categories'
-      : bottomTab === 'cart'
-        ? 'Cart & Checkout'
-        : bottomTab === 'orders'
-          ? 'My Orders'
+  const activeMartNavTab: EatsMartNavTab =
+    bottomTab === 'orders'
+      ? 'bookings'
+      : bottomTab === 'wallet'
+        ? 'wallet'
+        : bottomTab === 'chat'
+          ? 'chat'
           : bottomTab === 'profile'
-            ? 'Profile & Wallet'
-            : 'Smart Choice Mart';
+            ? 'profile'
+            : 'home';
+
+  const handleSelectMartNavTab = (tab: EatsMartNavTab) => {
+    if (tab === 'home') {
+      setBottomTab('home');
+    } else if (tab === 'bookings') {
+      setBottomTab('orders');
+    } else if (tab === 'wallet') {
+      setBottomTab('wallet');
+    } else if (tab === 'chat') {
+      setBottomTab('chat');
+    } else {
+      setBottomTab('profile');
+    }
+  };
 
   return (
     <div className="min-h-[100dvh] w-full overflow-x-clip flex flex-col bg-[#F1F5F9] text-[#0F172A] relative">
-      {/* Sticky Top Header with Inline Back Button */}
-      <header className="sticky top-0 z-40 bg-white border-b border-slate-200 px-3 sm:px-4 py-2 shrink-0 shadow-2xs">
-        <div className="w-full max-w-5xl mx-auto flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleMartBack}
-            aria-label="Back to Menu"
-            className="h-9 px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1 shadow-xs transition-colors cursor-pointer shrink-0"
-          >
-            <span className="material-symbols-outlined text-[16px]">arrow_back</span>
-            <span>Back</span>
-          </button>
-
-          {bottomTab === 'home' ? (
-            <div className="relative flex-1 min-w-0">
-              <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-[17px]">
-                search
-              </span>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  if (e.target.value.trim()) {
-                    setBottomTab('categories');
-                  }
-                }}
-                placeholder="Search Mart, Tech, Beauty, Cloth..."
-                className="w-full h-9 bg-slate-50 border border-slate-200 rounded-full pl-9 pr-7 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-[#FF6B35]"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Clear search"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-[15px]">close</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="flex-1 min-w-0 flex items-center justify-between gap-2">
-              <span className="font-headline font-bold text-xs sm:text-sm text-slate-900 truncate">
-                {martTabHeading}
-              </span>
-              <span className="text-[10px] font-mono bg-slate-100 border border-slate-200 px-2 py-0.5 rounded shrink-0">
-                {selectedCountry.flag} {selectedCountry.code}
-              </span>
-            </div>
-          )}
-        </div>
-      </header>
+      {/* Clean Unified Top Bar: Menu, Title, Search only (identical to EATS) */}
+      <EatsMartTopBar
+        currentServiceId="mart"
+        title="SMART CHOICE MART"
+        onGoHome={handleMartBack}
+        searchQuery={searchQuery}
+        onSearchChange={(val) => {
+          setSearchQuery(val);
+          if (val.trim()) {
+            setBottomTab('categories');
+          }
+        }}
+        searchPlaceholder="Search Mart, Tech, Beauty, Cloth..."
+      />
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-5xl mx-auto px-3 sm:px-4 pt-3 pb-24 space-y-4">
@@ -3014,6 +3048,18 @@ export function MartScreen({
                     </div>
                   </div>
 
+                  <CustomerRangeDebugBanner
+                    serviceId="mart"
+                    countryCode={session.customer?.countryCode || selectedCountry.code}
+                    city={city}
+                    address={address.trim()}
+                    lat={gpsCoords.lat}
+                    lng={gpsCoords.lng}
+                    preferredPartnerId={partnerSession?.id}
+                    preferredPartnerName={partnerSession?.name || 'Smart Choice Mart Shop'}
+                    theme="light"
+                  />
+
                   <button
                     type="submit"
                     className="w-full min-h-[48px] rounded-xl bg-[#FF6B35] hover:bg-[#F77F00] text-white text-sm font-extrabold shadow-lg shadow-[#FF6B35]/30 flex items-center justify-center gap-2 transition-transform active:scale-[0.98] cursor-pointer"
@@ -3202,6 +3248,7 @@ export function MartScreen({
                     interactivePinSelect
                     onPinChange={(next) => {
                       setGpsCoords(next);
+                      setHasUserGpsPin(true);
                       setGpsLastSyncText('Pinned on Google Map');
                     }}
                     darkTheme
@@ -3566,7 +3613,7 @@ export function MartScreen({
                           }}
                           className="min-h-[38px] px-3 rounded-xl bg-orange-50 border border-orange-200 text-[#EA580C] text-xs font-bold whitespace-nowrap cursor-pointer"
                         >
-                          Group Chat
+                          Chat
                         </button>
                       </div>
                     </div>
@@ -3634,6 +3681,14 @@ export function MartScreen({
 
             {profileSubMode === 'account' && (
               <div className="space-y-4">
+                {/* Rider, Profile & QR, Settings Section (inside Profile) */}
+                <ProfileRiderSectionCard
+                  memberName={accountName || session.customer?.name || 'Smart Choice Member'}
+                  memberId={session.customer?.id}
+                  riderFeeLabel={formatPrice(calculateDeliveryCharge(deliveryDistanceKm))}
+                  onOpenWallet={() => setBottomTab('wallet')}
+                />
+
                 {/* Profile Card: Name, Mobile, Email, Address, Photo (exact audio requirements from video) */}
                 <div className="rounded-2xl bg-white border border-slate-200 shadow-sm p-4 sm:p-5 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -3894,9 +3949,17 @@ export function MartScreen({
                     )}
                   </div>
                 </div>
+              </div>
+            )}
+          </section>
+        )}
 
+        {/* ==================== 6. WALLET TAB ==================== */}
+        {bottomTab === 'wallet' && (
+          <section className="space-y-4">
                 <CustomerBonusReferralCard
                   session={session}
+                  serviceScope="mart"
                   customerName={accountName}
                   customerPhone={phone}
                   variant="light"
@@ -3923,26 +3986,29 @@ export function MartScreen({
                   )}
 
                   <div className="grid grid-cols-3 gap-2">
-                    {[100, 250, 500].map((amt) => (
-                      <button
-                        key={amt}
-                        type="button"
-                        onClick={() => handleWalletTopUp(amt)}
-                        className="min-h-[40px] py-2 rounded-xl bg-white/10 hover:bg-[#FF6B35] border border-white/15 text-xs font-bold text-white transition-colors cursor-pointer"
-                      >
-                        + {formatPrice(amt)}
-                      </button>
-                    ))}
+                    {[100, 250, 500].map((amt) => {
+                      const selected = Number(customTopUp) === amt;
+                      return (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setCustomTopUp(String(amt))}
+                          className={`min-h-[40px] py-2 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                            selected
+                              ? 'bg-[#FF6B35] border-[#FF6B35] text-white shadow'
+                              : 'bg-white/10 hover:bg-white/20 border-white/15 text-white'
+                          }`}
+                        >
+                          + {formatPrice(amt)}
+                        </button>
+                      );
+                    })}
                   </div>
 
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
-                      const val = Number(customTopUp);
-                      if (val > 0) {
-                        handleWalletTopUp(val);
-                        setCustomTopUp('');
-                      }
+                      handleOpenAddFunds();
                     }}
                     className="flex gap-2"
                   >
@@ -3952,7 +4018,7 @@ export function MartScreen({
                       step="any"
                       value={customTopUp}
                       onChange={(e) => setCustomTopUp(e.target.value)}
-                      placeholder="Custom top-up amount..."
+                      placeholder="Select or enter amount..."
                       className="flex-1 min-h-[42px] bg-[#0F172A] border border-slate-600 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-400 focus:outline-none focus:border-[#FF6B35]"
                     />
                     <button
@@ -3963,6 +4029,12 @@ export function MartScreen({
                     </button>
                   </form>
                 </div>
+
+                {/* Top-Up Payment Transaction History (Pending / Success / Failed) */}
+                <WalletTopUpHistoryList
+                  ownerRole="customer"
+                  onNotify={onOrderConfirmed}
+                />
 
                 {/* Withdraw Funds (Bank Account / Mobile Payment / Global Payment) */}
                 <div className="rounded-2xl bg-white border border-slate-200 shadow-sm p-4 sm:p-5 space-y-3.5">
@@ -4319,10 +4391,8 @@ export function MartScreen({
                     ))}
                   </div>
                 </div>
-              </div>
-            )}
 
-            {/* Company Account Details — Bottom (Last) of Mart Profile & Wallet */}
+            {/* Company Account Details — Bottom (Last) of Mart Wallet */}
             <CompanyPaymentBanner
               variant="light"
               serviceId="mart"
@@ -4336,74 +4406,28 @@ export function MartScreen({
         )}
       </main>
 
-      {/* Bottom Navigation Dock: Home | Catalog | Cart | Chat | Orders | Profile */}
-      <nav
-        aria-label="SMART CHOICE MART Navigation"
-        className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-xl border-t border-slate-200 shadow-[0_-4px_20px_rgba(15,23,42,0.08)] pb-safe"
-      >
-        <div className="max-w-5xl mx-auto px-0.5 sm:px-4 h-16 grid grid-cols-6 items-center">
-          {(
-            [
-              { id: 'home', label: 'Home', icon: 'home' },
-              { id: 'categories', label: 'Catalog', icon: 'grid_view' },
-              { id: 'cart', label: 'Cart', icon: 'shopping_cart' },
-              { id: 'chat', label: 'Chat', icon: 'chat' },
-              { id: 'orders', label: 'Orders', icon: 'inventory_2' },
-              { id: 'profile', label: 'Profile', icon: 'person' },
-            ] as const
-          ).map((item) => {
-            const isActive = bottomTab === item.id;
-            const badgeCount =
-              item.id === 'cart'
-                ? totalCartItems
-                : item.id === 'orders'
-                  ? syncedOrders.length
-                  : 0;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setBottomTab(item.id)}
-                aria-current={isActive ? 'page' : undefined}
-                className={`relative h-full min-w-[44px] flex flex-col items-center justify-center gap-0.5 px-0.5 transition-colors cursor-pointer select-none ${
-                  isActive
-                    ? 'text-[#0F172A] font-extrabold'
-                    : 'text-slate-500 hover:text-slate-900 font-medium'
-                }`}
-              >
-                {isActive && (
-                  <span className="absolute top-0 left-1/2 -translate-x-1/2 w-7 h-0.5 rounded-b-full bg-[#FF6B35]" />
-                )}
-                <div className="relative flex items-center justify-center">
-                  <span
-                    className={`material-symbols-outlined text-[20px] leading-none ${
-                      isActive ? 'text-[#FF6B35]' : ''
-                    }`}
-                    style={{
-                      fontVariationSettings: isActive
-                        ? "'FILL' 1, 'wght' 600"
-                        : "'FILL' 0, 'wght' 400",
-                    }}
-                  >
-                    {item.icon}
-                  </span>
-                  {badgeCount > 0 && (
-                    <span className="absolute -top-1 -right-2.5 min-w-[15px] h-4 px-1 rounded-full bg-[#FF6B35] text-white text-[9px] font-extrabold flex items-center justify-center leading-none tabular-nums">
-                      {badgeCount > 99 ? '99+' : badgeCount}
-                    </span>
-                  )}
-                </div>
-                <span
-                  className="text-[9.5px] sm:text-[11px] leading-tight whitespace-nowrap tracking-tight"
-                  style={{ fontFamily: 'Space Grotesk, sans-serif' }}
-                >
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* Compact Floating Cart Pill when items are added */}
+      {totalCartItems > 0 && bottomTab !== 'cart' && (
+        <button
+          type="button"
+          onClick={() => setBottomTab('cart')}
+          className="fixed bottom-[74px] right-3 sm:right-5 z-40 px-3.5 py-2 rounded-full bg-[#FF6B35] hover:bg-[#EA580C] text-white shadow-lg flex items-center gap-2 text-xs font-extrabold cursor-pointer transition-colors"
+        >
+          <span className="material-symbols-outlined text-[18px]">shopping_cart</span>
+          <span>
+            Cart ({totalCartItems}) · {formatPrice(totalBill)}
+          </span>
+        </button>
+      )}
+
+      {/* Unified 5-Item Bottom Navigation: Home | Bookings | Wallet | Chat | Profile */}
+      <EatsMartBottomNav
+        activeTab={activeMartNavTab}
+        onSelectTab={handleSelectMartNavTab}
+        bookingsCount={syncedOrders.length}
+        unreadChatCount={martUnreadChatCount}
+        ariaLabel="SMART CHOICE MART Navigation"
+      />
 
       {/* Product Quick View Modal */}
       {quickViewProduct && (
@@ -4566,6 +4590,16 @@ export function MartScreen({
         open={Boolean(invoiceBill)}
         onClose={() => setInvoiceBill(null)}
         bill={invoiceBill}
+        onNotify={onOrderConfirmed}
+      />
+      <WalletAddFundsModal
+        isOpen={isAddFundsOpen}
+        onClose={() => setIsAddFundsOpen(false)}
+        ownerRole="customer"
+        ownerId={session.customer?.id}
+        serviceId="mart"
+        serviceTitle="Smart Choice Mart"
+        initialAmount={Number(customTopUp) > 0 ? Number(customTopUp) : 100}
         onNotify={onOrderConfirmed}
       />
     </div>

@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@types/web-push": "^3.6.4",
     "@vis.gl/react-google-maps": "^1.10.2",
     "better-sqlite3": "^13.2.0",
     "dotenv": "^17.2.3",
@@ -23,7 +24,8 @@
     "leaflet": "^1.9.4",
     "qrcode": "^1.5.4",
     "react": "^19.0.1",
-    "react-dom": "^19.0.1"
+    "react-dom": "^19.0.1",
+    "web-push": "^4.0.0"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

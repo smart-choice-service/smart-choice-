@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { getServiceControlModes } from './adminPanelStore';
 import { getManagedServices, saveManagedService } from './adminServicesStore';
-import { getAuthSession } from './authStorage';
+import { getAuthSession, getPartnerAccounts } from './authStorage';
 import {
   extractCityFromText,
   getCountryDisplayName,
@@ -15,330 +15,102 @@ import {
 import { getServiceRadiusKm } from './zoneControlStore';
 import { getHomeServiceCommissionPct } from './homeServiceConfigStore';
 import { getCountryBankingConfig } from './i18nAndCurrency';
+import { buildPartnerIdAccountNumber } from './partnerIdAccount';
 import {
   buildPartnerIdAliasSet,
+  checkServerPartnerAvailability,
+  hydratePartnerRegistrationsFromServer,
+  isPendingOrderExpired,
+  markOrderAcceptedLocally,
+  markOrderPassedLocally,
   patchServiceOrderOnServer,
   pushServiceOrderToServer,
-  registerRemoteOrderMergeHandler,
+  registerRemoteFinanceHandlers,
   resolveAssignedPartner,
 } from './realtimeOrderSync';
 import {
   dispatchOrderToNearestDeliveryBoy,
   ensureDispatchOrderSyncedFromFinanceOrder,
   getStoreCoordsForOrder,
+  recordRiderRatingFromCustomer,
 } from './deliveryBoyStore';
 import { ensureOrderGroupChatRoom } from './orderGroupChatStore';
 import { silencePartnerOrderRing } from './notificationSound';
+import {
+  acceptOrderWithFirestoreTransaction,
+  auth,
+  passOrderInFirestore,
+  saveOrderOrRequestToFirestore,
+  updateOrderStatusInFirestore,
+} from '../firebase';
 
-export type AppServiceId =
-  | 'eats'
-  | 'mart'
-  | 'marketplace'
-  | 'drive'
-  | 'homeservices'
-  | 'spa';
+import {
+  type AppServiceId,
+  type BookingDecisionStatus,
+  type CollectedPaymentType,
+  type CommissionServiceKey,
+  type CommissionTypeOption,
+  type CustomerBookingStatusInfo,
+  type OrderPayoutStatus,
+  type PartnerUdhaarAccount,
+  type PartnerWithdrawalRequest,
+  type PaymentClearStatus,
+  type PaymentMethodOption,
+  type PaymentTimingRule,
+  type PayoutPaymentHistoryEntry,
+  type PayoutRuleType,
+  type ServiceCommissionSetting,
+  type ServiceFinanceOrderRecord,
+  type ServiceFinanceState,
+  type ServiceOrderItemPhoto,
+  type ServiceRuleConfig,
+  HOME_SERVICE_LIVE_TRACKING_STEPS,
+  SPA_LIVE_TRACKING_STEPS,
+  TAXI_LIVE_TRACKING_STEPS,
+  type UdhaarLedgerEntry,
+  UDHAAR_BLOCK_THRESHOLD,
+  UNIFIED_LIVE_TRACKING_STEPS,
+  getLiveTrackingStepLabel,
+  getLiveTrackingStepsForService,
+  isHomeServiceId,
+  isSpaServiceId,
+  isTaxiServiceId,
+} from './serviceFinanceTypes';
 
-export type PaymentMethodOption =
-  | 'Card'
-  | 'Apple Pay'
-  | 'Wallet'
-  | 'COD'
-  | 'Cash'
-  | 'Bank Transfer'
-  | 'Raast'
-  | 'Mobile Pay'
-  | 'JazzCash'
-  | 'Easypaisa'
-  | 'Online'
-  | 'Global Bank';
-
-export type PayoutRuleType =
-  | 'weekly_monday_bank'
-  | 'weekly_bank'
-  | 'escrow_hold_3_days_bank'
-  | 'daily_wallet_withdraw_bank'
-  | 'on_completion_wallet';
-
-export type PaymentTimingRule =
-  | 'full_checkout'
-  | 'online_only_no_cod'
-  | 'driver_collect_or_online'
-  | 'split_50_advance_50_completion'
-  | 'advance_100_online';
-
-export type OrderPayoutStatus =
-  | 'Pending Escrow'
-  | '3-Day Return Hold'
-  | 'Hold Pending Release'
-  | 'In Partner Wallet'
-  | 'Cash Udhaar Recorded'
-  | 'Scheduled Weekly Bank'
-  | 'Partially Paid'
-  | 'Paid to Bank'
-  | 'Refunded';
-
-export interface PayoutPaymentHistoryEntry {
-  id: string;
-  date: string;
-  dateIso: string;
-  originalAmount: number;
-  paidAmount: number;
-  cumulativePaidAmount: number;
-  remainingAmount: number;
-  note?: string;
-  overLimitConfirmed?: boolean;
-}
-
-export const UDHAAR_BLOCK_THRESHOLD = 500;
-
-export type CommissionServiceKey =
-  | 'eats'
-  | 'mart'
-  | 'spa'
-  | 'marketplace'
-  | 'taxi'
-  | 'delivery'
-  | 'homeservices'
-  | 'drive';
-
-export type CommissionTypeOption = 'percentage' | 'fixed';
-
-export interface ServiceCommissionSetting {
-  serviceKey: CommissionServiceKey;
-  serviceName: string;
-  commissionType: CommissionTypeOption;
-  commissionValue: number;
-  minCommission: number;
-  vatPct?: number;
-  active: boolean;
-  updatedAtIso?: string;
-}
-
-export interface ServiceRuleConfig {
-  serviceId: AppServiceId;
-  serviceTitle: string;
-  partnerRoleLabel: string;
-  flowSteps: string[];
-  platformCommissionPct: number;
-  partnerSharePct: number;
-  commissionType?: CommissionTypeOption;
-  commissionValue?: number;
-  minCommission?: number;
-  commissionActive?: boolean;
-  vatPct?: number;
-  codAllowed: boolean;
-  allowedMethods: PaymentMethodOption[];
-  paymentTimingRule: PaymentTimingRule;
-  advancePct: number;
-  remainingPct: number;
-  payoutRuleType: PayoutRuleType;
-  holdDays: number;
-  payoutScheduleLabel: string;
-  paymentRuleDescription: string;
-  escrowCollectionNote: string;
-}
-
-export type BookingDecisionStatus =
-  | 'pending'
-  | 'accepted'
-  | 'in_progress'
-  | 'completed'
-  | 'cancelled';
-
-export interface CustomerBookingStatusInfo {
-  status: BookingDecisionStatus;
-  label: string;
-  shortLabel: string;
-  subLabel: string;
-  tone: 'amber' | 'emerald' | 'blue' | 'slate' | 'red';
-  isAccepted: boolean;
-  isCancelled: boolean;
-  isPending: boolean;
-  isCompleted: boolean;
-  cancelledBy?: 'customer' | 'partner' | 'admin';
-  cancelReason?: string;
-  acceptedAt?: string;
-  cancelledAt?: string;
-}
-
-export interface ServiceOrderItemPhoto {
-  name?: string;
-  photoUrl: string;
-  qty?: number;
-}
-
-export type CollectedPaymentType = 'CASH' | 'CARD' | 'ONLINE';
-
-export type PaymentClearStatus =
-  | 'Clear'
-  | 'Pending Cash Settlement'
-  | 'On Hold'
-  | 'Pending'
-  | 'Refunded';
-
-export const UNIFIED_LIVE_TRACKING_STEPS = [
-  'Order Placed',
-  'Partner Assigned',
-  'Partner On The Way',
-  'Picked Up',
-  'On Delivery',
-  'Delivered / Completed',
-] as const;
-
-export interface ServiceFinanceOrderRecord {
-  id: string;
-  serviceId: AppServiceId;
-  rawServiceId?: string;
-  customerName: string;
-  customerPhone?: string;
-  customerAddress?: string;
-  customerPhoto?: string;
-  orderPhoto?: string;
-  itemPhotos?: ServiceOrderItemPhoto[];
-  acceptDeadlineIso?: string;
-  partnerId: string;
-  partnerName: string;
-  sellerCustomerId?: string;
-  category?: string;
-  summary: string;
-  amount: number;
-  originalAmount?: number;
-  paymentMethod: PaymentMethodOption;
-  collectedPaymentType?: CollectedPaymentType;
-  paymentClearStatus?: PaymentClearStatus;
-  paymentCollectedAtIso?: string;
-  collectedByPartnerName?: string;
-  stageTimestamps?: Record<number, string>;
-  advancePaidAmount: number;
-  remainingDueAmount: number;
-  platformCollectedByEats: boolean;
-  commissionPct: number;
-  eatsCommissionAmount: number;
-  partnerEarningAmount: number;
-  originalPartnerShare?: number;
-  partnerPaidAmount?: number;
-  partnerRemainingAmount?: number;
-  payoutPaymentHistory?: PayoutPaymentHistoryEntry[];
-  flowStageIndex: number;
-  flowStageLabel: string;
-  bookingStatus?: BookingDecisionStatus;
-  acceptedAt?: string;
-  cancelledAt?: string;
-  cancelledBy?: 'customer' | 'partner' | 'admin';
-  cancelReason?: string;
-  deliveryOtp?: string;
-  otpVerified?: boolean;
-  deliveredAt?: string;
-  holdDaysRemaining?: number;
-  holdReleaseAt?: string;
-  hasComplaint?: boolean;
-  complaintNote?: string;
-  collectionMode?: 'online_to_eats' | 'cash_in_hand';
-  udhaarAddedAmount?: number;
-  udhaarDeductedAmount?: number;
-  netPartnerCreditedAmount?: number;
-  payoutStatus: OrderPayoutStatus;
-  countryCode: string;
-  orderCountry?: string;
-  orderCity?: string;
-  companyCommissionPaid?: boolean;
-  companyCommissionPaidAt?: string;
-  companyCommissionPaidBy?: string;
-  createdAt: string;
-  createdAtIso?: string;
-  therapistName?: string;
-  therapistGender?: 'Female' | 'Male' | 'Shemale / Other';
-  therapistRole?: string;
-  therapistPhoto?: string;
-  scheduledDate?: string;
-  scheduledTime?: string;
-  serviceStartedAtIso?: string;
-  serviceTimeCompletedAtIso?: string;
-  serviceCompletedAtIso?: string;
-  serviceElapsedSeconds?: number;
-  baseDurationMinutes?: number;
-  timerEarningAmount?: number;
-  customerRating?: number;
-  customerReview?: string;
-  ratedAtIso?: string;
-  vehicleType?: string;
-  vehicleLabel?: string;
-  plateNumber?: string;
-  customerLat?: number;
-  customerLng?: number;
-  rejectedPartnerIds?: string[];
-  lastDispatchedAtIso?: string;
-  fulfillmentType?: 'delivery' | 'pickup';
-  deliveryCharge?: number;
-  distanceKm?: number;
-  assignedRiderId?: string;
-  assignedRiderName?: string;
-  assignedRiderMobile?: string;
-  assignedRiderPhoto?: string;
-  assignedRiderVehicleType?: string;
-  assignedRiderPlateNumber?: string;
-  deliveryDispatchStatus?: string;
-}
-
-export interface PartnerWithdrawalRequest {
-  id: string;
-  serviceId: AppServiceId;
-  rawServiceId?: string;
-  partnerId: string;
-  partnerName: string;
-  countryCode: string;
-  amount: number;
-  originalAmount?: number;
-  paidAmount?: number;
-  remainingAmount?: number;
-  paymentHistory?: PayoutPaymentHistoryEntry[];
-  destinationType: 'Bank' | 'Mobile Pay';
-  providerName: string;
-  accountDetail: string;
-  status: 'Pending' | 'Partially Paid' | 'Paid to Bank';
-  createdAt: string;
-  createdAtIso?: string;
-  paidAt?: string;
-}
-
-export interface UdhaarLedgerEntry {
-  id: string;
-  type: 'cash_commission_debit' | 'direct_payment' | 'online_job_offset' | 'admin_adjustment';
-  orderId?: string;
-  amount: number;
-  paymentMethod?: string;
-  note: string;
-  createdAt: string;
-  createdAtIso: string;
-}
-
-export interface PartnerUdhaarAccount {
-  partnerKey: string;
-  partnerId: string;
-  partnerName: string;
-  serviceId: AppServiceId;
-  udhaarBalance: number;
-  totalCommissionEarnedByEats: number;
-  totalUdhaarIncurred: number;
-  totalUdhaarRepaid: number;
-  totalPartnerNetEarned: number;
-  isBlocked: boolean;
-  updatedAtIso: string;
-  entries: UdhaarLedgerEntry[];
-}
-
-export interface ServiceFinanceState {
-  schemaVersion?: number;
-  rules: Record<AppServiceId, ServiceRuleConfig>;
-  commissionConfigs?: Record<CommissionServiceKey, ServiceCommissionSetting>;
-  orders: ServiceFinanceOrderRecord[];
-  withdrawals: PartnerWithdrawalRequest[];
-  udhaarAccounts?: Record<string, PartnerUdhaarAccount>;
-  companyCommissionSettlements?: Record<
-    string,
-    { paid: boolean; paidAt?: string; paidBy?: string }
-  >;
-}
+export type {
+  AppServiceId,
+  BookingDecisionStatus,
+  CollectedPaymentType,
+  CommissionServiceKey,
+  CommissionTypeOption,
+  CustomerBookingStatusInfo,
+  OrderPayoutStatus,
+  PartnerUdhaarAccount,
+  PartnerWithdrawalRequest,
+  PaymentClearStatus,
+  PaymentMethodOption,
+  PaymentTimingRule,
+  PayoutPaymentHistoryEntry,
+  PayoutRuleType,
+  ServiceCommissionSetting,
+  ServiceFinanceOrderRecord,
+  ServiceFinanceState,
+  ServiceOrderItemPhoto,
+  ServiceRuleConfig,
+  UdhaarLedgerEntry,
+};
+export {
+  getLiveTrackingStepLabel,
+  getLiveTrackingStepsForService,
+  HOME_SERVICE_LIVE_TRACKING_STEPS,
+  isHomeServiceId,
+  isSpaServiceId,
+  isTaxiServiceId,
+  SPA_LIVE_TRACKING_STEPS,
+  TAXI_LIVE_TRACKING_STEPS,
+  UDHAAR_BLOCK_THRESHOLD,
+  UNIFIED_LIVE_TRACKING_STEPS,
+};
 
 export const ALL_SERVICE_IDS: AppServiceId[] = [
   'eats',
@@ -430,7 +202,7 @@ export const DEFAULT_COMMISSION_SETTINGS: Record<CommissionServiceKey, ServiceCo
 const FINANCE_STORAGE_KEY = 'sc_service_finance_v1';
 export const FINANCE_UPDATE_EVENT = 'sc-service-finance-updated';
 export const BOOKINGS_SYNCED_EVENT = 'sc-bookings-synced';
-const CURRENT_FINANCE_SCHEMA_VERSION = 6;
+const CURRENT_FINANCE_SCHEMA_VERSION = 7;
 
 export const DEFAULT_SERVICE_RULES: Record<AppServiceId, ServiceRuleConfig> = {
   eats: {
@@ -521,7 +293,7 @@ export const DEFAULT_SERVICE_RULES: Record<AppServiceId, ServiceRuleConfig> = {
     serviceId: 'homeservices',
     serviceTitle: '5. HOME SERVICE (Plumber / Electrician / AC)',
     partnerRoleLabel: 'Worker',
-    flowSteps: [...UNIFIED_LIVE_TRACKING_STEPS],
+    flowSteps: [...HOME_SERVICE_LIVE_TRACKING_STEPS],
     platformCommissionPct: 10,
     partnerSharePct: 90,
     vatPct: 5,
@@ -542,7 +314,7 @@ export const DEFAULT_SERVICE_RULES: Record<AppServiceId, ServiceRuleConfig> = {
     serviceId: 'spa',
     serviceTitle: '6. SPA CENTER + HOME',
     partnerRoleLabel: 'SPA',
-    flowSteps: [...UNIFIED_LIVE_TRACKING_STEPS],
+    flowSteps: [...SPA_LIVE_TRACKING_STEPS],
     platformCommissionPct: 20,
     partnerSharePct: 80,
     vatPct: 5,
@@ -1158,7 +930,7 @@ function createInitialOrders(): ServiceFinanceOrderRecord[] {
       partnerEarningAmount: 900,
       udhaarAddedAmount: 100,
       flowStageIndex: 5,
-      flowStageLabel: 'Delivered / Completed',
+      flowStageLabel: 'Completed',
       bookingStatus: 'completed',
       deliveryOtp: '4820',
       otpVerified: true,
@@ -1189,7 +961,7 @@ function createInitialOrders(): ServiceFinanceOrderRecord[] {
       partnerEarningAmount: 450,
       netPartnerCreditedAmount: 450,
       flowStageIndex: 5,
-      flowStageLabel: 'Delivered / Completed',
+      flowStageLabel: 'Completed',
       bookingStatus: 'completed',
       deliveryOtp: '9214',
       otpVerified: true,
@@ -1222,7 +994,7 @@ function createInitialOrders(): ServiceFinanceOrderRecord[] {
       partnerEarningAmount: 360,
       netPartnerCreditedAmount: 360,
       flowStageIndex: 5,
-      flowStageLabel: 'Delivered / Completed',
+      flowStageLabel: 'Completed',
       bookingStatus: 'completed',
       deliveredAt: yesterdayIso.slice(0, 10),
       payoutStatus: 'Scheduled Weekly Bank',
@@ -1333,6 +1105,20 @@ const INITIAL_WITHDRAWALS: PartnerWithdrawalRequest[] = [
   },
 ];
 
+export function isOrderPaymentReceived(ord: ServiceFinanceOrderRecord): boolean {
+  if (!ord) return false;
+  if (ord.bookingStatus === 'cancelled' || ord.payoutStatus === 'Refunded') return false;
+  return Boolean(
+    ord.bookingStatus === 'completed' ||
+      (ord.flowStageIndex ?? 0) >= 5 ||
+      ord.paymentCollectedAtIso ||
+      ord.payoutStatus === 'In Partner Wallet' ||
+      ord.payoutStatus === 'Paid to Bank' ||
+      ord.payoutStatus === 'Scheduled Weekly Bank' ||
+      ord.payoutStatus === 'Cash Udhaar Recorded'
+  );
+}
+
 function seedUdhaarAccountsFromOrders(
   orders: ServiceFinanceOrderRecord[]
 ): Record<string, PartnerUdhaarAccount> {
@@ -1358,18 +1144,25 @@ function seedUdhaarAccountsFromOrders(
       };
     }
     const acct = map[key];
+    // Commission & earnings only count AFTER payment receipt / order completion
+    if (!isOrderPaymentReceived(ord)) {
+      continue;
+    }
+    const ordComm = roundMoney(ord.eatsCommissionAmount || 0);
+    const ordNet = roundMoney(Math.max(0, (ord.amount || 0) - ordComm));
     acct.totalCommissionEarnedByEats = roundMoney(
-      acct.totalCommissionEarnedByEats + ord.eatsCommissionAmount
+      acct.totalCommissionEarnedByEats + ordComm
     );
     acct.totalPartnerNetEarned = roundMoney(
-      acct.totalPartnerNetEarned + (ord.netPartnerCreditedAmount ?? ord.partnerEarningAmount)
+      acct.totalPartnerNetEarned + ordNet
     );
 
     if (
-      (isCashPaymentMethod(ord.paymentMethod) &&
+      !ord.companyCommissionPaid &&
+      ((isCashPaymentMethod(ord.paymentMethod) &&
         (ord.payoutStatus === 'Cash Udhaar Recorded' ||
           (typeof ord.udhaarAddedAmount === 'number' && ord.udhaarAddedAmount > 0))) ||
-      (ord.payoutStatus === 'Cash Udhaar Recorded' && ord.eatsCommissionAmount > 0)
+        (ord.payoutStatus === 'Cash Udhaar Recorded' && ord.eatsCommissionAmount > 0))
     ) {
       const debt = roundMoney(ord.udhaarAddedAmount ?? ord.eatsCommissionAmount);
       if (debt > 0) {
@@ -1508,11 +1301,16 @@ function safeReadFinance(): ServiceFinanceState {
                 escrowCollectionNote: base.escrowCollectionNote,
               }
             : {}),
-          flowSteps: unifiedFlowMigration
-            ? [...UNIFIED_LIVE_TRACKING_STEPS]
-            : Array.isArray(storedRule.flowSteps) && storedRule.flowSteps.length === 6
-              ? storedRule.flowSteps
-              : [...UNIFIED_LIVE_TRACKING_STEPS],
+          flowSteps:
+            id === 'spa'
+              ? [...SPA_LIVE_TRACKING_STEPS]
+              : id === 'homeservices'
+                ? [...HOME_SERVICE_LIVE_TRACKING_STEPS]
+                : unifiedFlowMigration
+                  ? [...UNIFIED_LIVE_TRACKING_STEPS]
+                  : Array.isArray(storedRule.flowSteps) && storedRule.flowSteps.length === 6
+                    ? storedRule.flowSteps
+                    : [...UNIFIED_LIVE_TRACKING_STEPS],
           platformCommissionPct: pct,
           partnerSharePct: roundMoney(100 - pct),
           vatPct: storedVatPct,
@@ -1530,9 +1328,16 @@ function safeReadFinance(): ServiceFinanceState {
     const needV6OrderStepMigration = (parsed.schemaVersion ?? 1) < 6;
     const existingOrders =
       Array.isArray(parsed.orders) && parsed.orders.length > 0
-        ? parsed.orders.map((ord) => {
-            const isSpaDemo =
-              ord.serviceId === 'spa' && (ord.id === 'SPA-8825' || ord.id === 'SPA-8790');
+        ? parsed.orders
+            .filter((ord) => {
+              const pid = String(ord.partnerId || '').trim().toLowerCase();
+              const provId = String(ord.providerId || '').trim().toLowerCase();
+              return pid !== 'ahmed123456789' && provId !== 'ahmed123456789';
+            })
+            .map((ord) => {
+            const ordSvc = ord.rawServiceId || ord.serviceId;
+            const ordIsSpa = isSpaServiceId(ordSvc);
+            const isSpaDemo = ord.id === 'SPA-8790' || ord.id === 'SPA-8820';
             const isAlreadyCompleted =
               ord.bookingStatus === 'completed' ||
               ord.payoutStatus === 'Paid to Bank' ||
@@ -1546,7 +1351,7 @@ function safeReadFinance(): ServiceFinanceState {
                   (ord.serviceId !== 'drive' &&
                     ord.serviceId !== 'marketplace' &&
                     ord.flowStageIndex >= 3)));
-            const normalizedStageIdx =
+            let normalizedStageIdx =
               ord.bookingStatus === 'cancelled'
                 ? ord.flowStageIndex
                 : isAlreadyCompleted
@@ -1554,10 +1359,21 @@ function safeReadFinance(): ServiceFinanceState {
                   : needV6OrderStepMigration && ord.flowStageIndex >= 2
                     ? Math.min(4, Math.max(2, ord.flowStageIndex))
                     : Math.min(5, Math.max(0, ord.flowStageIndex ?? 0));
+            if (
+              ordIsSpa &&
+              !isAlreadyCompleted &&
+              ord.bookingStatus !== 'cancelled' &&
+              ord.serviceStartedAtIso &&
+              normalizedStageIdx < 4
+            ) {
+              if (/in\s*session|service\s*started/i.test(String(ord.flowStageLabel || ''))) {
+                normalizedStageIdx = 4;
+              }
+            }
             const normalizedStageLabel =
               ord.bookingStatus === 'cancelled'
                 ? 'Cancelled'
-                : UNIFIED_LIVE_TRACKING_STEPS[normalizedStageIdx] || ord.flowStageLabel;
+                : getLiveTrackingStepLabel(ordSvc, normalizedStageIdx, ord.flowStageLabel);
             const inferredCollectedType: CollectedPaymentType =
               ord.collectedPaymentType ||
               (isCashPaymentMethod(ord.paymentMethod)
@@ -1585,6 +1401,9 @@ function safeReadFinance(): ServiceFinanceState {
               ...ord,
               flowStageIndex: normalizedStageIdx,
               flowStageLabel: normalizedStageLabel,
+              ...(ordIsSpa && normalizedStageIdx < 4 && !isAlreadyCompleted
+                ? { serviceStartedAtIso: undefined }
+                : {}),
               collectedPaymentType: inferredCollectedType,
               paymentClearStatus: inferredClearStatus,
               createdAtIso: parseOrderIso(ord),
@@ -2201,6 +2020,8 @@ export function checkCountryPartnerAvailability(params: {
   plateNumber?: string;
   countryCode: string;
   orderCountry: string;
+  nearestPartnerKm?: number;
+  maxRadiusKm: number;
   message: string;
 } {
   const session = typeof window !== 'undefined' ? getAuthSession() : null;
@@ -2227,6 +2048,8 @@ export function checkCountryPartnerAvailability(params: {
       partnerName: '',
       countryCode: orderCountryIso,
       orderCountry: getCountryDisplayName(orderCountryIso),
+      nearestPartnerKm: Math.round(params.distanceKm * 10) / 10,
+      maxRadiusKm,
       message: `Distance (${params.distanceKm.toFixed(1)} KM) exceeds Admin's ${maxRadiusKm} KM limit for this service.`,
     };
   }
@@ -2253,8 +2076,71 @@ export function checkCountryPartnerAvailability(params: {
     plateNumber: res.plateNumber,
     countryCode: res.countryCode || orderCountryIso,
     orderCountry: res.orderCountry || getCountryDisplayName(orderCountryIso),
+    nearestPartnerKm: res.nearestPartnerKm ?? res.distanceKm,
+    maxRadiusKm: res.maxRadiusKm ?? maxRadiusKm,
     message: res.matched ? '' : res.error || getNoPartnerAvailableMessage(orderCountryIso),
   };
+}
+
+export async function ensureCountryPartnerAvailabilityWithServer(params: {
+  serviceId: string;
+  countryCode?: string | null;
+  orderCountry?: string | null;
+  city?: string | null;
+  address?: string | null;
+  lat?: number;
+  lng?: number;
+  customerLat?: number;
+  customerLng?: number;
+  distanceKm?: number;
+  preferredPartnerId?: string | null;
+  preferredPartnerName?: string | null;
+  specialtyHint?: string;
+  vehicleType?: string;
+}): Promise<ReturnType<typeof checkCountryPartnerAvailability>> {
+  const localCheck = checkCountryPartnerAvailability(params);
+  if (localCheck.matched) return localCheck;
+  if (
+    typeof params.distanceKm === 'number' &&
+    Number.isFinite(params.distanceKm) &&
+    params.distanceKm > localCheck.maxRadiusKm
+  ) {
+    return localCheck;
+  }
+
+  const orderCountryIso = localCheck.countryCode || 'AE';
+  const serverRes = await checkServerPartnerAvailability({
+    serviceId: params.serviceId,
+    countryCode: orderCountryIso,
+    city: params.city || extractCityFromText(params.address, orderCountryIso) || undefined,
+    address: params.address || undefined,
+    lat: params.lat ?? params.customerLat,
+    lng: params.lng ?? params.customerLng,
+    vehicleType: params.vehicleType,
+    specialtyHint: params.specialtyHint,
+    preferredPartnerId: params.preferredPartnerId || undefined,
+  });
+
+  if (serverRes.available && serverRes.partner?.id) {
+    await hydratePartnerRegistrationsFromServer({ summary: true });
+    return {
+      available: true,
+      matched: true,
+      partnerId: serverRes.partner.id,
+      partnerName: serverRes.partner.name || 'Service Partner',
+      vehicleType: serverRes.partner.vehicleType,
+      plateNumber: serverRes.partner.plateNumber,
+      countryCode: orderCountryIso,
+      orderCountry: getCountryDisplayName(orderCountryIso),
+      maxRadiusKm: localCheck.maxRadiusKm,
+      message: '',
+    };
+  }
+
+  await hydratePartnerRegistrationsFromServer({ summary: true });
+  const refreshedLocal = checkCountryPartnerAvailability(params);
+  if (refreshedLocal.matched) return refreshedLocal;
+  return localCheck;
 }
 
 export function recordServiceOrderToFinanceLedger(params: {
@@ -2270,6 +2156,8 @@ export function recordServiceOrderToFinanceLedger(params: {
   itemPhotos?: ServiceOrderItemPhoto[];
   partnerId?: string;
   partnerName?: string;
+  providerId?: string;
+  providerName?: string;
   sellerCustomerId?: string;
   category?: string;
   vehicleType?: string;
@@ -2283,6 +2171,7 @@ export function recordServiceOrderToFinanceLedger(params: {
   orderCity?: string;
   customerLat?: number;
   customerLng?: number;
+  hasExplicitLocation?: boolean;
   date?: string;
   time?: string;
   therapistName?: string;
@@ -2345,7 +2234,7 @@ export function recordServiceOrderToFinanceLedger(params: {
 
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const acceptWindowSec = params.acceptWindowSeconds ?? 30;
+  const acceptWindowSec = Math.max(60, params.acceptWindowSeconds ?? 60);
   const acceptDeadlineIso = new Date(nowMs + acceptWindowSec * 1000).toISOString();
   const resolvedOtp =
     params.deliveryOtp ||
@@ -2356,12 +2245,18 @@ export function recordServiceOrderToFinanceLedger(params: {
   const isPlaceholderPartnerId = (pid?: string): boolean => {
     const clean = (pid || '').trim();
     if (!clean) return true;
+    const lower = clean.toLowerCase();
+    if (lower === 'ahmed123456789' || lower === 'open-dispatch') return true;
+    if (/\s/.test(clean) || clean.includes('@') || /^\+?\d[\d\s\-()]{5,}$/.test(clean)) {
+      return true;
+    }
     return (
-      clean.startsWith('partner-') ||
-      clean.startsWith('prov-') ||
-      clean.startsWith('SP-') ||
-      clean.startsWith('u_drv_') ||
-      clean === 'taxi-captain-1'
+      lower.startsWith('partner-') ||
+      lower.startsWith('prov-') ||
+      lower.startsWith('no-partner-') ||
+      lower.startsWith('sp-') ||
+      lower.startsWith('u_drv_') ||
+      lower === 'taxi-captain-1'
     );
   };
 
@@ -2370,13 +2265,14 @@ export function recordServiceOrderToFinanceLedger(params: {
     params.vehicleType ||
     (typeof params.meta?.vehicleType === 'string' ? params.meta.vehicleType : undefined);
 
+  const preferredPidInput = params.providerId || params.partnerId;
   const resolvedPartner = resolveAssignedPartner({
     serviceId: params.rawServiceId || params.serviceId,
     preferredPartnerId:
-      isPlaceholderPartnerId(params.partnerId) || isPlaceholderPreferredPartnerId(params.partnerId)
+      isPlaceholderPartnerId(preferredPidInput) || isPlaceholderPreferredPartnerId(preferredPidInput)
         ? undefined
-        : params.partnerId,
-    preferredPartnerName: params.partnerName,
+        : preferredPidInput,
+    preferredPartnerName: params.providerName || params.partnerName,
     countryCode: orderCountryIso,
     orderCountry: orderCountryName,
     city: resolvedOrderCity,
@@ -2388,17 +2284,17 @@ export function recordServiceOrderToFinanceLedger(params: {
   });
 
   const finalPartnerId = hasExplicitSeller
-    ? params.partnerId?.trim() || params.sellerCustomerId?.trim() || resolvedPartner.partnerId
+    ? preferredPidInput?.trim() || params.sellerCustomerId?.trim() || resolvedPartner.partnerId
     : resolvedPartner.matched
       ? resolvedPartner.partnerId
-      : params.partnerId && !isPlaceholderPartnerId(params.partnerId)
-        ? params.partnerId
-        : `no-partner-${orderCountryIso.toLowerCase()}`;
+      : preferredPidInput && !isPlaceholderPartnerId(preferredPidInput)
+        ? preferredPidInput.trim()
+        : '';
   const finalPartnerName = hasExplicitSeller
-    ? params.partnerName?.trim() || resolvedPartner.partnerName || 'Customer Seller'
+    ? params.providerName?.trim() || params.partnerName?.trim() || resolvedPartner.partnerName || 'Customer Seller'
     : resolvedPartner.matched
       ? resolvedPartner.partnerName
-      : params.partnerName || `${rule.partnerRoleLabel} (${orderCountryName})`;
+      : params.providerName || params.partnerName || `${rule.partnerRoleLabel} (${orderCountryName})`;
 
   const normalizedItemPhotos: ServiceOrderItemPhoto[] = Array.isArray(params.itemPhotos)
     ? params.itemPhotos
@@ -2489,6 +2385,13 @@ export function recordServiceOrderToFinanceLedger(params: {
   const finalScheduledDate = params.date || spaMetaInfo?.dateLabel;
   const finalScheduledTime = params.time || spaMetaInfo?.timeSlot;
 
+  const activeAuthSess = typeof window !== 'undefined' ? getAuthSession() : null;
+  const resolvedCustomerPhone =
+    (params.customerPhone && params.customerPhone.trim()) ||
+    activeAuthSess?.customer?.mobile ||
+    auth.currentUser?.phoneNumber ||
+    '+971 50 482 9104';
+
   const record: ServiceFinanceOrderRecord = {
     id:
       params.id ||
@@ -2496,7 +2399,7 @@ export function recordServiceOrderToFinanceLedger(params: {
     serviceId: params.serviceId,
     ...(params.rawServiceId ? { rawServiceId: params.rawServiceId } : {}),
     customerName: params.customerName || 'Customer',
-    customerPhone: params.customerPhone || '+971 50 482 9104',
+    customerPhone: resolvedCustomerPhone,
     customerAddress: params.customerAddress || 'Downtown Boulevard, Tower B, Apt 402',
     ...(finalCustomerPhoto ? { customerPhoto: finalCustomerPhoto } : {}),
     ...(resolvedOrderPhoto ? { orderPhoto: resolvedOrderPhoto } : {}),
@@ -2511,6 +2414,13 @@ export function recordServiceOrderToFinanceLedger(params: {
     acceptDeadlineIso,
     partnerId: finalPartnerId,
     partnerName: finalPartnerName,
+    ...(finalPartnerId && !isPlaceholderPartnerId(finalPartnerId)
+      ? {
+          providerId: finalPartnerId,
+          providerName: finalPartnerName,
+          partnerAliases: Array.from(buildPartnerIdAliasSet(finalPartnerId)),
+        }
+      : {}),
     ...(params.sellerCustomerId ? { sellerCustomerId: params.sellerCustomerId } : {}),
     ...(params.category ? { category: params.category } : {}),
     summary: params.summary,
@@ -2531,7 +2441,7 @@ export function recordServiceOrderToFinanceLedger(params: {
     eatsCommissionAmount: split.eatsCommissionAmount,
     partnerEarningAmount: split.partnerEarningAmount,
     flowStageIndex: 0,
-    flowStageLabel: UNIFIED_LIVE_TRACKING_STEPS[0],
+    flowStageLabel: getLiveTrackingStepLabel(params.rawServiceId || params.serviceId, 0),
     bookingStatus: 'pending',
     deliveryOtp: resolvedOtp,
     otpVerified: false,
@@ -2558,6 +2468,16 @@ export function recordServiceOrderToFinanceLedger(params: {
           const fc = resolveCityCoordinates(orderCountryIso, resolvedOrderCity || params.customerAddress);
           return fc ? { customerLng: fc.lng } : {};
         })()),
+    hasExplicitLocation:
+      typeof params.hasExplicitLocation === 'boolean'
+        ? params.hasExplicitLocation
+        : Boolean(
+            (typeof params.customerLat === 'number' &&
+              Number.isFinite(params.customerLat) &&
+              typeof params.customerLng === 'number' &&
+              Number.isFinite(params.customerLng)) ||
+              resolvedOrderCity
+          ),
     lastDispatchedAtIso: nowIso,
     rejectedPartnerIds: [],
     ...(params.fulfillmentType ? { fulfillmentType: params.fulfillmentType } : {}),
@@ -2579,12 +2499,19 @@ export function recordServiceOrderToFinanceLedger(params: {
       record.partnerId,
       record.partnerName
     );
+    const shouldCountCommission = isOrderPaymentReceived(record);
     accounts[acct.partnerKey] = {
       ...acct,
       partnerName: record.partnerName || acct.partnerName,
-      totalCommissionEarnedByEats: roundMoney(
-        acct.totalCommissionEarnedByEats + record.eatsCommissionAmount
-      ),
+      totalCommissionEarnedByEats: shouldCountCommission
+        ? roundMoney(acct.totalCommissionEarnedByEats + record.eatsCommissionAmount)
+        : acct.totalCommissionEarnedByEats,
+      totalPartnerNetEarned: shouldCountCommission
+        ? roundMoney(
+            acct.totalPartnerNetEarned +
+              Math.max(0, record.amount - record.eatsCommissionAmount)
+          )
+        : acct.totalPartnerNetEarned,
       updatedAtIso: nowIso,
     };
     return {
@@ -2738,27 +2665,39 @@ function settleCompletedOrderWithUdhaar(
 
   const isCash = options?.forceCashPayment || isCashPaymentMethod(order.paymentMethod);
 
-  // 1) CASH / COD COLLECTION -> Add EATS Commission to Worker/Driver/Partner Udhaar (-commission)
+  // 1) CASH / COD COLLECTION -> Partner receives FULL amount first, then commission is owed as Company Share Pending (Udhaar)
   if (isCash) {
-    const alreadyDebited = (order.udhaarAddedAmount ?? 0) > 0;
-    if (!alreadyDebited && order.eatsCommissionAmount > 0) {
-      acct.udhaarBalance = roundMoney(acct.udhaarBalance + order.eatsCommissionAmount);
-      acct.totalUdhaarIncurred = roundMoney(acct.totalUdhaarIncurred + order.eatsCommissionAmount);
-      acct.isBlocked = acct.udhaarBalance > UDHAAR_BLOCK_THRESHOLD;
+    const alreadyDebited =
+      (order.udhaarAddedAmount ?? 0) > 0 ||
+      order.payoutStatus === 'Cash Udhaar Recorded' ||
+      acct.entries.some((e) => e.orderId === order.id && e.type === 'cash_commission_debit');
+    if (!alreadyDebited) {
+      acct.totalCommissionEarnedByEats = roundMoney(
+        (acct.totalCommissionEarnedByEats || 0) + (order.eatsCommissionAmount || 0)
+      );
+      acct.totalPartnerNetEarned = roundMoney(
+        (acct.totalPartnerNetEarned || 0) +
+          Math.max(0, (order.amount || 0) - (order.eatsCommissionAmount || 0))
+      );
+      if (order.eatsCommissionAmount > 0 && !order.companyCommissionPaid) {
+        acct.udhaarBalance = roundMoney(acct.udhaarBalance + order.eatsCommissionAmount);
+        acct.totalUdhaarIncurred = roundMoney(acct.totalUdhaarIncurred + order.eatsCommissionAmount);
+        acct.isBlocked = acct.udhaarBalance > UDHAAR_BLOCK_THRESHOLD;
+        acct.entries = [
+          {
+            id: `UDH-${order.id}-${Date.now()}`,
+            type: 'cash_commission_debit',
+            orderId: order.id,
+            amount: order.eatsCommissionAmount,
+            paymentMethod: order.paymentMethod,
+            note: `Cash received #${order.id}: Total +${order.amount.toFixed(2)} · Commission -${order.eatsCommissionAmount.toFixed(2)} · Net ${order.partnerEarningAmount.toFixed(2)}`,
+            createdAt: formatDisplayTimestamp(nowIso),
+            createdAtIso: nowIso,
+          },
+          ...acct.entries,
+        ];
+      }
       acct.updatedAtIso = nowIso;
-      acct.entries = [
-        {
-          id: `UDH-${order.id}-${Date.now()}`,
-          type: 'cash_commission_debit',
-          orderId: order.id,
-          amount: order.eatsCommissionAmount,
-          paymentMethod: order.paymentMethod,
-          note: `Cash job dues recorded for #${order.id}`,
-          createdAt: formatDisplayTimestamp(nowIso),
-          createdAtIso: nowIso,
-        },
-        ...acct.entries,
-      ];
       nextAccounts[acct.partnerKey] = acct;
     }
 
@@ -2847,7 +2786,13 @@ function settleCompletedOrderWithUdhaar(
     } else {
       netPartnerShare = order.partnerEarningAmount;
     }
-    acct.totalPartnerNetEarned = roundMoney(acct.totalPartnerNetEarned + netPartnerShare);
+    acct.totalCommissionEarnedByEats = roundMoney(
+      (acct.totalCommissionEarnedByEats || 0) + (order.eatsCommissionAmount || 0)
+    );
+    acct.totalPartnerNetEarned = roundMoney(
+      (acct.totalPartnerNetEarned || 0) +
+        Math.max(0, (order.amount || 0) - (order.eatsCommissionAmount || 0))
+    );
     nextAccounts[acct.partnerKey] = acct;
   }
 
@@ -2924,6 +2869,20 @@ export function getCustomerBookingStatusInfo(
       cancelledBy: order.cancelledBy,
       cancelReason: order.cancelReason,
       cancelledAt: order.cancelledAt,
+    };
+  }
+
+  if (order.bookingStatus === 'expired' || rawLabel === 'expired') {
+    return {
+      status: 'expired',
+      label: 'Expired',
+      shortLabel: 'Expired',
+      subLabel: 'Order window expired before confirmation',
+      tone: 'slate',
+      isAccepted: false,
+      isCancelled: false,
+      isPending: false,
+      isCompleted: false,
     };
   }
 
@@ -3264,6 +3223,7 @@ export function acceptFinanceOrder(
   }
 ): ServiceFinanceState & { ok: boolean; error?: string } {
   silencePartnerOrderRing(orderId);
+  markOrderAcceptedLocally(orderId);
   const prevState = safeReadFinance();
   const target = prevState.orders.find((o) => o.id === orderId);
   const nowIso = new Date().toISOString();
@@ -3305,7 +3265,37 @@ export function acceptFinanceOrder(
   }
 
   if (target.bookingStatus === 'cancelled' || target.payoutStatus === 'Refunded') {
-    return { ...prevState, ok: false, error: 'Cancelled order cannot be accepted.' };
+    return { ...prevState, ok: false, error: 'Cancelled order cannot be confirmed.' };
+  }
+
+  if (target.bookingStatus === 'expired' || isPendingOrderExpired(target)) {
+    updateServiceFinanceState((prev) => ({
+      ...prev,
+      orders: prev.orders.map((o) =>
+        o.id === orderId && o.bookingStatus === 'pending'
+          ? { ...o, bookingStatus: 'expired' as BookingDecisionStatus, flowStageLabel: 'Expired' }
+          : o
+      ),
+    }));
+    return { ...safeReadFinance(), ok: false, error: `Order #${orderId} has expired and was removed from the queue.` };
+  }
+
+  if (
+    target.bookingStatus === 'accepted' ||
+    target.bookingStatus === 'in_progress' ||
+    target.bookingStatus === 'completed' ||
+    target.flowStageIndex > 0
+  ) {
+    const ownedByMe =
+      (primaryPidOverride && target.partnerId === primaryPidOverride) ||
+      pidAliases.some((a) => a && (target.partnerId === a || target.providerId === a));
+    if (!ownedByMe) {
+      return {
+        ...prevState,
+        ok: false,
+        error: `Order #${orderId} has already been accepted.`,
+      };
+    }
   }
 
   const nextState = updateServiceFinanceState((prev) => {
@@ -3321,7 +3311,7 @@ export function acceptFinanceOrder(
         targetIdx >= maxIdx ? 'completed' : targetIdx >= 2 ? 'in_progress' : 'accepted';
       return {
         ...ord,
-        ...(primaryPidOverride?.trim() ? { partnerId: primaryPidOverride.trim() } : {}),
+        ...(primaryPidOverride?.trim() ? { partnerId: primaryPidOverride.trim(), providerId: primaryPidOverride.trim() } : {}),
         partnerName: partnerNameOverride?.trim() || ord.partnerName,
         ...(partnerMeta?.vehicleType ? { vehicleType: partnerMeta.vehicleType } : {}),
         ...(partnerMeta?.vehicleLabel ? { vehicleLabel: partnerMeta.vehicleLabel } : {}),
@@ -3342,6 +3332,9 @@ export function acceptFinanceOrder(
   if (updatedOrd) {
     updatedOrd = dispatchFinanceOrderToDeliveryBoy(updatedOrd);
     patchServiceOrderOnServer(updatedOrd);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(BOOKINGS_SYNCED_EVENT));
+    }
     ensureOrderGroupChatRoom({
       orderId: updatedOrd.id,
       serviceId: updatedOrd.serviceId,
@@ -3363,6 +3356,208 @@ export function acceptFinanceOrder(
     partnerName: updatedOrd?.partnerName || partnerNameOverride,
   });
   return { ...safeReadFinance(), ok: true };
+}
+
+const inFlightAcceptTxMap = new Map<
+  string,
+  Promise<ServiceFinanceState & { ok: boolean; error?: string }>
+>();
+
+export async function acceptFinanceOrderTransaction(params: {
+  orderId: string;
+  partnerName?: string;
+  partnerId?: string | string[];
+  partnerMeta?: {
+    vehicleType?: string;
+    vehicleLabel?: string;
+    plateNumber?: string;
+    serviceId?: string;
+  };
+}): Promise<ServiceFinanceState & { ok: boolean; error?: string }> {
+  const cleanOrderId = String(params.orderId || '').trim();
+  if (!cleanOrderId) {
+    return { ...safeReadFinance(), ok: false, error: 'Missing order ID.' };
+  }
+  const existingTx = inFlightAcceptTxMap.get(cleanOrderId);
+  if (existingTx) {
+    return existingTx;
+  }
+
+  const runTx = (async (): Promise<ServiceFinanceState & { ok: boolean; error?: string }> => {
+    silencePartnerOrderRing(cleanOrderId);
+    const prevState = safeReadFinance();
+    const target = prevState.orders.find((o) => o.id === cleanOrderId);
+    const pidArray = Array.isArray(params.partnerId)
+      ? params.partnerId
+      : [params.partnerId || '', auth.currentUser?.uid || ''].filter(Boolean);
+    const primaryPid = pidArray.find((id) => Boolean(String(id || '').trim())) || auth.currentUser?.uid || '';
+    const resolvedSvc = normalizePartnerServiceKey(
+      target?.rawServiceId || target?.serviceId || params.partnerMeta?.serviceId || ''
+    );
+
+    if (isSingleOrderRideServiceKey(resolvedSvc)) {
+      const candidateName = (params.partnerName || target?.partnerName || '').trim();
+      const blockingOrder = findActiveIncompleteRideOrder(
+        prevState.orders,
+        resolvedSvc,
+        pidArray,
+        candidateName,
+        cleanOrderId
+      );
+      if (blockingOrder) {
+        return {
+          ...prevState,
+          ok: false,
+          error: `${SINGLE_ACTIVE_ORDER_LOCK_ERROR} (Active #${blockingOrder.id})`,
+        };
+      }
+    }
+
+    if (target && (target.bookingStatus === 'cancelled' || target.payoutStatus === 'Refunded')) {
+      return { ...prevState, ok: false, error: 'Cancelled order cannot be confirmed.' };
+    }
+
+    if (target && (target.bookingStatus === 'expired' || isPendingOrderExpired(target))) {
+      updateServiceFinanceState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) =>
+          o.id === cleanOrderId && o.bookingStatus === 'pending'
+            ? { ...o, bookingStatus: 'expired' as BookingDecisionStatus, flowStageLabel: 'Expired' }
+            : o
+        ),
+      }));
+      return {
+        ...safeReadFinance(),
+        ok: false,
+        error: `Order #${cleanOrderId} has expired and was removed from the queue.`,
+      };
+    }
+
+    const txRes = await acceptOrderWithFirestoreTransaction({
+      orderId: cleanOrderId,
+      partnerId: primaryPid || undefined,
+      partnerName: params.partnerName || target?.partnerName,
+      flowStageIndex: Math.max(1, target?.flowStageIndex || 1),
+      flowStageLabel: getLiveTrackingStepLabel(resolvedSvc, 1, 'Partner Assigned'),
+    });
+
+    if (!txRes.ok && txRes.isConflict) {
+      markOrderAcceptedLocally(cleanOrderId);
+      const conflictErr = (txRes.error || '').toLowerCase();
+      const isExpiredConflict = conflictErr.includes('expired');
+      const isCancelledConflict = conflictErr.includes('cancelled');
+      updateServiceFinanceState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) =>
+          o.id === cleanOrderId
+            ? {
+                ...o,
+                bookingStatus: isExpiredConflict
+                  ? ('expired' as BookingDecisionStatus)
+                  : isCancelledConflict
+                    ? 'cancelled'
+                    : 'accepted',
+                flowStageIndex: isExpiredConflict || isCancelledConflict ? o.flowStageIndex : Math.max(1, o.flowStageIndex || 1),
+                flowStageLabel: isExpiredConflict ? 'Expired' : isCancelledConflict ? 'Cancelled' : 'Claimed',
+                partnerId: isExpiredConflict || isCancelledConflict ? o.partnerId : o.partnerId || '__claimed__',
+              }
+            : o
+        ),
+      }));
+      return {
+        ...safeReadFinance(),
+        ok: false,
+        error: txRes.error || `Order #${cleanOrderId} is no longer available.`,
+      };
+    }
+
+    // Verify & commit confirmation atomically on the server (handles cross-device & Firestore fallback cleanly)
+    if (typeof window !== 'undefined') {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 4500);
+      try {
+        const res = await fetch(`/api/service-orders/${encodeURIComponent(cleanOrderId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            action: 'partner_accept',
+            partnerId: primaryPid,
+            partnerAliases: pidArray,
+            order: {
+              ...(target || { id: cleanOrderId, serviceId: resolvedSvc || 'spa' }),
+              id: cleanOrderId,
+              ...(primaryPid ? { partnerId: primaryPid, providerId: primaryPid } : {}),
+              ...(params.partnerName?.trim() ? { partnerName: params.partnerName.trim() } : {}),
+              ...(params.partnerMeta?.vehicleType ? { vehicleType: params.partnerMeta.vehicleType } : {}),
+              ...(params.partnerMeta?.vehicleLabel ? { vehicleLabel: params.partnerMeta.vehicleLabel } : {}),
+              ...(params.partnerMeta?.plateNumber ? { plateNumber: params.partnerMeta.plateNumber } : {}),
+              bookingStatus: 'accepted',
+              flowStageIndex: Math.max(1, target?.flowStageIndex || 1),
+              flowStageLabel:
+                target && target.flowStageIndex > 0 && target.flowStageLabel
+                  ? target.flowStageLabel
+                  : getLiveTrackingStepLabel(resolvedSvc, 1, 'Partner Assigned'),
+              acceptedAt: target?.acceptedAt || new Date().toISOString(),
+            },
+          }),
+        });
+        if (res.status === 409) {
+          const errData = (await res.json().catch(() => null)) as {
+            code?: string;
+            error?: string;
+            order?: ServiceFinanceOrderRecord;
+          } | null;
+          if (errData?.order) {
+            const srvOrd = errData.order;
+            updateServiceFinanceState((prev) => ({
+              ...prev,
+              orders: prev.orders.map((o) => (o.id === cleanOrderId ? { ...o, ...srvOrd } : o)),
+            }));
+          } else if (errData?.code === 'ORDER_EXPIRED_OR_CANCELLED') {
+            updateServiceFinanceState((prev) => ({
+              ...prev,
+              orders: prev.orders.map((o) =>
+                o.id === cleanOrderId
+                  ? { ...o, bookingStatus: 'expired' as BookingDecisionStatus, flowStageLabel: 'Expired' }
+                  : o
+              ),
+            }));
+          }
+          return {
+            ...safeReadFinance(),
+            ok: false,
+            error: errData?.error || `Order #${cleanOrderId} could not be confirmed.`,
+          };
+        }
+      } catch {
+        // Offline / server temporarily unreachable: proceed if Firestore succeeded or local pending state allows
+        if (!txRes.ok && !txRes.isTransientOrPermissionError && !txRes.skippedNotFound) {
+          return {
+            ...safeReadFinance(),
+            ok: false,
+            error: txRes.error || `Order #${cleanOrderId} could not be confirmed.`,
+          };
+        }
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }
+
+    return acceptFinanceOrder(
+      cleanOrderId,
+      params.partnerName,
+      pidArray.length > 0 ? pidArray : primaryPid,
+      params.partnerMeta
+    );
+  })();
+
+  inFlightAcceptTxMap.set(cleanOrderId, runTx);
+  try {
+    return await runTx;
+  } finally {
+    inFlightAcceptTxMap.delete(cleanOrderId);
+  }
 }
 
 function mirrorBookingReassignmentToStores(
@@ -3444,10 +3639,13 @@ export async function declineAndReassignServiceOrder(
 
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const freshDeadlineIso = new Date(nowMs + 30_000).toISOString();
+    const freshDeadlineIso = new Date(nowMs + 60_000).toISOString();
 
     let localUpdatedOrder: ServiceFinanceOrderRecord | undefined;
     let combinedRejected = Array.from(rejectIdsToAdd);
+
+    // Immediately persist Pass in localStorage so alert & Live Grab Queue never re-show this order
+    markOrderPassedLocally(cleanOrderId, combinedRejected);
 
     updateServiceFinanceState((prev) => ({
       ...prev,
@@ -3474,6 +3672,8 @@ export async function declineAndReassignServiceOrder(
       }),
     }));
 
+    markOrderPassedLocally(cleanOrderId, combinedRejected);
+
     if (
       localUpdatedOrder &&
       (localUpdatedOrder.bookingStatus === 'accepted' ||
@@ -3483,6 +3683,12 @@ export async function declineAndReassignServiceOrder(
     ) {
       return { ok: true, reassigned: false, order: localUpdatedOrder };
     }
+
+    // Persist Pass permanently in Firestore `orders/{orderId}.passedBy` & `bookings/{bookingId}.passedBy`
+    await passOrderInFirestore({
+      orderId: cleanOrderId,
+      partnerAliases: combinedRejected,
+    });
 
     let serverResultOrder: ServiceFinanceOrderRecord | undefined;
     let serverReassigned = false;
@@ -3878,19 +4084,6 @@ export function advanceFinanceOrderFlow(
     : Math.min(maxIndex, target.flowStageIndex + 1);
   const isFinal = nextIndex === maxIndex;
 
-  if (
-    isFinal &&
-    target.deliveryOtp &&
-    options?.otpCode !== undefined &&
-    options.otpCode.trim() !== target.deliveryOtp
-  ) {
-    return {
-      ...prevState,
-      ok: false,
-      error: `Invalid 4-digit OTP. Enter Customer OTP (${target.deliveryOtp}) to complete & release payout.`,
-    };
-  }
-
   const targetSvc = normalizePartnerServiceKey(target.rawServiceId || target.serviceId);
   if (
     !options?.forceComplete &&
@@ -3925,10 +4118,12 @@ export function advanceFinanceOrderFlow(
       const computedNextIdx = options?.forceComplete
         ? maxIdx
         : Math.min(maxIdx, order.flowStageIndex + 1);
-      const computedLabel =
-        UNIFIED_LIVE_TRACKING_STEPS[computedNextIdx] ||
-        r.flowSteps[computedNextIdx] ||
-        order.flowStageLabel;
+      const computedLabel = getLiveTrackingStepLabel(
+        order.rawServiceId || order.serviceId,
+        computedNextIdx,
+        r.flowSteps[computedNextIdx] || order.flowStageLabel
+      );
+      const isSpaOrd = isSpaServiceId(order.rawServiceId || order.serviceId);
       const finalStep = computedNextIdx === maxIdx;
       const computedDecision: BookingDecisionStatus =
         computedNextIdx === 0
@@ -3956,6 +4151,11 @@ export function advanceFinanceOrderFlow(
         flowStageLabel: computedLabel,
         bookingStatus: computedDecision,
         acceptedAt: order.acceptedAt || (computedNextIdx >= 1 ? nowIso : undefined),
+        ...(isSpaOrd && computedNextIdx === 4
+          ? { serviceStartedAtIso: order.serviceStartedAtIso || nowIso }
+          : isSpaOrd && computedNextIdx < 4
+            ? { serviceStartedAtIso: undefined }
+            : {}),
         stageTimestamps: {
           ...(order.stageTimestamps || {}),
           [computedNextIdx]: nowIso,
@@ -4069,7 +4269,12 @@ export function setOrderLiveTrackingStage(
     }
   }
   const nowIso = new Date().toISOString();
-  const nextLabel = UNIFIED_LIVE_TRACKING_STEPS[clampedIdx] || 'Order Placed';
+  const nextLabel = getLiveTrackingStepLabel(
+    target.rawServiceId || target.serviceId,
+    clampedIdx,
+    'Order Placed'
+  );
+  const isSpaOrd = isSpaServiceId(target.rawServiceId || target.serviceId);
   const nextDecision: BookingDecisionStatus =
     clampedIdx === 0 ? 'pending' : clampedIdx === 1 ? 'accepted' : 'in_progress';
 
@@ -4084,6 +4289,11 @@ export function setOrderLiveTrackingStage(
             bookingStatus: nextDecision,
             partnerName: options?.partnerName?.trim() || ord.partnerName,
             acceptedAt: ord.acceptedAt || (clampedIdx >= 1 ? nowIso : undefined),
+            ...(isSpaOrd && clampedIdx === 4
+              ? { serviceStartedAtIso: ord.serviceStartedAtIso || nowIso }
+              : isSpaOrd && clampedIdx < 4
+                ? { serviceStartedAtIso: undefined }
+                : {}),
             stageTimestamps: {
               ...(ord.stageTimestamps || {}),
               [clampedIdx]: nowIso,
@@ -4135,18 +4345,6 @@ export function completeFinanceOrderWithPayment(params: {
   if (target.bookingStatus === 'cancelled' || target.payoutStatus === 'Refunded') {
     return { ...prevState, ok: false, error: 'Cancelled order cannot be completed.' };
   }
-  if (
-    target.deliveryOtp &&
-    params.otpCode !== undefined &&
-    params.otpCode.trim() !== target.deliveryOtp
-  ) {
-    return {
-      ...prevState,
-      ok: false,
-      error: `Invalid 4-digit OTP. Enter Customer OTP (${target.deliveryOtp}) to complete.`,
-    };
-  }
-
   const nowIso = new Date().toISOString();
   const nextPaymentMethod: PaymentMethodOption =
     params.collectedPaymentType === 'CASH'
@@ -4201,7 +4399,7 @@ export function completeFinanceOrderWithPayment(params: {
         udhaarAddedAmount: isCash ? order.udhaarAddedAmount : 0,
         payoutStatus: !isCash && order.payoutStatus === 'Cash Udhaar Recorded' ? 'Pending Escrow' : order.payoutStatus,
         flowStageIndex: 5,
-        flowStageLabel: UNIFIED_LIVE_TRACKING_STEPS[5],
+        flowStageLabel: getLiveTrackingStepLabel(order.rawServiceId || order.serviceId, 5),
         bookingStatus: 'completed',
         acceptedAt: order.acceptedAt || nowIso,
         deliveredAt: order.deliveredAt || nowIso.slice(0, 10),
@@ -4362,18 +4560,25 @@ export function startSpaTimedService(
     return { ...prevState, ok: false, error: 'Order is already closed.' };
   }
 
-  const nowIso = target.serviceStartedAtIso || new Date().toISOString();
+  const nowIso = new Date().toISOString();
   const nextState = updateServiceFinanceState((prev) => ({
     ...prev,
     orders: prev.orders.map((ord) =>
       ord.id === orderId
         ? {
             ...ord,
-            flowStageIndex: Math.max(2, ord.flowStageIndex),
-            flowStageLabel: 'In Session (Timer Running)',
+            flowStageIndex: 4,
+            flowStageLabel: SPA_LIVE_TRACKING_STEPS[4],
             bookingStatus: 'in_progress' as BookingDecisionStatus,
             acceptedAt: ord.acceptedAt || nowIso,
-            serviceStartedAtIso: ord.serviceStartedAtIso || nowIso,
+            serviceStartedAtIso:
+              ord.flowStageIndex >= 4 && ord.serviceStartedAtIso
+                ? ord.serviceStartedAtIso
+                : nowIso,
+            stageTimestamps: {
+              ...(ord.stageTimestamps || {}),
+              4: nowIso,
+            },
           }
         : ord
     ),
@@ -4472,9 +4677,10 @@ export function markSpaServiceTimeCompleted(orderId: string): void {
       ord.id === orderId
         ? {
             ...ord,
+            flowStageIndex: Math.max(4, ord.flowStageIndex),
+            flowStageLabel: SPA_LIVE_TRACKING_STEPS[4],
             serviceTimeCompletedAtIso: ord.serviceTimeCompletedAtIso || nowIso,
             serviceElapsedSeconds: baseMins * 60,
-            flowStageLabel: 'Service Time Completed',
           }
         : ord
     ),
@@ -4587,7 +4793,11 @@ export function completeSpaTimedService(
         serviceElapsedSeconds: computedElapsed,
         timerEarningAmount: timedPartnerShare,
         flowStageIndex: maxIdx,
-        flowStageLabel: UNIFIED_LIVE_TRACKING_STEPS[maxIdx] || r.flowSteps[maxIdx] || 'Delivered / Completed',
+        flowStageLabel: getLiveTrackingStepLabel(
+          order.rawServiceId || order.serviceId,
+          maxIdx,
+          'Completed'
+        ),
         bookingStatus: 'completed' as BookingDecisionStatus,
       };
       const settled = settleCompletedOrderWithUdhaar(updatedBase, r, accounts, {
@@ -4667,6 +4877,21 @@ export function mergeRemoteServiceOrderToFinanceLedger(
 
   const state = safeReadFinance();
   const existing = state.orders.find((o) => o.id === remoteOrder.id);
+
+  // Never regress an already accepted/in_progress/completed/cancelled order back to pending
+  if (
+    existing &&
+    (existing.bookingStatus === 'accepted' ||
+      existing.bookingStatus === 'in_progress' ||
+      existing.bookingStatus === 'completed' ||
+      existing.bookingStatus === 'cancelled' ||
+      existing.flowStageIndex > 0) &&
+    remoteOrder.bookingStatus === 'pending' &&
+    remoteOrder.flowStageIndex === 0
+  ) {
+    return;
+  }
+
   const changed =
     !existing ||
     existing.flowStageIndex !== remoteOrder.flowStageIndex ||
@@ -4683,6 +4908,11 @@ export function mergeRemoteServiceOrderToFinanceLedger(
     existing.partnerEarningAmount !== remoteOrder.partnerEarningAmount ||
     existing.partnerId !== remoteOrder.partnerId ||
     existing.partnerName !== remoteOrder.partnerName ||
+    existing.acceptedBy !== remoteOrder.acceptedBy ||
+    existing.acceptDeadlineIso !== remoteOrder.acceptDeadlineIso ||
+    existing.lastDispatchedAtIso !== remoteOrder.lastDispatchedAtIso ||
+    existing.customerLat !== remoteOrder.customerLat ||
+    existing.customerLng !== remoteOrder.customerLng ||
     existing.orderPhoto !== remoteOrder.orderPhoto ||
     existing.customerPhoto !== remoteOrder.customerPhoto ||
     existing.serviceStartedAtIso !== remoteOrder.serviceStartedAtIso ||
@@ -4694,12 +4924,26 @@ export function mergeRemoteServiceOrderToFinanceLedger(
     existing.ratedAtIso !== remoteOrder.ratedAtIso ||
     Boolean(existing.companyCommissionPaid) !== Boolean(remoteOrder.companyCommissionPaid) ||
     existing.companyCommissionPaidAt !== remoteOrder.companyCommissionPaidAt ||
+    (existing.rejectedPartnerIds?.length ?? 0) !== (remoteOrder.rejectedPartnerIds?.length ?? 0) ||
+    (existing.partnerAliases?.length ?? 0) !== (remoteOrder.partnerAliases?.length ?? 0) ||
     (existing.itemPhotos?.length ?? 0) !== (remoteOrder.itemPhotos?.length ?? 0);
 
   if (changed) {
     updateServiceFinanceState((prev) => {
       const accounts = { ...(prev.udhaarAccounts || {}) };
       const prevMatch = prev.orders.find((o) => o.id === remoteOrder.id);
+      if (
+        prevMatch &&
+        (prevMatch.bookingStatus === 'accepted' ||
+          prevMatch.bookingStatus === 'in_progress' ||
+          prevMatch.bookingStatus === 'completed' ||
+          prevMatch.bookingStatus === 'cancelled' ||
+          prevMatch.flowStageIndex > 0) &&
+        remoteOrder.bookingStatus === 'pending' &&
+        remoteOrder.flowStageIndex === 0
+      ) {
+        return prev;
+      }
       const localPaidEntry = prev.companyCommissionSettlements?.[remoteOrder.id];
       const mergedCommissionPaid =
         remoteOrder.companyCommissionPaid !== undefined
@@ -4713,8 +4957,82 @@ export function mergeRemoteServiceOrderToFinanceLedger(
         remoteOrder.companyCommissionPaidBy ||
         prevMatch?.companyCommissionPaidBy ||
         localPaidEntry?.paidBy;
+      const combinedRejected = Array.from(
+        new Set([
+          ...(Array.isArray(prevMatch?.rejectedPartnerIds) ? prevMatch.rejectedPartnerIds : []),
+          ...(Array.isArray(remoteOrder.rejectedPartnerIds) ? remoteOrder.rejectedPartnerIds : []),
+        ].filter(Boolean))
+      );
+      const combinedAliases = Array.from(
+        new Set([
+          ...(Array.isArray(prevMatch?.partnerAliases) ? prevMatch.partnerAliases : []),
+          ...(Array.isArray(remoteOrder.partnerAliases) ? remoteOrder.partnerAliases : []),
+        ].filter(Boolean))
+      );
+      const prevDeadlineMs = prevMatch?.acceptDeadlineIso ? Date.parse(prevMatch.acceptDeadlineIso) : NaN;
+      const remDeadlineMs = remoteOrder.acceptDeadlineIso ? Date.parse(remoteOrder.acceptDeadlineIso) : NaN;
+      const bestDeadlineIso =
+        Number.isFinite(remDeadlineMs) && (!Number.isFinite(prevDeadlineMs) || remDeadlineMs >= prevDeadlineMs)
+          ? remoteOrder.acceptDeadlineIso
+          : prevMatch?.acceptDeadlineIso || remoteOrder.acceptDeadlineIso;
+      const prevDispatchMs = prevMatch?.lastDispatchedAtIso ? Date.parse(prevMatch.lastDispatchedAtIso) : NaN;
+      const remDispatchMs = remoteOrder.lastDispatchedAtIso ? Date.parse(remoteOrder.lastDispatchedAtIso) : NaN;
+      const bestDispatchIso =
+        Number.isFinite(remDispatchMs) && (!Number.isFinite(prevDispatchMs) || remDispatchMs >= prevDispatchMs)
+          ? remoteOrder.lastDispatchedAtIso
+          : prevMatch?.lastDispatchedAtIso || remoteOrder.lastDispatchedAtIso;
       const mergedRemote: ServiceFinanceOrderRecord = {
+        ...prevMatch,
         ...remoteOrder,
+        ...(isSpaServiceId(remoteOrder.rawServiceId || remoteOrder.serviceId) &&
+        remoteOrder.bookingStatus !== 'cancelled' &&
+        remoteOrder.bookingStatus !== 'completed'
+          ? {
+              flowStageLabel: getLiveTrackingStepLabel(
+                remoteOrder.rawServiceId || remoteOrder.serviceId,
+                remoteOrder.flowStageIndex,
+                remoteOrder.flowStageLabel
+              ),
+              ...(remoteOrder.flowStageIndex < 4
+                ? { serviceStartedAtIso: undefined }
+                : {
+                    serviceStartedAtIso:
+                      remoteOrder.serviceStartedAtIso ||
+                      prevMatch?.serviceStartedAtIso ||
+                      nowIso,
+                  }),
+            }
+          : isSpaServiceId(remoteOrder.rawServiceId || remoteOrder.serviceId) &&
+              remoteOrder.bookingStatus === 'completed'
+            ? { flowStageLabel: SPA_LIVE_TRACKING_STEPS[5] }
+            : {}),
+        ...(bestDeadlineIso ? { acceptDeadlineIso: bestDeadlineIso } : {}),
+        ...(bestDispatchIso ? { lastDispatchedAtIso: bestDispatchIso } : {}),
+        ...(combinedRejected.length > 0 ? { rejectedPartnerIds: combinedRejected } : {}),
+        ...(combinedAliases.length > 0 ? { partnerAliases: combinedAliases } : {}),
+        ...(prevMatch?.therapistName && !remoteOrder.therapistName
+          ? { therapistName: prevMatch.therapistName }
+          : {}),
+        ...(prevMatch?.therapistPhoto && !remoteOrder.therapistPhoto
+          ? { therapistPhoto: prevMatch.therapistPhoto }
+          : {}),
+        ...(prevMatch?.orderPhoto && !remoteOrder.orderPhoto ? { orderPhoto: prevMatch.orderPhoto } : {}),
+        ...(prevMatch?.customerPhoto && !remoteOrder.customerPhoto
+          ? { customerPhoto: prevMatch.customerPhoto }
+          : {}),
+        ...(prevMatch?.itemPhotos?.length && !remoteOrder.itemPhotos?.length
+          ? { itemPhotos: prevMatch.itemPhotos }
+          : {}),
+        ...(prevMatch?.customerLat !== undefined && remoteOrder.customerLat === undefined
+          ? {
+              customerLat: prevMatch.customerLat,
+              customerLng: prevMatch.customerLng,
+              hasExplicitLocation: prevMatch.hasExplicitLocation,
+            }
+          : {}),
+        ...(remoteOrder.bookingStatus === 'pending' && prevMatch?.payoutStatus
+          ? { payoutStatus: prevMatch.payoutStatus }
+          : {}),
         ...(mergedCommissionPaid !== undefined
           ? { companyCommissionPaid: Boolean(mergedCommissionPaid) }
           : {}),
@@ -4735,12 +5053,47 @@ export function mergeRemoteServiceOrderToFinanceLedger(
           remoteOrder.partnerId,
           remoteOrder.partnerName
         );
+        const receivedNow = isOrderPaymentReceived(mergedRemote);
+        const remoteComm = roundMoney(mergedRemote.eatsCommissionAmount || 0);
+        const remoteNet = roundMoney(Math.max(0, (mergedRemote.amount || 0) - remoteComm));
+        const shouldDebitRemoteCash =
+          receivedNow &&
+          !mergedRemote.companyCommissionPaid &&
+          mergedRemote.payoutStatus === 'Cash Udhaar Recorded' &&
+          remoteComm > 0 &&
+          !acct.entries.some((e) => e.orderId === mergedRemote.id && e.type === 'cash_commission_debit');
+        const addedCashDebt = shouldDebitRemoteCash
+          ? roundMoney(mergedRemote.udhaarAddedAmount ?? remoteComm)
+          : 0;
+        const nextBal = roundMoney(acct.udhaarBalance + addedCashDebt);
         accounts[acct.partnerKey] = {
           ...acct,
           partnerName: remoteOrder.partnerName || acct.partnerName,
-          totalCommissionEarnedByEats: roundMoney(
-            acct.totalCommissionEarnedByEats + (remoteOrder.eatsCommissionAmount || 0)
-          ),
+          udhaarBalance: nextBal,
+          totalUdhaarIncurred: roundMoney(acct.totalUdhaarIncurred + addedCashDebt),
+          isBlocked: nextBal > UDHAAR_BLOCK_THRESHOLD,
+          totalCommissionEarnedByEats: receivedNow
+            ? roundMoney(acct.totalCommissionEarnedByEats + remoteComm)
+            : acct.totalCommissionEarnedByEats,
+          totalPartnerNetEarned: receivedNow
+            ? roundMoney(acct.totalPartnerNetEarned + remoteNet)
+            : acct.totalPartnerNetEarned,
+          entries:
+            addedCashDebt > 0
+              ? [
+                  {
+                    id: `UDH-SYNC-${mergedRemote.id}`,
+                    type: 'cash_commission_debit',
+                    orderId: mergedRemote.id,
+                    amount: addedCashDebt,
+                    paymentMethod: mergedRemote.paymentMethod,
+                    note: `Synced Cash #${mergedRemote.id}: Commission ${addedCashDebt.toFixed(2)}`,
+                    createdAt: mergedRemote.createdAt,
+                    createdAtIso: mergedRemote.createdAtIso || nowIso,
+                  },
+                  ...acct.entries,
+                ]
+              : acct.entries,
           updatedAtIso: nowIso,
         };
       }
@@ -4862,13 +5215,17 @@ export function mergeRemoteServiceOrderToFinanceLedger(
         );
       } else {
         const cur = list[existingIdx];
+        const cleanRemotePartnerName =
+          remoteOrder.partnerName && !/searching nearby/i.test(remoteOrder.partnerName)
+            ? remoteOrder.partnerName
+            : undefined;
         const mergedItem = {
-          ...cur,
           ...(metaBooking || {}),
+          ...cur,
           id: remoteOrder.id,
           status: mappedStatus,
           ...(remoteOrder.partnerId ? { partnerId: remoteOrder.partnerId } : {}),
-          ...(remoteOrder.partnerName ? { partnerName: remoteOrder.partnerName } : {}),
+          ...(cleanRemotePartnerName ? { partnerName: cleanRemotePartnerName } : {}),
           ...(remoteOrder.deliveryOtp ? { deliveryOtp: remoteOrder.deliveryOtp } : {}),
           ...(remoteOrder.orderPhoto && !cur.issuePhotoUrl ? { issuePhotoUrl: remoteOrder.orderPhoto } : {}),
           ...(remoteOrder.customerPhoto && !cur.customerPhoto ? { customerPhoto: remoteOrder.customerPhoto } : {}),
@@ -5089,8 +5446,16 @@ export function mergeRemoteServiceOrderToFinanceLedger(
   }
 }
 
-registerRemoteOrderMergeHandler((order, meta) => {
-  mergeRemoteServiceOrderToFinanceLedger(order, meta);
+registerRemoteFinanceHandlers({
+  mergeOrder: (order, meta) => {
+    mergeRemoteServiceOrderToFinanceLedger(order, meta);
+  },
+  mergeWithdrawal: (remote) => {
+    mergeRemoteWithdrawalIntoFinance(remote);
+  },
+  runBatched: (fn) => {
+    runBatchedFinanceSync(fn);
+  },
 });
 
 export function releaseHoldOrderToWorkerWallet(orderId: string): {
@@ -5800,7 +6165,66 @@ async function syncWithdrawalToServer(
   withdrawal: PartnerWithdrawalRequest,
   method: 'POST' | 'PATCH'
 ): Promise<void> {
-  if (typeof window === 'undefined' || typeof fetch === 'undefined') return;
+  if (typeof window === 'undefined') return;
+  const nowIso = new Date().toISOString();
+  if (method === 'POST') {
+    const authSess = getAuthSession();
+    const activePartner = Object.values(authSess.partnersByService || {})[0];
+    const resolvedMobile = (
+      withdrawal.partnerMobile ||
+      activePartner?.mobile ||
+      auth.currentUser?.phoneNumber ||
+      ''
+    ).trim();
+    const resolvedEmail = (
+      withdrawal.partnerEmail ||
+      activePartner?.email ||
+      auth.currentUser?.email ||
+      ''
+    ).trim();
+    const resolvedIdNumber = (withdrawal.partnerIdNumber || '').trim();
+    void saveOrderOrRequestToFirestore({
+      orderId: withdrawal.id,
+      userRole: 'partner',
+      orderType: 'withdrawal',
+      userName: withdrawal.partnerName || activePartner?.name || 'Partner',
+      userMobile: resolvedMobile,
+      userEmail: resolvedEmail || undefined,
+      ...(resolvedMobile ? { partnerMobile: resolvedMobile } : {}),
+      ...(resolvedEmail ? { partnerEmail: resolvedEmail } : {}),
+      ...(resolvedIdNumber ? { partnerIdNumber: resolvedIdNumber, idNumber: resolvedIdNumber } : {}),
+      amount: withdrawal.amount,
+      status: withdrawal.status,
+      time: withdrawal.createdAt || withdrawal.createdAtIso || nowIso,
+      serviceId: withdrawal.serviceId,
+      rawServiceId: withdrawal.rawServiceId || withdrawal.serviceId,
+      serviceName: `Partner Withdraw · ${withdrawal.providerName}`,
+      summary: `${withdrawal.destinationType} · ${withdrawal.providerName} (${withdrawal.accountDetail})`,
+      countryCode: withdrawal.countryCode || 'AE',
+      paymentMethod: withdrawal.destinationType,
+      partnerId: withdrawal.partnerId,
+      partnerUid: auth.currentUser?.uid || withdrawal.partnerId,
+      partnerName: withdrawal.partnerName,
+      withdrawScope: 'partner_payout',
+      destinationType: withdrawal.destinationType,
+      providerName: withdrawal.providerName,
+      accountDetail: withdrawal.accountDetail,
+      paidAmount: withdrawal.paidAmount ?? 0,
+      remainingAmount: withdrawal.remainingAmount ?? withdrawal.amount,
+      createdAtIso: withdrawal.createdAtIso || nowIso,
+      updatedAtIso: nowIso,
+    });
+  } else {
+    void updateOrderStatusInFirestore(withdrawal.id, {
+      status: withdrawal.status,
+      amount: withdrawal.amount,
+      paidAmount: withdrawal.paidAmount ?? 0,
+      remainingAmount: withdrawal.remainingAmount ?? 0,
+      updatedAtIso: nowIso,
+    });
+  }
+
+  if (typeof fetch === 'undefined') return;
   try {
     const url =
       method === 'POST'
@@ -5868,11 +6292,113 @@ export async function hydratePartnerWithdrawalsFromServer(): Promise<PartnerWith
   }
 }
 
+function resolveLocalPartnerIdentityForWithdrawal(params: {
+  partnerId?: string;
+  partnerName?: string;
+  serviceId?: string;
+  rawServiceId?: string;
+  partnerMobile?: string;
+  partnerEmail?: string;
+  partnerIdNumber?: string;
+  countryCode?: string;
+}): {
+  partnerIdAccountNumber?: string;
+  partnerMobile?: string;
+  partnerEmail?: string;
+  partnerIdNumber?: string;
+} {
+  let mobile = (params.partnerMobile || '').trim();
+  let email = (params.partnerEmail || '').trim();
+  let idNumber = (params.partnerIdNumber || '').trim();
+
+  if (typeof window !== 'undefined') {
+    const cleanId = (params.partnerId || '').trim();
+    const cleanName = (params.partnerName || '').trim().toLowerCase();
+    const svcNorm = (params.rawServiceId || params.serviceId || '').trim().toLowerCase();
+
+    const accounts = getPartnerAccounts();
+    const matchedAcc =
+      accounts.find((a) => cleanId && a.id === cleanId) ||
+      accounts.find(
+        (a) =>
+          cleanName &&
+          a.name.trim().toLowerCase() === cleanName &&
+          (!svcNorm || (a.serviceId || '').trim().toLowerCase() === svcNorm)
+      ) ||
+      accounts.find((a) => cleanName && a.name.trim().toLowerCase() === cleanName);
+
+    if (matchedAcc) {
+      if (!mobile) mobile = (matchedAcc.mobile || matchedAcc.whatsappNumber || '').trim();
+      if (!email) email = (matchedAcc.email || matchedAcc.registrationProfile?.email || '').trim();
+      if (!idNumber) {
+        idNumber = (
+          matchedAcc.registrationProfile?.idNumber ||
+          matchedAcc.vehicleDetails?.idNumber ||
+          ''
+        ).trim();
+      }
+    }
+
+    const authSess = getAuthSession();
+    const sessPartners = Object.values(authSess.partnersByService || {});
+    const matchedSess =
+      sessPartners.find((p) => p && cleanId && p.id === cleanId) ||
+      sessPartners.find((p) => p && svcNorm && (p.serviceId || '').toLowerCase() === svcNorm) ||
+      sessPartners[0];
+    if (matchedSess) {
+      if (!mobile) mobile = (matchedSess.mobile || matchedSess.whatsappNumber || '').trim();
+      if (!email) email = (matchedSess.email || '').trim();
+    }
+
+    if (!mobile || !email || !idNumber) {
+      try {
+        const rawRiderStore = window.localStorage?.getItem('sc_delivery_boy_store_v1');
+        if (rawRiderStore) {
+          const parsed = JSON.parse(rawRiderStore) as {
+            riders?: Record<
+              string,
+              { id?: string; name?: string; mobile?: string; email?: string; idNumber?: string }
+            >;
+          };
+          const ridersList = Object.values(parsed?.riders || {});
+          const matchedRider =
+            ridersList.find((r) => cleanId && r.id === cleanId) ||
+            ridersList.find((r) => cleanName && (r.name || '').trim().toLowerCase() === cleanName);
+          if (matchedRider) {
+            if (!mobile) mobile = (matchedRider.mobile || '').trim();
+            if (!email) email = (matchedRider.email || '').trim();
+            if (!idNumber) idNumber = (matchedRider.idNumber || '').trim();
+          }
+        }
+      } catch {
+        // ignore storage parse error
+      }
+    }
+  }
+
+  const resolvedIdAccount = buildPartnerIdAccountNumber({
+    partnerId: params.partnerId,
+    idNumber,
+    serviceId: params.rawServiceId || params.serviceId,
+    countryCode: params.countryCode,
+  });
+
+  return {
+    ...(resolvedIdAccount ? { partnerIdAccountNumber: resolvedIdAccount } : {}),
+    ...(mobile ? { partnerMobile: mobile } : {}),
+    ...(email ? { partnerEmail: email } : {}),
+    ...(idNumber ? { partnerIdNumber: idNumber } : {}),
+  };
+}
+
 export function submitPartnerWithdrawal(params: {
   serviceId: AppServiceId;
   rawServiceId?: string;
   partnerId: string;
   partnerName: string;
+  partnerMobile?: string;
+  partnerEmail?: string;
+  partnerIdNumber?: string;
   countryCode: string;
   amount: number;
   destinationType: 'Bank' | 'Mobile Pay';
@@ -5882,12 +6408,19 @@ export function submitPartnerWithdrawal(params: {
   const cleanAmt = roundMoney(params.amount);
   const nowIso = new Date().toISOString();
   const idPrefix = (params.rawServiceId || params.serviceId).toUpperCase();
+  const identity = resolveLocalPartnerIdentityForWithdrawal(params);
   const req: PartnerWithdrawalRequest = {
     id: `WD-${idPrefix}-${Math.floor(100 + Math.random() * 899)}`,
     serviceId: params.serviceId,
     rawServiceId: params.rawServiceId || params.serviceId,
     partnerId: params.partnerId,
+    ...(identity.partnerIdAccountNumber
+      ? { partnerIdAccountNumber: identity.partnerIdAccountNumber }
+      : {}),
     partnerName: params.partnerName,
+    ...(identity.partnerMobile ? { partnerMobile: identity.partnerMobile } : {}),
+    ...(identity.partnerEmail ? { partnerEmail: identity.partnerEmail } : {}),
+    ...(identity.partnerIdNumber ? { partnerIdNumber: identity.partnerIdNumber } : {}),
     countryCode: params.countryCode.toUpperCase(),
     amount: cleanAmt,
     originalAmount: cleanAmt,
@@ -5907,10 +6440,83 @@ export function submitPartnerWithdrawal(params: {
     createdAtIso: nowIso,
   };
 
-  updateServiceFinanceState((prev) => ({
-    ...prev,
-    withdrawals: [req, ...prev.withdrawals],
-  }));
+  let autoDeductedNow = 0;
+
+  updateServiceFinanceState((prev) => {
+    let nextOrders = prev.orders;
+    const accounts = { ...(prev.udhaarAccounts || {}) };
+    const matchedAcct = findPartnerUdhaarAccount(prev, {
+      serviceId: params.serviceId,
+      partnerId: params.partnerId,
+      partnerName: params.partnerName,
+    });
+
+    if (matchedAcct && matchedAcct.udhaarBalance > 0) {
+      let remainingDebt = roundMoney(matchedAcct.udhaarBalance);
+      const acctCopy: PartnerUdhaarAccount = {
+        ...matchedAcct,
+        entries: [...matchedAcct.entries],
+      };
+
+      nextOrders = prev.orders.map((ord) => {
+        if (remainingDebt <= 0) return ord;
+        if (ord.serviceId !== params.serviceId) return ord;
+        if (ord.bookingStatus === 'cancelled' || ord.payoutStatus === 'Refunded') return ord;
+        if (isCashPaymentMethod(ord.paymentMethod)) return ord;
+        if (
+          ord.payoutStatus !== 'In Partner Wallet' &&
+          ord.payoutStatus !== 'Scheduled Weekly Bank'
+        ) {
+          return ord;
+        }
+        const currentShare = roundMoney(ord.netPartnerCreditedAmount ?? ord.partnerEarningAmount);
+        const alreadyPaid = roundMoney(ord.partnerPaidAmount ?? 0);
+        const availableOnOrder = roundMoney(Math.max(0, currentShare - alreadyPaid));
+        if (availableOnOrder <= 0) return ord;
+
+        const cut = roundMoney(Math.min(remainingDebt, availableOnOrder));
+        if (cut <= 0) return ord;
+
+        remainingDebt = roundMoney(Math.max(0, remainingDebt - cut));
+        autoDeductedNow = roundMoney(autoDeductedNow + cut);
+        const nextShare = roundMoney(Math.max(0, currentShare - cut));
+        const nextRemaining = roundMoney(Math.max(0, nextShare - alreadyPaid));
+
+        acctCopy.entries.unshift({
+          id: `AUTOCUT-${ord.id}-${Date.now()}`,
+          type: 'online_job_offset',
+          orderId: ord.id,
+          amount: cut,
+          paymentMethod: ord.paymentMethod,
+          note: `Auto-cut Company Balance on payout #${req.id} (Order #${ord.id})`,
+          createdAt: formatDisplayTimestamp(nowIso),
+          createdAtIso: nowIso,
+        });
+
+        return {
+          ...ord,
+          udhaarDeductedAmount: roundMoney((ord.udhaarDeductedAmount ?? 0) + cut),
+          netPartnerCreditedAmount: nextShare,
+          partnerRemainingAmount: nextRemaining,
+        };
+      });
+
+      if (autoDeductedNow > 0) {
+        acctCopy.udhaarBalance = remainingDebt;
+        acctCopy.totalUdhaarRepaid = roundMoney(acctCopy.totalUdhaarRepaid + autoDeductedNow);
+        acctCopy.isBlocked = acctCopy.udhaarBalance > UDHAAR_BLOCK_THRESHOLD;
+        acctCopy.updatedAtIso = nowIso;
+        accounts[acctCopy.partnerKey] = acctCopy;
+      }
+    }
+
+    return {
+      ...prev,
+      orders: nextOrders,
+      udhaarAccounts: accounts,
+      withdrawals: [req, ...prev.withdrawals],
+    };
+  });
 
   void syncWithdrawalToServer(req, 'POST');
   return req;
@@ -6090,23 +6696,32 @@ export function markWithdrawalPaid(withdrawalId: string): ServiceFinanceState {
 
 export function getServiceFinancialTotals(
   state: ServiceFinanceState,
-  serviceId: AppServiceId
+  serviceId: AppServiceId,
+  ordersOverride?: ServiceFinanceOrderRecord[]
 ) {
-  const svcOrders = state.orders.filter(
-    (o) =>
-      o.serviceId === serviceId &&
-      o.bookingStatus !== 'cancelled' &&
-      o.payoutStatus !== 'Refunded'
+  const sourceOrders = Array.isArray(ordersOverride) ? ordersOverride : state.orders;
+  // Commission & earnings ONLY enter wallet totals after payment receipt / order completion
+  const svcOrders = sourceOrders.filter(
+    (o) => o.serviceId === serviceId && isOrderPaymentReceived(o)
   );
-  const grossTotal = roundMoney(svcOrders.reduce((s, o) => s + o.amount, 0));
+  const grossTotal = roundMoney(svcOrders.reduce((s, o) => s + (o.amount || 0), 0));
   const totalEatsCommission = roundMoney(
-    svcOrders.reduce((s, o) => s + o.eatsCommissionAmount, 0)
-  );
-  const totalPartnerEarning = roundMoney(
     svcOrders.reduce(
-      (s, o) => s + (o.netPartnerCreditedAmount ?? o.partnerEarningAmount),
+      (s, o) =>
+        s +
+        roundMoney(
+          o.eatsCommissionAmount ?? Math.max(0, (o.amount || 0) - (o.partnerEarningAmount ?? o.amount ?? 0))
+        ),
       0
     )
+  );
+  const totalPartnerEarning = roundMoney(
+    svcOrders.reduce((s, o) => {
+      const comm = roundMoney(
+        o.eatsCommissionAmount ?? Math.max(0, (o.amount || 0) - (o.partnerEarningAmount ?? o.amount ?? 0))
+      );
+      return s + roundMoney(Math.max(0, (o.amount || 0) - comm));
+    }, 0)
   );
   const paidToPartners = roundMoney(
     svcOrders
@@ -6155,6 +6770,8 @@ export function getServiceFinancialTotals(
   return {
     orderCount: svcOrders.length,
     grossTotal,
+    totalGrossReceived: grossTotal,
+    totalCommissionDeducted: totalEatsCommission,
     totalEatsCommission,
     totalPartnerEarning,
     paidToPartners,
@@ -6169,17 +6786,45 @@ export function getServiceFinancialTotals(
 export function getPartnerWalletSummary(
   state: ServiceFinanceState,
   serviceId: AppServiceId,
-  partnerFilter?: { partnerId?: string; partnerName?: string }
+  partnerFilter?: { partnerId?: string; partnerName?: string },
+  ordersOverride?: ServiceFinanceOrderRecord[]
 ) {
-  const totals = getServiceFinancialTotals(state, serviceId);
+  const cleanPid = (partnerFilter?.partnerId || '').trim();
+  const cleanPname = (partnerFilter?.partnerName || '').trim().toLowerCase();
+  const scopedOrders =
+    ordersOverride ??
+    (cleanPid || cleanPname
+      ? state.orders.filter((o) => {
+          if (o.serviceId !== serviceId) return false;
+          const oPid = (o.partnerId || '').trim();
+          const oProvId = (o.providerId || '').trim();
+          if (cleanPid && (oPid === cleanPid || oProvId === cleanPid)) return true;
+          const oPname = (o.partnerName || o.providerName || '').trim().toLowerCase();
+          if (!oPid && !oProvId && cleanPname && oPname === cleanPname) return true;
+          return false;
+        })
+      : undefined);
+  const totals = getServiceFinancialTotals(state, serviceId, scopedOrders);
+  const matchingWithdrawals = state.withdrawals.filter((w) => {
+    if (w.serviceId !== serviceId) return false;
+    if (!cleanPid && !cleanPname) return true;
+    const sameId = Boolean(cleanPid && w.partnerId && w.partnerId === cleanPid);
+    const sameName = Boolean(
+      cleanPname && w.partnerName && w.partnerName.trim().toLowerCase() === cleanPname
+    );
+    if (cleanPid) {
+      return sameId || (!w.partnerId && sameName);
+    }
+    return sameName;
+  });
   const withdrawnPending = roundMoney(
-    state.withdrawals
-      .filter((w) => w.serviceId === serviceId && w.status === 'Pending')
+    matchingWithdrawals
+      .filter((w) => w.status === 'Pending')
       .reduce((s, w) => s + w.amount, 0)
   );
   const withdrawnPaid = roundMoney(
-    state.withdrawals
-      .filter((w) => w.serviceId === serviceId && w.status === 'Paid to Bank')
+    matchingWithdrawals
+      .filter((w) => w.status === 'Paid to Bank')
       .reduce((s, w) => s + w.amount, 0)
   );
   const udhaar = getPartnerUdhaarStatus(state, {
@@ -6205,11 +6850,19 @@ export function getPartnerWalletSummary(
       : grossWalletAvailable
   );
 
-  // Combined balance across ALL payment methods: Cash + Card + Bank Transfer / Raast + JazzCash + Easypaisa + Online Payment
-  const combinedAllMethodsBalance = Math.max(
+  // Partner Wallet Top Split:
+  // 1) Company Share Pending = unpaid company commission owed from Cash orders (Udhaar)
+  // 2) Your Earning = partner net share after commission across all received orders (minus withdrawals)
+  // 3) Total Balance = Full balance including still-pending Company Share (Your Earning + Company Share Pending)
+  const companySharePending = roundMoney(Math.max(0, udhaar.udhaarBalance));
+  const yourEarning = Math.max(
     0,
-    roundMoney(totals.combinedAllMethodsRemaining - withdrawnPending - withdrawnPaid)
+    roundMoney(totals.totalPartnerEarning - withdrawnPending - withdrawnPaid)
   );
+  const totalBalance = roundMoney(yourEarning + companySharePending);
+
+  const grossCombinedBalance = totalBalance;
+  const combinedAllMethodsBalance = yourEarning;
 
   const displaySignedWallet =
     udhaar.udhaarBalance > 0 && grossWalletAvailable === 0
@@ -6219,9 +6872,14 @@ export function getPartnerWalletSummary(
   return {
     ...totals,
     availableWallet,
+    totalBalance,
+    companySharePending,
+    yourEarning,
+    grossCombinedBalance,
     combinedAllMethodsBalance,
     displaySignedWallet,
-    udhaarBalance: udhaar.udhaarBalance,
+    udhaarBalance: companySharePending,
+    totalAutoDeducted: roundMoney(udhaar.account?.totalUdhaarRepaid ?? 0),
     isBlockedByUdhaar: udhaar.isBlocked,
     udhaarAccount: udhaar.account,
     withdrawnPending,
@@ -6245,21 +6903,27 @@ export function getPartnerPeriodEarnings(
 
   for (const ord of orders) {
     if (ord.serviceId !== serviceId) continue;
-    if (ord.bookingStatus === 'cancelled' || ord.payoutStatus === 'Refunded') continue;
-    const earning = roundMoney(ord.netPartnerCreditedAmount ?? ord.partnerEarningAmount ?? 0);
+    if (!isOrderPaymentReceived(ord)) continue;
+    const comm = roundMoney(
+      ord.eatsCommissionAmount ??
+        Math.max(0, (ord.amount || 0) - (ord.partnerEarningAmount ?? ord.amount ?? 0))
+    );
+    const earning = roundMoney(Math.max(0, (ord.amount || 0) - comm));
     const t = Date.parse(parseOrderIso(ord));
     if (t >= startOfToday) today = roundMoney(today + earning);
     if (t >= weekAgo) week = roundMoney(week + earning);
     if (t >= startOfMonth) month = roundMoney(month + earning);
-    if (ord.bookingStatus === 'completed' || ord.flowStageIndex >= 3) {
-      completedCount += 1;
-    }
+    completedCount += 1;
   }
 
   return { today, week, month, completedCount };
 }
 
-export function getCommissionDashboardStats(state: ServiceFinanceState) {
+export function getCommissionDashboardStats(
+  state: ServiceFinanceState,
+  ordersOverride?: ServiceFinanceOrderRecord[]
+) {
+  const sourceOrders = Array.isArray(ordersOverride) ? ordersOverride : state.orders;
   const now = new Date();
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const weekAgo = startOfToday - 6 * 24 * 60 * 60 * 1000;
@@ -6271,8 +6935,8 @@ export function getCommissionDashboardStats(state: ServiceFinanceState) {
   let allTimeCommission = 0;
   let eatsMainWalletTotal = 0;
 
-  for (const ord of state.orders) {
-    if (ord.payoutStatus === 'Refunded' || ord.bookingStatus === 'cancelled') continue;
+  for (const ord of sourceOrders) {
+    if (!isOrderPaymentReceived(ord)) continue;
     const t = Date.parse(parseOrderIso(ord));
     const comm = ord.eatsCommissionAmount || 0;
     allTimeCommission = roundMoney(allTimeCommission + comm);
@@ -6295,7 +6959,7 @@ export function getCommissionDashboardStats(state: ServiceFinanceState) {
 
   const byService = ALL_SERVICE_IDS.map((id) => {
     const rule = state.rules[id];
-    const totals = getServiceFinancialTotals(state, id);
+    const totals = getServiceFinancialTotals(state, id, sourceOrders);
     return {
       serviceId: id,
       rule,
@@ -6303,7 +6967,7 @@ export function getCommissionDashboardStats(state: ServiceFinanceState) {
     };
   });
 
-  const heldOrders = state.orders.filter(
+  const heldOrders = sourceOrders.filter(
     (o) =>
       o.payoutStatus === 'Hold Pending Release' ||
       o.payoutStatus === '3-Day Return Hold' ||
@@ -6840,14 +7504,12 @@ export function submitOrderRatingAndReview(params: {
   if (updatedOrd) {
     patchServiceOrderOnServer(updatedOrd);
     if (updatedOrd.assignedRiderId) {
-      void import('./deliveryBoyStore').then(({ recordRiderRatingFromCustomer }) => {
-        recordRiderRatingFromCustomer({
-          riderId: updatedOrd.assignedRiderId!,
-          orderId: updatedOrd.id,
-          customerName: updatedOrd.customerName || params.customerName || 'Customer',
-          stars: cleanRating,
-          comment: cleanReview,
-        });
+      recordRiderRatingFromCustomer({
+        riderId: updatedOrd.assignedRiderId,
+        orderId: updatedOrd.id,
+        customerName: updatedOrd.customerName || params.customerName || 'Customer',
+        stars: cleanRating,
+        comment: cleanReview,
       });
     }
     if (

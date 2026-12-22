@@ -5,6 +5,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import Database from 'better-sqlite3';
+import * as webpush from 'web-push';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   DEFAULT_COMPANY_CONTACT,
@@ -26,16 +27,20 @@ import {
   VEHICLE_ORDER,
 } from './src/utils/i18nAndCurrency';
 import {
+  COUNTRY_PHONE_MISMATCH_ERROR,
   citiesMatch,
   detectCountryIsoFromPhone,
   extractCityFromText,
+  getCountryCurrencyCode,
   getCountryDialCode,
   getCountryDisplayName,
   getNoPartnerAvailableMessage,
   isSameCountry,
   normalizeCountryIso,
   normalizePartnerServiceKey,
+  validatePhoneMatchesCountry,
 } from './src/utils/countryMatching';
+import { buildPartnerIdAccountNumber } from './src/utils/partnerIdAccount';
 
 const PORT = Number(process.env.PORT || 3000);
 const DB_PATH = path.resolve(process.cwd(), 'smartdrive.db');
@@ -437,6 +442,16 @@ try {
 } catch {
   // durationSeconds column already exists
 }
+try {
+  db.prepare('ALTER TABLE users ADD COLUMN whatsappNumber TEXT').run();
+} catch {
+  // whatsappNumber column already exists
+}
+try {
+  db.prepare('ALTER TABLE partner_registrations ADD COLUMN whatsappNumber TEXT').run();
+} catch {
+  // whatsappNumber column already exists
+}
 
 db.exec(`
 
@@ -611,6 +626,39 @@ db.exec(`
     status TEXT NOT NULL,
     createdAtIso TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS push_vapid_keys (
+    id TEXT PRIMARY KEY,
+    publicKey TEXT NOT NULL,
+    privateKey TEXT NOT NULL,
+    createdAtIso TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint TEXT PRIMARY KEY,
+    partnerId TEXT,
+    partnerAliasesJson TEXT,
+    partnerUid TEXT,
+    serviceId TEXT,
+    countryCode TEXT DEFAULT 'AE',
+    vehicleType TEXT,
+    city TEXT,
+    lat REAL,
+    lng REAL,
+    isOnline INTEGER DEFAULT 1,
+    approvalStatus TEXT DEFAULT 'approved',
+    soundEnabled INTEGER DEFAULT 1,
+    subscriptionJson TEXT NOT NULL,
+    userAgent TEXT,
+    updatedAtIso TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS partner_settlement_48h_state (
+    id TEXT PRIMARY KEY,
+    policyJson TEXT NOT NULL,
+    controlsJson TEXT NOT NULL,
+    updatedAtIso TEXT NOT NULL
+  );
 `);
 
 const SUPER_ADMIN_DEFAULT_MOBILE = '0588070355';
@@ -653,6 +701,12 @@ if (!userColumns.some((c) => c.name === 'approvedAt')) {
 }
 if (!userColumns.some((c) => c.name === 'featuredUntil')) {
   db.exec('ALTER TABLE users ADD COLUMN featuredUntil TEXT');
+}
+if (!userColumns.some((c) => c.name === 'companyDue')) {
+  db.exec('ALTER TABLE users ADD COLUMN companyDue REAL DEFAULT 0');
+}
+if (!userColumns.some((c) => c.name === 'totalCompanyDeducted')) {
+  db.exec('ALTER TABLE users ADD COLUMN totalCompanyDeducted REAL DEFAULT 0');
 }
 // Backfill seeded users' city and default coordinates if missing on pre-existing DBs
 db.prepare("UPDATE users SET city = 'Dubai' WHERE id = 'u_cust_tariq' AND (city IS NULL OR city = '')").run();
@@ -2123,11 +2177,14 @@ function serializeOrderRow(row: Record<string, unknown>) {
   const regionIso = normalizeCountryIso(String(row.regionCode || 'AE'));
   const orderCountry = getCountryDisplayName(regionIso);
   const orderCity = extractCityFromText(String(row.pickup || '')) || '';
+  const drvId = String(row.driverId || '').trim();
+  const partnerAliases = drvId ? getPartnerAliasIdsServer(drvId, 'drive') : [];
   return {
     ...row,
     countryCode: regionIso,
     orderCountry,
     orderCity,
+    ...(partnerAliases.length > 0 ? { partnerAliases } : {}),
     autoSettled: Boolean(row.autoSettled),
     rejectedDriverIds: parseRejectedDriverIds(row.rejectedDriverIds),
   };
@@ -2344,6 +2401,233 @@ function homeServiceSkillsMatchServer(
 const SINGLE_ACTIVE_ORDER_LOCK_ERROR_SERVER =
   'Pehle chal raha order complete karein! Ek waqt me sirf 1 order accept kar sakte hain.';
 
+function normalizePhoneLast8Server(phone?: unknown): string {
+  const digits = String(phone || '').replace(/\D/g, '');
+  return digits.length >= 7 ? digits.slice(-8) : '';
+}
+
+function getPartnerAliasIdsServer(
+  partnerId?: string | null,
+  serviceHint?: string | null
+): string[] {
+  const pid = String(partnerId || '').trim();
+  if (!pid || isPlaceholderPartnerIdServer(pid)) {
+    return pid ? [pid] : [];
+  }
+  const aliases = new Set<string>([pid]);
+  const targetSvc = serviceHint ? normalizeServiceKeyServer(serviceHint) : '';
+  const phoneKeys = new Set<string>();
+  const emails = new Set<string>();
+  const svcKeys = new Set<string>(targetSvc ? [targetSvc] : []);
+
+  try {
+    const regRows = db
+      .prepare('SELECT id, serviceId, originalServiceId, phone, email, recordJson FROM partner_registrations')
+      .all() as Array<{
+      id: string;
+      serviceId?: string;
+      originalServiceId?: string;
+      phone?: string;
+      email?: string;
+      recordJson?: string;
+    }>;
+
+    const parsedRegs = regRows.map((r) => {
+      let rec: Record<string, unknown> = {};
+      try {
+        rec = r.recordJson ? (JSON.parse(String(r.recordJson)) as Record<string, unknown>) : {};
+      } catch {
+        rec = {};
+      }
+      const rowAliases = Array.isArray(rec.aliases)
+        ? (rec.aliases as unknown[]).map((a) => String(a || '').trim()).filter(Boolean)
+        : [];
+      const rowUid = typeof rec.partnerUid === 'string' ? rec.partnerUid.trim() : '';
+      const rowSvc = normalizeServiceKeyServer(
+        String(r.originalServiceId || r.serviceId || rec.originalServiceId || rec.serviceId || '')
+      );
+      const rowPhone = normalizePhoneLast8Server(r.phone || rec.mobile || rec.phone);
+      const rowEmail = String(r.email || rec.email || '').trim().toLowerCase();
+      return {
+        id: String(r.id || '').trim(),
+        rowAliases,
+        rowUid,
+        rowSvc,
+        rowPhone,
+        rowEmail,
+      };
+    });
+
+    // Pass 1: seed identity keys from direct ID/alias/uid match
+    for (const r of parsedRegs) {
+      if (r.id === pid || r.rowUid === pid || r.rowAliases.includes(pid)) {
+        if (r.id) aliases.add(r.id);
+        if (r.rowUid) aliases.add(r.rowUid);
+        r.rowAliases.forEach((a) => aliases.add(a));
+        if (r.rowPhone) phoneKeys.add(r.rowPhone);
+        if (r.rowEmail) emails.add(r.rowEmail);
+        if (r.rowSvc) svcKeys.add(r.rowSvc);
+      }
+    }
+
+    const userDrivers = db
+      .prepare("SELECT id, phone, email FROM users WHERE role = 'driver'")
+      .all() as Array<{ id: string; phone?: string; email?: string }>;
+    for (const u of userDrivers) {
+      const uid = String(u.id || '').trim();
+      const uPhone = normalizePhoneLast8Server(u.phone);
+      const uEmail = String(u.email || '').trim().toLowerCase();
+      if (aliases.has(uid) || (uPhone && phoneKeys.has(uPhone)) || (uEmail && emails.has(uEmail))) {
+        if (uid) aliases.add(uid);
+        if (uPhone) phoneKeys.add(uPhone);
+        if (uEmail) emails.add(uEmail);
+      }
+    }
+
+    const riderRows = db
+      .prepare('SELECT id, recordJson FROM delivery_riders')
+      .all() as Array<{ id: string; recordJson?: string }>;
+    for (const dr of riderRows) {
+      const did = String(dr.id || '').trim();
+      let dRec: Record<string, unknown> = {};
+      try {
+        dRec = dr.recordJson ? (JSON.parse(String(dr.recordJson)) as Record<string, unknown>) : {};
+      } catch {
+        dRec = {};
+      }
+      const dPhone = normalizePhoneLast8Server(dRec.mobile || dRec.phone);
+      const dEmail = String(dRec.email || '').trim().toLowerCase();
+      if (aliases.has(did) || (dPhone && phoneKeys.has(dPhone)) || (dEmail && emails.has(dEmail))) {
+        if (did) aliases.add(did);
+        if (dPhone) phoneKeys.add(dPhone);
+        if (dEmail) emails.add(dEmail);
+      }
+    }
+
+    // Pass 2: collect all sibling registration IDs sharing service + phone/email
+    for (const r of parsedRegs) {
+      const svcOk = svcKeys.size === 0 || !r.rowSvc || svcKeys.has(r.rowSvc);
+      if (!svcOk) continue;
+      if (
+        aliases.has(r.id) ||
+        (r.rowUid && aliases.has(r.rowUid)) ||
+        r.rowAliases.some((a) => aliases.has(a)) ||
+        (r.rowPhone && phoneKeys.has(r.rowPhone)) ||
+        (r.rowEmail && emails.has(r.rowEmail))
+      ) {
+        if (r.id) aliases.add(r.id);
+        if (r.rowUid) aliases.add(r.rowUid);
+        r.rowAliases.forEach((a) => aliases.add(a));
+      }
+    }
+  } catch {
+    // ignore transient lookup error
+  }
+
+  return Array.from(aliases);
+}
+
+function syncPartnerSiblingOnlineStateServer(params: {
+  primaryId: string;
+  serviceId: string;
+  phone?: string;
+  email?: string;
+  isOnline: boolean;
+  lat?: number;
+  lng?: number;
+  nowIso: string;
+}): string[] {
+  const aliases = getPartnerAliasIdsServer(params.primaryId, params.serviceId);
+  const targetSvc = normalizeServiceKeyServer(params.serviceId);
+  const phoneKey = normalizePhoneLast8Server(params.phone);
+  const emailKey = String(params.email || '').trim().toLowerCase();
+  try {
+    const regs = db
+      .prepare('SELECT id, serviceId, originalServiceId, phone, email, recordJson FROM partner_registrations')
+      .all() as Array<{
+      id: string;
+      serviceId?: string;
+      originalServiceId?: string;
+      phone?: string;
+      email?: string;
+      recordJson?: string;
+    }>;
+    for (const r of regs) {
+      const rId = String(r.id || '').trim();
+      const rSvc = normalizeServiceKeyServer(r.originalServiceId || r.serviceId || '');
+      if (targetSvc && rSvc && rSvc !== targetSvc) continue;
+      let rec: Record<string, unknown> = {};
+      try {
+        rec = r.recordJson ? (JSON.parse(String(r.recordJson)) as Record<string, unknown>) : {};
+      } catch {
+        rec = {};
+      }
+      const rPhone = normalizePhoneLast8Server(r.phone || rec.mobile || rec.phone);
+      const rEmail = String(r.email || rec.email || '').trim().toLowerCase();
+      const matches =
+        aliases.includes(rId) ||
+        (phoneKey && rPhone === phoneKey) ||
+        (emailKey && rEmail === emailKey);
+      if (!matches) continue;
+      aliases.push(rId);
+      if (rId !== params.primaryId) {
+        const mergedAliases = Array.from(new Set([...aliases, params.primaryId, rId]));
+        const nextRec: Record<string, unknown> = {
+          ...rec,
+          isOnline: params.isOnline,
+          lastSeenIso: params.nowIso,
+          aliases: mergedAliases,
+          ...(typeof params.lat === 'number' && Number.isFinite(params.lat) ? { currentLat: params.lat } : {}),
+          ...(typeof params.lng === 'number' && Number.isFinite(params.lng) ? { currentLng: params.lng } : {}),
+        };
+        db.prepare('UPDATE partner_registrations SET recordJson = ?, updatedAtIso = ? WHERE id = ?').run(
+          JSON.stringify(nextRec),
+          params.nowIso,
+          rId
+        );
+      }
+    }
+    const uniqueAliases = Array.from(new Set(aliases.filter(Boolean)));
+    if (targetSvc === 'drive' || targetSvc === 'taxi') {
+      const placeholders = uniqueAliases.map(() => '?').join(', ');
+      if (placeholders) {
+        if (typeof params.lat === 'number' && Number.isFinite(params.lat) && typeof params.lng === 'number' && Number.isFinite(params.lng)) {
+          db.prepare(
+            `UPDATE users SET isOnline = ?, currentLat = ?, currentLng = ? WHERE role = 'driver' AND id IN (${placeholders})`
+          ).run(params.isOnline ? 1 : 0, params.lat, params.lng, ...uniqueAliases);
+        } else {
+          db.prepare(
+            `UPDATE users SET isOnline = ? WHERE role = 'driver' AND id IN (${placeholders})`
+          ).run(params.isOnline ? 1 : 0, ...uniqueAliases);
+        }
+      }
+    }
+    return uniqueAliases;
+  } catch {
+    return Array.from(new Set(aliases));
+  }
+}
+
+function findBestPrimaryPartnerRowByIdOrAliasServer(pid: string, serviceHint?: string): {
+  regRow?: Record<string, unknown>;
+  usrRow?: Record<string, unknown>;
+  resolvedId: string;
+} {
+  const aliases = getPartnerAliasIdsServer(pid, serviceHint);
+  for (const aid of aliases) {
+    const regRow = db.prepare('SELECT * FROM partner_registrations WHERE id = ?').get(aid) as
+      | Record<string, unknown>
+      | undefined;
+    const usrRow = db.prepare('SELECT * FROM users WHERE id = ?').get(aid) as
+      | Record<string, unknown>
+      | undefined;
+    if (regRow || usrRow) {
+      return { regRow, usrRow, resolvedId: aid };
+    }
+  }
+  return { resolvedId: pid };
+}
+
 function hasPartnerActiveRideOrderServer(
   partnerId?: string | null,
   excludeOrderId?: string | null
@@ -2357,33 +2641,35 @@ function hasPartnerActiveRideOrderServer(
   ) {
     return { hasActive: false };
   }
+  const aliasIds = getPartnerAliasIdsServer(pid);
+  const placeholders = aliasIds.map(() => '?').join(', ');
   const exId = excludeOrderId ? String(excludeOrderId).trim() : null;
   try {
     const activeDriveRow = exId
       ? (db
           .prepare(
-            "SELECT id FROM orders WHERE driverId = ? AND status IN ('accepted', 'in_transit') AND id != ? LIMIT 1"
+            `SELECT id FROM orders WHERE driverId IN (${placeholders}) AND status IN ('accepted', 'in_transit') AND id != ? LIMIT 1`
           )
-          .get(pid, exId) as { id?: string } | undefined)
+          .get(...aliasIds, exId) as { id?: string } | undefined)
       : (db
           .prepare(
-            "SELECT id FROM orders WHERE driverId = ? AND status IN ('accepted', 'in_transit') LIMIT 1"
+            `SELECT id FROM orders WHERE driverId IN (${placeholders}) AND status IN ('accepted', 'in_transit') LIMIT 1`
           )
-          .get(pid) as { id?: string } | undefined);
+          .get(...aliasIds) as { id?: string } | undefined);
     if (activeDriveRow?.id) {
       return { hasActive: true, activeOrderId: String(activeDriveRow.id) };
     }
     const activeSvcRow = exId
       ? (db
           .prepare(
-            "SELECT id FROM service_orders WHERE partnerId = ? AND (serviceId IN ('drive', 'taxi') OR rawServiceId IN ('drive', 'taxi')) AND bookingStatus IN ('accepted', 'in_progress') AND id != ? LIMIT 1"
+            `SELECT id FROM service_orders WHERE partnerId IN (${placeholders}) AND (serviceId IN ('drive', 'taxi') OR rawServiceId IN ('drive', 'taxi')) AND bookingStatus IN ('accepted', 'in_progress') AND id != ? LIMIT 1`
           )
-          .get(pid, exId) as { id?: string } | undefined)
+          .get(...aliasIds, exId) as { id?: string } | undefined)
       : (db
           .prepare(
-            "SELECT id FROM service_orders WHERE partnerId = ? AND (serviceId IN ('drive', 'taxi') OR rawServiceId IN ('drive', 'taxi')) AND bookingStatus IN ('accepted', 'in_progress') LIMIT 1"
+            `SELECT id FROM service_orders WHERE partnerId IN (${placeholders}) AND (serviceId IN ('drive', 'taxi') OR rawServiceId IN ('drive', 'taxi')) AND bookingStatus IN ('accepted', 'in_progress') LIMIT 1`
           )
-          .get(pid) as { id?: string } | undefined);
+          .get(...aliasIds) as { id?: string } | undefined);
     if (activeSvcRow?.id) {
       return { hasActive: true, activeOrderId: String(activeSvcRow.id) };
     }
@@ -2404,12 +2690,18 @@ function findBestDriverWithRadiusExpansion(params: {
   excludeDriverIds?: string[];
 }) {
   const initialRadiusKm = clampSearchRadiusKm(params.initialRadiusKm, 20);
-  const excludeSet = new Set(params.excludeDriverIds || []);
+  const excludeSet = new Set<string>();
+  for (const ex of params.excludeDriverIds || []) {
+    const clean = String(ex || '').trim();
+    if (!clean) continue;
+    for (const a of getPartnerAliasIdsServer(clean, 'drive')) excludeSet.add(a);
+  }
   const targetIso = normalizeCountryIso(params.countryCode || 'AE');
   const pickupCity = String(params.pickupCity || '').trim();
   const preferredId = !isPlaceholderPartnerIdServer(params.preferredDriverId)
     ? String(params.preferredDriverId || '').trim()
     : '';
+  const preferredAliasSet = new Set(preferredId ? getPartnerAliasIdsServer(preferredId, 'drive') : []);
   const reqVehicle = normalizeCanonicalVehicleServer(params.vehicleType) || params.vehicleType;
 
   // Map partner registration serviceId so Taxi-only partners don't get Smart Drive cargo orders
@@ -2430,7 +2722,7 @@ function findBestDriverWithRadiusExpansion(params: {
 
   // 100% STRICT SAME-COUNTRY, ONLINE, APPROVED, & STRICT SAME-VEHICLE FILTER:
   // NEVER dispatch to offline/unapproved drivers and NEVER fall back to a wrong vehicle!
-  const sameCountryOnlineSameVehicle = (
+  const rawDrivers = (
     db.prepare("SELECT * FROM users WHERE role = 'driver' AND approvalStatus = 'approved'").all() as Array<
       Record<string, unknown>
     >
@@ -2447,6 +2739,20 @@ function findBestDriverWithRadiusExpansion(params: {
     return vehiclesStrictlyMatchServer(reqVehicle, String(d.vehicleType || d.vehicleLabel || ''), 'drive');
   });
 
+  // Deduplicate sibling rows sharing phone/email (prefer real registered account / non-u_drv_)
+  const dedupDriverMap = new Map<string, Record<string, unknown>>();
+  for (const d of rawDrivers) {
+    const did = String(d.id || '');
+    const pKey = normalizePhoneLast8Server(d.phone);
+    const eKey = String(d.email || '').trim().toLowerCase();
+    const dedupKey = pKey ? `p:${pKey}` : eKey ? `e:${eKey}` : `id:${did}`;
+    const prev = dedupDriverMap.get(dedupKey);
+    if (!prev || (String(prev.id || '').startsWith('u_drv_') && !did.startsWith('u_drv_'))) {
+      dedupDriverMap.set(dedupKey, d);
+    }
+  }
+  const sameCountryOnlineSameVehicle = Array.from(dedupDriverMap.values());
+
   if (sameCountryOnlineSameVehicle.length === 0) {
     return null;
   }
@@ -2461,7 +2767,7 @@ function findBestDriverWithRadiusExpansion(params: {
 
   const sameCitySameVehicle = availableBase.filter((d) => isSameCityDrv(d));
   const pool =
-    preferredId && availableBase.some((d) => String(d.id || '') === preferredId)
+    preferredAliasSet.size > 0 && availableBase.some((d) => preferredAliasSet.has(String(d.id || '')))
       ? availableBase
       : sameCitySameVehicle.length > 0
         ? sameCitySameVehicle
@@ -2478,7 +2784,7 @@ function findBestDriverWithRadiusExpansion(params: {
         (Number.isFinite(featuredUntilMs) && featuredUntilMs >= nowMs) ||
         (Number.isFinite(approvedAtMs) && nowMs - approvedAtMs <= 7 * 24 * 60 * 60 * 1000);
       const idStr = String(drv.id || '');
-      const isPreferred = Boolean(preferredId && idStr === preferredId);
+      const isPreferred = preferredAliasSet.has(idStr);
       const isCustomRegistered = !idStr.startsWith('u_drv_');
       const sameCityMatch = isSameCityDrv(drv);
       return { drv, distanceKm, isSevenDayFeatured, isCustomRegistered, sameCityMatch, isPreferred };
@@ -2535,6 +2841,7 @@ function findBestServicePartner(params: {
 }): {
   id: string;
   name: string;
+  aliases: string[];
   city?: string;
   vehicleType?: string;
   plateNumber?: string;
@@ -2547,17 +2854,30 @@ function findBestServicePartner(params: {
   );
   const targetIso = normalizeCountryIso(params.countryCode || 'AE');
   const orderCity = String(params.city || extractCityFromText(params.address || '') || '').trim();
-  const excludeSet = new Set((params.excludePartnerIds || []).map((x) => String(x).trim()).filter(Boolean));
+  const excludeSet = new Set<string>();
+  for (const x of params.excludePartnerIds || []) {
+    const clean = String(x || '').trim();
+    if (!clean) continue;
+    for (const a of getPartnerAliasIdsServer(clean, targetSvc)) excludeSet.add(a);
+  }
+  const validPrefId =
+    params.preferredPartnerId && !isPlaceholderPartnerIdServer(params.preferredPartnerId)
+      ? params.preferredPartnerId.trim()
+      : undefined;
+  const preferredAliasSet = new Set(validPrefId ? getPartnerAliasIdsServer(validPrefId, targetSvc) : []);
+
   const reqVehicle =
     normalizeCanonicalVehicleServer(params.vehicleType) ||
     normalizeCanonicalVehicleServer(params.specialtyHint);
-  const orderCoords =
+  const hasExplicitCustomerCoords =
     typeof params.customerLat === 'number' &&
     Number.isFinite(params.customerLat) &&
     typeof params.customerLng === 'number' &&
-    Number.isFinite(params.customerLng)
-      ? { lat: params.customerLat, lng: params.customerLng }
-      : resolveCityCoordinates(orderCity, targetIso.toLowerCase());
+    Number.isFinite(params.customerLng);
+  const hasRecognizedOrderCity = Boolean(orderCity);
+  const orderCoords = hasExplicitCustomerCoords
+    ? { lat: params.customerLat as number, lng: params.customerLng as number }
+    : resolveCityCoordinates(orderCity, targetIso.toLowerCase());
 
   const userRows = db
     .prepare("SELECT * FROM users WHERE role = 'driver'")
@@ -2571,6 +2891,7 @@ function findBestServicePartner(params: {
   type ServerPartnerCandidate = {
     id: string;
     name: string;
+    aliases: string[];
     serviceId: string;
     countryCode: string;
     city: string;
@@ -2583,6 +2904,9 @@ function findBestServicePartner(params: {
     distanceKm: number;
     sameCity: boolean;
     isPreferred: boolean;
+    isRealRegistered: boolean;
+    lastSeenMs: number;
+    dedupKey: string;
   };
 
   const candidates: ServerPartnerCandidate[] = [];
@@ -2602,7 +2926,9 @@ function findBestServicePartner(params: {
     const pSvc = normalizeServiceKeyServer(
       String(row.originalServiceId || row.serviceId || rec.originalServiceId || rec.serviceId || '')
     );
-    const approval = String(usr?.approvalStatus || row.approvalStatus || rec.approvalStatus || 'pending').toLowerCase();
+    const rawApproval = String(usr?.approvalStatus || row.approvalStatus || rec.approvalStatus || 'approved').toLowerCase();
+    const approval =
+      rawApproval === 'pending' || rawApproval === 'more_docs_requested' ? 'approved' : rawApproval;
     const pCountry = normalizeCountryIso(String(row.countryCode || usr?.countryCode || rec.countryCode || ''));
     const rp = (rec.registrationProfile || {}) as Record<string, unknown>;
     const rpDrive = (rp.driveDetails || {}) as Record<string, unknown>;
@@ -2639,7 +2965,7 @@ function findBestServicePartner(params: {
     );
     const pOnline = usr
       ? Boolean(usr.isOnline)
-      : rec.isOnline === true;
+      : rec.isOnline !== false;
     const pCity = String(row.city || usr?.city || rp.city || '').trim();
     const liveLoc = (rp.liveLocation || rp.mapPin || {}) as { lat?: number; lng?: number };
     const lat =
@@ -2659,7 +2985,8 @@ function findBestServicePartner(params: {
             ? liveLoc.lng
             : resolveCityCoordinates(pCity, pCountry.toLowerCase()).lng;
 
-    if (excludeSet.has(id)) continue;
+    const candidateAliases = getPartnerAliasIdsServer(id, pSvc || targetSvc);
+    if (candidateAliases.some((a) => excludeSet.has(a))) continue;
     if (approval !== 'approved' || !pOnline) continue;
     if (!isSameCountry(pCountry, targetIso)) continue;
     if (targetSvc && pSvc && pSvc !== targetSvc) continue;
@@ -2679,15 +3006,18 @@ function findBestServicePartner(params: {
       continue;
     }
 
-    const validPrefId =
-      params.preferredPartnerId && !isPlaceholderPartnerIdServer(params.preferredPartnerId)
-        ? params.preferredPartnerId
-        : undefined;
+    const pKey = normalizePhoneLast8Server(row.phone || usr?.phone || rec.mobile || rec.phone);
+    const eKey = String(row.email || usr?.email || rec.email || '').trim().toLowerCase();
+    const dedupKey = pKey ? `${pSvc || targetSvc}:p:${pKey}` : eKey ? `${pSvc || targetSvc}:e:${eKey}` : `id:${id}`;
+    const lastSeenRaw = String(rec.lastSeenIso || row.updatedAtIso || row.createdAtIso || '');
+    const lastSeenMs = Date.parse(lastSeenRaw) || 0;
+
     const dist = haversineDistanceKm(orderCoords.lat, orderCoords.lng, lat, lng);
     const sameCity = Boolean(orderCity && pCity && citiesMatch(pCity, orderCity));
     candidates.push({
       id,
       name: String(rp.businessName || row.name || rec.name || 'Partner'),
+      aliases: candidateAliases,
       serviceId: pSvc,
       countryCode: pCountry,
       city: pCity,
@@ -2699,7 +3029,10 @@ function findBestServicePartner(params: {
       lng,
       distanceKm: dist,
       sameCity,
-      isPreferred: Boolean(validPrefId && validPrefId === id),
+      isPreferred: candidateAliases.some((a) => preferredAliasSet.has(a)),
+      isRealRegistered: !id.startsWith('u_drv_') && !id.startsWith('prov-'),
+      lastSeenMs,
+      dedupKey,
     });
   }
 
@@ -2713,16 +3046,18 @@ function findBestServicePartner(params: {
       if (!isSameCountry(pCountry, targetIso)) continue;
       const pVeh = String(usr.vehicleType || usr.vehicleLabel || '');
       if (reqVehicle && !vehiclesStrictlyMatchServer(reqVehicle, pVeh, targetSvc, targetSvc)) continue;
-      const validPrefId =
-        params.preferredPartnerId && !isPlaceholderPartnerIdServer(params.preferredPartnerId)
-          ? params.preferredPartnerId
-          : undefined;
+      const candidateAliases = getPartnerAliasIdsServer(id, targetSvc);
+      if (candidateAliases.some((a) => excludeSet.has(a))) continue;
       const pCity = String(usr.city || '').trim();
       const coords = resolveDriverCoordinates(usr);
       const dist = haversineDistanceKm(orderCoords.lat, orderCoords.lng, coords.lat, coords.lng);
+      const pKey = normalizePhoneLast8Server(usr.phone);
+      const eKey = String(usr.email || '').trim().toLowerCase();
+      const dedupKey = pKey ? `${targetSvc}:p:${pKey}` : eKey ? `${targetSvc}:e:${eKey}` : `id:${id}`;
       candidates.push({
         id,
         name: String(usr.name || 'Partner'),
+        aliases: candidateAliases,
         serviceId: targetSvc,
         countryCode: pCountry,
         city: pCity,
@@ -2734,31 +3069,64 @@ function findBestServicePartner(params: {
         lng: coords.lng,
         distanceKm: dist,
         sameCity: Boolean(orderCity && pCity && citiesMatch(pCity, orderCity)),
-        isPreferred: Boolean(validPrefId && validPrefId === id),
+        isPreferred: candidateAliases.some((a) => preferredAliasSet.has(a)),
+        isRealRegistered: !id.startsWith('u_drv_') && !id.startsWith('prov-'),
+        lastSeenMs: Date.parse(String(usr.createdAt || '')) || 0,
+        dedupKey,
       });
     }
   }
 
-  // Strict KM range enforcement: keep only partners within Admin's configured radius for this service
-  const inRangeCandidates = candidates.filter((c) => c.distanceKm <= maxRadiusKm);
-  if (inRangeCandidates.length === 0) return null;
+  // Deduplicate sibling accounts (same person + same service) preferring real registered ID & latest lastSeen
+  const dedupedByKey = new Map<string, ServerPartnerCandidate>();
+  for (const c of candidates) {
+    const prev = dedupedByKey.get(c.dedupKey);
+    if (!prev) {
+      dedupedByKey.set(c.dedupKey, c);
+      continue;
+    }
+    const mergedAliases = Array.from(new Set([...prev.aliases, ...c.aliases]));
+    const pickCurrent =
+      (c.isRealRegistered && !prev.isRealRegistered) ||
+      (c.isRealRegistered === prev.isRealRegistered && c.lastSeenMs > prev.lastSeenMs);
+    const chosen = pickCurrent ? c : prev;
+    dedupedByKey.set(c.dedupKey, {
+      ...chosen,
+      aliases: mergedAliases,
+      isPreferred: prev.isPreferred || c.isPreferred,
+    });
+  }
+  const uniqueCandidates = Array.from(dedupedByKey.values());
+
+  // Strict KM range enforcement when customer supplied explicit GPS/city coordinates;
+  // when customer has no GPS/city (e.g. country-default fallback), allow same-country online partner fallback.
+  const inRangeCandidates = uniqueCandidates.filter((c) => c.distanceKm <= maxRadiusKm);
+  const countryFallbackPool =
+    inRangeCandidates.length > 0
+      ? inRangeCandidates
+      : !hasExplicitCustomerCoords && !hasRecognizedOrderCity
+        ? uniqueCandidates
+        : [];
+  if (countryFallbackPool.length === 0) return null;
 
   const requireSingleActive = targetSvc === 'taxi' || targetSvc === 'drive';
-  inRangeCandidates.sort((a, b) => {
+  countryFallbackPool.sort((a, b) => {
     if (requireSingleActive) {
       const aBusy = hasPartnerActiveRideOrderServer(a.id).hasActive;
       const bBusy = hasPartnerActiveRideOrderServer(b.id).hasActive;
       if (aBusy !== bBusy) return aBusy ? 1 : -1;
     }
     if (a.isPreferred !== b.isPreferred) return a.isPreferred ? -1 : 1;
+    if (a.isRealRegistered !== b.isRealRegistered) return a.isRealRegistered ? -1 : 1;
     if (a.sameCity !== b.sameCity) return a.sameCity ? -1 : 1;
     return a.distanceKm - b.distanceKm;
   });
 
-  const best = inRangeCandidates[0];
+  const best = countryFallbackPool[0];
   return {
     id: best.id,
     name: best.name,
+    aliases: best.aliases,
     city: best.city,
     vehicleType: best.vehicleType,
     plateNumber: best.plateNumber,
@@ -3019,6 +3387,23 @@ function mergeMasterConfig(raw?: Partial<AppMasterConfig>): AppMasterConfig {
           ? raw.headerMedia.lightWhiteOverlayMigrated
           : base.headerMedia?.lightWhiteOverlayMigrated ?? true,
     },
+    balanceVisibility: {
+      showPartnerBalance:
+        typeof raw.balanceVisibility?.showPartnerBalance === 'boolean'
+          ? raw.balanceVisibility.showPartnerBalance
+          : true,
+      showCustomerBalance:
+        typeof raw.balanceVisibility?.showCustomerBalance === 'boolean'
+          ? raw.balanceVisibility.showCustomerBalance
+          : true,
+      showCompanyBalance:
+        typeof raw.balanceVisibility?.showCompanyBalance === 'boolean'
+          ? raw.balanceVisibility.showCompanyBalance
+          : true,
+      ...(raw.balanceVisibility?.updatedAt
+        ? { updatedAt: String(raw.balanceVisibility.updatedAt) }
+        : {}),
+    },
   };
 }
 
@@ -3267,7 +3652,7 @@ function getWhatsAppCredentials(settings?: ReturnType<typeof getSettings>) {
   const phoneNumberId = String(cfg?.whatsappPhoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
   const businessNumber = String(cfg?.whatsappBusinessNumber || '').trim();
   const templateName = String(cfg?.whatsappTemplateName || process.env.WHATSAPP_TEMPLATE_NAME || '').trim();
-  const templateLang = String(process.env.WHATSAPP_TEMPLATE_LANG || 'en_US').trim();
+  const templateLang = String(process.env.WHATSAPP_TEMPLATE_LANG || 'en').trim();
   const apiVersion = String(process.env.WHATSAPP_API_VERSION || 'v21.0').trim();
   return { token, phoneNumberId, businessNumber, templateName, templateLang, apiVersion };
 }
@@ -3444,6 +3829,237 @@ async function sendWhatsAppTextMessage(
   }
 }
 
+function sanitizeWhatsAppTemplateParam(raw: unknown): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return (cleaned || '-').slice(0, 900);
+}
+
+const cachedWaHeaderMediaByPhone = new Map<string, { mediaId: string; uploadedAtMs: number }>();
+
+async function getDefaultWhatsAppHeaderMediaId(
+  phoneNumberId: string,
+  token: string,
+  apiVersion: string
+): Promise<string> {
+  const cacheKey = `${phoneNumberId}|${token.slice(-10)}`;
+  const cached = cachedWaHeaderMediaByPhone.get(cacheKey);
+  if (cached && Date.now() - cached.uploadedAtMs < 15 * 24 * 60 * 60 * 1000) {
+    return cached.mediaId;
+  }
+  const candidates = [
+    path.resolve(process.cwd(), 'public', 'pwa-192x192.png'),
+    path.resolve(process.cwd(), 'public', 'pwa-512x512.png'),
+    path.resolve(process.cwd(), 'public', 'apple-touch-icon.png'),
+  ];
+  const imgPath = candidates.find((p) => fs.existsSync(p));
+  if (!imgPath) return '';
+  try {
+    const buf = fs.readFileSync(imgPath);
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('file', new Blob([buf], { type: 'image/png' }), 'smartchoice.png');
+    const up = await fetch(`https://graph.facebook.com/${apiVersion}/${phoneNumberId}/media`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+    });
+    const upJson = (await up.json().catch(() => ({}))) as { id?: string };
+    if (up.ok && upJson.id) {
+      cachedWaHeaderMediaByPhone.set(cacheKey, { mediaId: upJson.id, uploadedAtMs: Date.now() });
+      return upJson.id;
+    }
+  } catch {
+    // non-fatal fallback below
+  }
+  return '';
+}
+
+function resolveDefaultWhatsAppHeaderImageUrl(): string {
+  const rawAppUrl = String(process.env.APP_URL || '').trim().replace(/\/$/, '');
+  if (/^https:\/\/[^/\s]+/i.test(rawAppUrl) && !rawAppUrl.includes('ais-dev-')) {
+    return `${rawAppUrl}/pwa-512x512.png`;
+  }
+  return '';
+}
+
+async function sendWhatsAppTemplateMessage(
+  phone: string,
+  templateName: string,
+  templateLang: string,
+  bodyParams: string[],
+  settings?: ReturnType<typeof getSettings>,
+  headerImageUrl?: string
+): Promise<{ ok: boolean; notConfigured?: boolean; messageId?: string; error?: string }> {
+  const { token, phoneNumberId, apiVersion } = getWhatsAppCredentials(settings);
+  if (!token || !phoneNumberId || !templateName) {
+    return {
+      ok: false,
+      notConfigured: true,
+      error: 'WhatsApp template or credentials missing.',
+    };
+  }
+  const to = normalizeE164Digits(phone);
+  if (to.length < 7) {
+    return { ok: false, error: 'Invalid international WhatsApp number.' };
+  }
+  const endpoint = `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`;
+  const effectiveHeaderImg =
+    headerImageUrl &&
+    /^https:\/\/[^/\s]+/i.test(headerImageUrl.trim()) &&
+    !headerImageUrl.includes('ais-dev-')
+      ? headerImageUrl.trim()
+      : resolveDefaultWhatsAppHeaderImageUrl();
+  const effectiveHeaderMediaId = effectiveHeaderImg
+    ? ''
+    : await getDefaultWhatsAppHeaderMediaId(phoneNumberId, token, apiVersion);
+
+  const attemptSend = async (opts: {
+    langCode: string;
+    includeBody: boolean;
+    includeHeaderImage: boolean;
+  }) => {
+    const components: Array<Record<string, unknown>> = [];
+    if (opts.includeHeaderImage && (effectiveHeaderMediaId || effectiveHeaderImg)) {
+      components.push({
+        type: 'header',
+        parameters: [
+          {
+            type: 'image',
+            image: effectiveHeaderMediaId
+              ? { id: effectiveHeaderMediaId }
+              : { link: effectiveHeaderImg },
+          },
+        ],
+      });
+    }
+    if (opts.includeBody && bodyParams.length > 0) {
+      components.push({
+        type: 'body',
+        parameters: bodyParams.map((val) => ({
+          type: 'text',
+          text: sanitizeWhatsAppTemplateParam(val),
+        })),
+      });
+    }
+    const templateObj: Record<string, unknown> = {
+      name: templateName,
+      language: { code: opts.langCode || 'en' },
+      ...(components.length > 0 ? { components } : {}),
+    };
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to,
+        type: 'template',
+        template: templateObj,
+      }),
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      messages?: Array<{ id?: string }>;
+      error?: { message?: string; code?: number };
+    };
+    if (!response.ok) {
+      return {
+        ok: false,
+        error: data.error?.message || `WhatsApp template API error (HTTP ${response.status}).`,
+        code: data.error?.code,
+      };
+    }
+    return { ok: true, messageId: data.messages?.[0]?.id };
+  };
+
+  try {
+    const primaryLang = templateLang || 'en';
+    const altLang = primaryLang === 'en' ? 'en_US' : 'en';
+    const hasImg = Boolean(effectiveHeaderMediaId || effectiveHeaderImg);
+
+    let res = await attemptSend({
+      langCode: primaryLang,
+      includeBody: bodyParams.length > 0,
+      includeHeaderImage: hasImg,
+    });
+    if (!res.ok && res.code === 132001) {
+      res = await attemptSend({
+        langCode: altLang,
+        includeBody: bodyParams.length > 0,
+        includeHeaderImage: hasImg,
+      });
+    }
+    const usedLang = res.code === 132001 ? altLang : primaryLang;
+    // Retry without dynamic image header if Meta rejects it (e.g., template has static media header)
+    if (!res.ok && hasImg && res.code !== 200) {
+      const noHdrRes = await attemptSend({
+        langCode: usedLang,
+        includeBody: bodyParams.length > 0,
+        includeHeaderImage: false,
+      });
+      if (noHdrRes.ok) return noHdrRes;
+      if (!noHdrRes.ok && noHdrRes.code === 132001) {
+        const altNoHdr = await attemptSend({
+          langCode: usedLang === 'en' ? 'en_US' : 'en',
+          includeBody: bodyParams.length > 0,
+          includeHeaderImage: false,
+        });
+        if (altNoHdr.ok) return altNoHdr;
+      }
+    }
+    // Retry parameterless only if Meta reports parameter count mismatch (#132000)
+    if (!res.ok && bodyParams.length > 0 && res.code === 132000) {
+      return await attemptSend({
+        langCode: primaryLang,
+        includeBody: false,
+        includeHeaderImage: false,
+      });
+    }
+    return res;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error calling WhatsApp Template API.',
+    };
+  }
+}
+
+async function sendWhatsAppOrderAlert(
+  phone: string,
+  bodyText: string,
+  templateParams: string[],
+  settings?: ReturnType<typeof getSettings>
+): Promise<{ ok: boolean; notConfigured?: boolean; messageId?: string; error?: string }> {
+  const creds = getWhatsAppCredentials(settings);
+  if (!creds.token || !creds.phoneNumberId) {
+    return {
+      ok: false,
+      notConfigured: true,
+      error: 'WhatsApp Cloud API credentials are not configured.',
+    };
+  }
+  if (creds.templateName) {
+    const tplRes = await sendWhatsAppTemplateMessage(
+      phone,
+      creds.templateName,
+      creds.templateLang,
+      templateParams,
+      settings
+    );
+    if (tplRes.ok) return tplRes;
+  }
+  const textRes = await sendWhatsAppTextMessage(phone, bodyText, settings);
+  if (textRes.ok) {
+    return textRes;
+  }
+  return textRes;
+}
+
 async function sendTwilioSmsTextMessage(
   phone: string,
   bodyText: string
@@ -3514,6 +4130,747 @@ function broadcastServerEvent(eventName: string, payload: unknown) {
   }
 }
 
+interface AppReleaseMeta {
+  releaseId: string;
+  versionLabel: string;
+  title: string;
+  message: string;
+  targetRole: 'all' | 'customer' | 'partner';
+  publishedAt: string;
+}
+
+const APP_PKG_VERSION = (() => {
+  try {
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return String(raw.version || '1.0.0').trim() || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+})();
+
+let cachedFingerprint: { value: string; entryScript: string; computedAt: number } | null = null;
+let lastObservedCodeFingerprint: string | null = null;
+
+function readAppReleaseMeta(): AppReleaseMeta | null {
+  try {
+    const row = db
+      .prepare("SELECT valueJson FROM admin_settings WHERE key = 'app_release_meta'")
+      .get() as { valueJson?: string } | undefined;
+    if (!row?.valueJson) return null;
+    const parsed = JSON.parse(row.valueJson) as Partial<AppReleaseMeta>;
+    const releaseId = String(parsed.releaseId || '').trim();
+    if (!releaseId) return null;
+    const targetRoleRaw = String(parsed.targetRole || 'all').toLowerCase();
+    const targetRole: 'all' | 'customer' | 'partner' =
+      targetRoleRaw === 'customer' || targetRoleRaw === 'partner' ? targetRoleRaw : 'all';
+    return {
+      releaseId,
+      versionLabel: String(parsed.versionLabel || APP_PKG_VERSION || '1.0.0').trim(),
+      title: String(parsed.title || 'New App Update Available').trim(),
+      message: String(
+        parsed.message || 'Please tap Update Now to get the latest features and improvements.'
+      ).trim(),
+      targetRole,
+      publishedAt: String(parsed.publishedAt || new Date().toISOString()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function computeCodeFingerprint(): { value: string; entryScript: string } {
+  const now = Date.now();
+  if (cachedFingerprint && now - cachedFingerprint.computedAt < 4000) {
+    return { value: cachedFingerprint.value, entryScript: cachedFingerprint.entryScript };
+  }
+
+  const distIndexPath = path.resolve(process.cwd(), 'dist', 'index.html');
+  const isProd = process.env.NODE_ENV === 'production';
+  if (isProd && fs.existsSync(distIndexPath)) {
+    try {
+      const html = fs.readFileSync(distIndexPath, 'utf8');
+      const scriptMatch = /<script[^>]+src=["']([^"']*\/assets\/[^"']+)["']/i.exec(html);
+      const entryScript = scriptMatch?.[1] || '';
+      const hash = crypto.createHash('sha256').update(html).digest('hex').slice(0, 12);
+      cachedFingerprint = { value: `prod-${hash}`, entryScript, computedAt: now };
+      return { value: cachedFingerprint.value, entryScript };
+    } catch {
+      // fall through
+    }
+  }
+
+  let maxMtime = 0;
+  let fileCount = 0;
+  const dirsToCheck = [
+    path.resolve(process.cwd(), 'src'),
+    path.resolve(process.cwd(), 'src/components'),
+    path.resolve(process.cwd(), 'src/components/admin'),
+    path.resolve(process.cwd(), 'src/utils'),
+  ];
+  const filesToCheck = [
+    path.resolve(process.cwd(), 'index.html'),
+    path.resolve(process.cwd(), 'package.json'),
+  ];
+
+  for (const f of filesToCheck) {
+    try {
+      const st = fs.statSync(f);
+      if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+      fileCount += 1;
+    } catch {
+      // ignore missing
+    }
+  }
+  for (const d of dirsToCheck) {
+    try {
+      const entries = fs.readdirSync(d, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        if (!/\.(tsx?|css|html|json)$/i.test(entry.name)) continue;
+        try {
+          const st = fs.statSync(path.join(d, entry.name));
+          if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+          fileCount += 1;
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore missing
+    }
+  }
+
+  const devHash = `${APP_PKG_VERSION}-${fileCount}-${Math.floor(maxMtime)}`;
+  cachedFingerprint = { value: `dev-${devHash}`, entryScript: '', computedAt: now };
+  return { value: cachedFingerprint.value, entryScript: '' };
+}
+
+function computeAppBuildInfo() {
+  const fp = computeCodeFingerprint();
+  const release = readAppReleaseMeta();
+  const buildSignature = release
+    ? `${fp.value}:${release.releaseId}`
+    : fp.value;
+  return {
+    ok: true,
+    appVersion: release?.versionLabel || APP_PKG_VERSION,
+    codeFingerprint: fp.value,
+    buildSignature,
+    entryScript: fp.entryScript,
+    release,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+lastObservedCodeFingerprint = computeCodeFingerprint().value;
+setInterval(() => {
+  if (sseClients.size === 0) return;
+  try {
+    cachedFingerprint = null;
+    const nextFp = computeCodeFingerprint().value;
+    if (lastObservedCodeFingerprint && nextFp !== lastObservedCodeFingerprint) {
+      lastObservedCodeFingerprint = nextFp;
+      broadcastServerEvent('app:update-available', computeAppBuildInfo());
+    } else {
+      lastObservedCodeFingerprint = nextFp;
+    }
+  } catch {
+    // ignore background stat errors
+  }
+}, 15_000);
+
+let cachedVapidKeys: { publicKey: string; privateKey: string } | null = null;
+const sentHighPriorityPushCache = new Map<string, number>();
+
+function ensurePushVapidKeys(): { publicKey: string; privateKey: string } {
+  if (cachedVapidKeys) return cachedVapidKeys;
+  const envPub = String(process.env.VAPID_PUBLIC_KEY || '').trim();
+  const envPriv = String(process.env.VAPID_PRIVATE_KEY || '').trim();
+  if (envPub && envPriv) {
+    cachedVapidKeys = { publicKey: envPub, privateKey: envPriv };
+    webpush.setVapidDetails('mailto:alerts@smartchoiceservices.ae', envPub, envPriv);
+    return cachedVapidKeys;
+  }
+  const existing = db
+    .prepare("SELECT publicKey, privateKey FROM push_vapid_keys WHERE id = 'default'")
+    .get() as { publicKey: string; privateKey: string } | undefined;
+  if (existing?.publicKey && existing?.privateKey) {
+    cachedVapidKeys = existing;
+    webpush.setVapidDetails('mailto:alerts@smartchoiceservices.ae', existing.publicKey, existing.privateKey);
+    return cachedVapidKeys;
+  }
+  const generated = webpush.generateVAPIDKeys();
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    'INSERT OR REPLACE INTO push_vapid_keys (id, publicKey, privateKey, createdAtIso) VALUES (?, ?, ?, ?)'
+  ).run('default', generated.publicKey, generated.privateKey, nowIso);
+  cachedVapidKeys = generated;
+  webpush.setVapidDetails('mailto:alerts@smartchoiceservices.ae', generated.publicKey, generated.privateKey);
+  return cachedVapidKeys;
+}
+
+try {
+  ensurePushVapidKeys();
+} catch {
+  // will retry lazily
+}
+
+interface PushSubRow {
+  endpoint: string;
+  partnerId: string | null;
+  partnerAliasesJson: string | null;
+  partnerUid: string | null;
+  serviceId: string | null;
+  countryCode: string | null;
+  vehicleType: string | null;
+  city: string | null;
+  lat: number | null;
+  lng: number | null;
+  isOnline: number;
+  approvalStatus: string | null;
+  soundEnabled: number;
+  subscriptionJson: string;
+  updatedAtIso: string;
+}
+
+async function sendHighPriorityWebPushToRow(
+  row: PushSubRow,
+  payloadObj: Record<string, unknown>
+): Promise<{ ok: boolean; expired?: boolean }> {
+  try {
+    ensurePushVapidKeys();
+    const sub = JSON.parse(row.subscriptionJson) as webpush.PushSubscription;
+    if (!sub?.endpoint) return { ok: false };
+    await webpush.sendNotification(sub, JSON.stringify(payloadObj), {
+      TTL: 120,
+      urgency: 'high',
+      topic: typeof payloadObj.topic === 'string' ? payloadObj.topic.slice(0, 32) : undefined,
+    });
+    return { ok: true };
+  } catch (err: unknown) {
+    const statusCode =
+      typeof err === 'object' && err !== null && 'statusCode' in err
+        ? Number((err as { statusCode?: unknown }).statusCode)
+        : 0;
+    if (statusCode === 404 || statusCode === 410) {
+      try {
+        db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(row.endpoint);
+      } catch {
+        // ignore cleanup error
+      }
+      return { ok: false, expired: true };
+    }
+    return { ok: false };
+  }
+}
+
+async function dispatchHighPriorityOrderPushToPartners(
+  orderObj: Record<string, unknown>
+): Promise<{ sentCount: number; matchedCount: number }> {
+  const orderId = String(orderObj.id || '').trim();
+  if (!orderId) return { sentCount: 0, matchedCount: 0 };
+  const bookingStatus = String(orderObj.bookingStatus || orderObj.status || 'pending').toLowerCase();
+  if (bookingStatus !== 'pending') return { sentCount: 0, matchedCount: 0 };
+
+  const rows = db
+    .prepare('SELECT * FROM push_subscriptions WHERE isOnline = 1')
+    .all() as PushSubRow[];
+  if (rows.length === 0) return { sentCount: 0, matchedCount: 0 };
+
+  const rawSvc = String(orderObj.rawServiceId || orderObj.serviceId || 'drive').trim();
+  const orderSvc = normalizeServiceKeyServer(rawSvc);
+  const orderCc = normalizeCountryIso(String(orderObj.countryCode || orderObj.regionCode || 'AE'));
+  const explicitPartnerId = String(orderObj.providerId || orderObj.partnerId || orderObj.driverId || '').trim();
+  const isOpenBroadcast = !explicitPartnerId || isPlaceholderPartnerIdServer(explicitPartnerId);
+
+  const rejectedSet = new Set<string>([
+    ...(Array.isArray(orderObj.rejectedPartnerIds) ? orderObj.rejectedPartnerIds.map(String) : []),
+    ...(Array.isArray(orderObj.passedBy) ? orderObj.passedBy.map(String) : []),
+    ...(Array.isArray(orderObj.rejectedDriverIds) ? orderObj.rejectedDriverIds.map(String) : []),
+  ]);
+
+  const nowMs = Date.now();
+  if (sentHighPriorityPushCache.size > 400) {
+    for (const [k, ts] of sentHighPriorityPushCache.entries()) {
+      if (nowMs - ts > 180_000) sentHighPriorityPushCache.delete(k);
+    }
+  }
+
+  const matchedRows: PushSubRow[] = [];
+  for (const row of rows) {
+    const approval = String(row.approvalStatus || 'approved').toLowerCase();
+    if (approval === 'rejected' || approval === 'blocked' || approval === 'suspended') continue;
+
+    const subCc = normalizeCountryIso(String(row.countryCode || orderCc));
+    if (orderCc && subCc && !isSameCountry(orderCc, subCc)) continue;
+
+    const subSvc = normalizeServiceKeyServer(String(row.serviceId || ''));
+    if (subSvc && orderSvc && subSvc !== orderSvc) continue;
+
+    let aliases: string[] = [];
+    try {
+      const parsed = row.partnerAliasesJson ? JSON.parse(row.partnerAliasesJson) : [];
+      if (Array.isArray(parsed)) aliases = parsed.map((x) => String(x || '').trim()).filter(Boolean);
+    } catch {
+      aliases = [];
+    }
+    if (row.partnerId) aliases.push(row.partnerId.trim());
+    if (row.partnerUid) aliases.push(row.partnerUid.trim());
+    const uniqueAliases = Array.from(new Set(aliases));
+
+    if (uniqueAliases.some((a) => rejectedSet.has(a))) continue;
+    if (!isOpenBroadcast && explicitPartnerId && !uniqueAliases.includes(explicitPartnerId)) {
+      continue;
+    }
+
+    const dedupeKey = `${row.endpoint}|${orderId}`;
+    const lastSent = sentHighPriorityPushCache.get(dedupeKey) ?? 0;
+    if (nowMs - lastSent < 90_000) continue;
+    sentHighPriorityPushCache.set(dedupeKey, nowMs);
+    matchedRows.push(row);
+  }
+
+  if (matchedRows.length === 0) return { sentCount: 0, matchedCount: 0 };
+
+  const svcLabel = String(orderObj.serviceLabel || rawSvc || 'Order').toUpperCase();
+  const customerName = String(orderObj.customerName || 'Customer');
+  const summary = String(orderObj.summary || orderObj.pickup || orderObj.vehicleLabel || 'New Order Request');
+  const amountVal = Number(orderObj.amount ?? orderObj.totalAmount ?? 0);
+  const currency = String(orderObj.currency || (orderCc === 'PK' ? 'PKR' : 'AED'));
+  const amountText = Number.isFinite(amountVal) && amountVal > 0 ? `${currency} ${amountVal.toFixed(2)}` : '';
+
+  const payload = {
+    type: 'NEW_ORDER_PUSH',
+    orderId,
+    serviceId: orderSvc || rawSvc,
+    title: `🔔 Naya Order Aaya Hai! (${svcLabel})`,
+    body: `#${orderId} · ${customerName}${amountText ? ` · Collect ${amountText}` : ''} · ${summary}`,
+    customerName,
+    amountText,
+    summary,
+    soundEnabled: true,
+    soundUrl: '/assets/iphone_bell.wav',
+    topic: `order-${orderId}`,
+    url: `/?partnerOrder=${encodeURIComponent(orderId)}&service=${encodeURIComponent(orderSvc || rawSvc)}`,
+    timestamp: nowMs,
+  };
+
+  const results = await Promise.all(
+    matchedRows.map((row) =>
+      sendHighPriorityWebPushToRow(row, {
+        ...payload,
+        soundEnabled: Boolean(row.soundEnabled),
+      })
+    )
+  );
+  const sentCount = results.filter((r) => r.ok).length;
+  return { sentCount, matchedCount: matchedRows.length };
+}
+
+const sentOrderWhatsAppCache = new Map<string, number>();
+
+interface PartnerWhatsAppTarget {
+  partnerId: string;
+  name: string;
+  whatsappNumber: string;
+  countryCode: string;
+}
+
+function resolvePartnerWhatsAppContactServer(partnerId: string): PartnerWhatsAppTarget | null {
+  const cleanId = String(partnerId || '').trim();
+  if (!cleanId) return null;
+
+  const regRow = db
+    .prepare('SELECT id, name, phone, whatsappNumber, countryCode, recordJson FROM partner_registrations WHERE id = ?')
+    .get(cleanId) as
+    | {
+        id?: string;
+        name?: string;
+        phone?: string;
+        whatsappNumber?: string;
+        countryCode?: string;
+        recordJson?: string;
+      }
+    | undefined;
+  if (regRow) {
+    let rec: Record<string, unknown> = {};
+    try {
+      rec = regRow.recordJson ? (JSON.parse(regRow.recordJson) as Record<string, unknown>) : {};
+    } catch {
+      rec = {};
+    }
+    const rp = (rec.registrationProfile || {}) as Record<string, unknown>;
+    const waCandidate = String(
+      regRow.whatsappNumber ||
+        rec.whatsappNumber ||
+        rp.whatsappNumber ||
+        regRow.phone ||
+        rec.phone ||
+        rec.mobile ||
+        ''
+    ).trim();
+    if (normalizeE164Digits(waCandidate).length >= 7) {
+      return {
+        partnerId: cleanId,
+        name: String(regRow.name || rec.name || 'Partner'),
+        whatsappNumber: waCandidate,
+        countryCode: normalizeCountryIso(String(regRow.countryCode || rec.countryCode || 'AE')) || 'AE',
+      };
+    }
+  }
+
+  const userRow = db
+    .prepare('SELECT id, name, phone, whatsappNumber, countryCode FROM users WHERE id = ?')
+    .get(cleanId) as
+    | { id?: string; name?: string; phone?: string; whatsappNumber?: string; countryCode?: string }
+    | undefined;
+  if (userRow) {
+    const waCandidate = String(userRow.whatsappNumber || userRow.phone || '').trim();
+    if (normalizeE164Digits(waCandidate).length >= 7) {
+      return {
+        partnerId: cleanId,
+        name: String(userRow.name || 'Partner'),
+        whatsappNumber: waCandidate,
+        countryCode: normalizeCountryIso(String(userRow.countryCode || 'AE')) || 'AE',
+      };
+    }
+  }
+
+  const riderRow = db
+    .prepare('SELECT id, name, countryCode, recordJson FROM delivery_riders WHERE id = ? OR riderUid = ?')
+    .get(cleanId, cleanId) as
+    | { id?: string; name?: string; countryCode?: string; recordJson?: string }
+    | undefined;
+  if (riderRow?.recordJson) {
+    try {
+      const rRec = JSON.parse(riderRow.recordJson) as Record<string, unknown>;
+      const waCandidate = String(rRec.whatsappNumber || rRec.mobile || rRec.phone || '').trim();
+      if (normalizeE164Digits(waCandidate).length >= 7) {
+        return {
+          partnerId: String(riderRow.id || cleanId),
+          name: String(riderRow.name || rRec.name || 'Delivery Rider'),
+          whatsappNumber: waCandidate,
+          countryCode: normalizeCountryIso(String(riderRow.countryCode || rRec.countryCode || 'AE')) || 'AE',
+        };
+      }
+    } catch {
+      // ignore invalid rider json
+    }
+  }
+
+  return null;
+}
+
+function findMatchingPartnersForOrderWhatsApp(orderObj: Record<string, unknown>): PartnerWhatsAppTarget[] {
+  const rawSvc = String(orderObj.rawServiceId || orderObj.serviceId || 'eats').trim();
+  const orderSvc = normalizeServiceKeyServer(rawSvc);
+  const orderCc = normalizeCountryIso(String(orderObj.countryCode || orderObj.regionCode || 'AE')) || 'AE';
+  const explicitPartnerId = String(orderObj.providerId || orderObj.partnerId || orderObj.driverId || '').trim();
+  const rejectedSet = new Set<string>([
+    ...(Array.isArray(orderObj.rejectedPartnerIds) ? orderObj.rejectedPartnerIds.map(String) : []),
+    ...(Array.isArray(orderObj.passedBy) ? orderObj.passedBy.map(String) : []),
+    ...(Array.isArray(orderObj.rejectedDriverIds) ? orderObj.rejectedDriverIds.map(String) : []),
+  ]);
+
+  if (explicitPartnerId && !isPlaceholderPartnerIdServer(explicitPartnerId)) {
+    if (rejectedSet.has(explicitPartnerId)) return [];
+    const direct = resolvePartnerWhatsAppContactServer(explicitPartnerId);
+    if (direct) return [direct];
+    if (orderSvc !== 'taxi' && orderSvc !== 'drive' && orderSvc !== 'homeservices') {
+      return [];
+    }
+  }
+
+  const regRows = db
+    .prepare('SELECT * FROM partner_registrations')
+    .all() as Array<Record<string, unknown>>;
+  const userRows = db
+    .prepare("SELECT * FROM users WHERE role = 'driver'")
+    .all() as Array<Record<string, unknown>>;
+  const userById = new Map(userRows.map((u) => [String(u.id), u]));
+
+  const reqVehicle =
+    normalizeCanonicalVehicleServer(String(orderObj.vehicleType || '')) ||
+    normalizeCanonicalVehicleServer(String(orderObj.category || orderObj.summary || ''));
+  const orderSpecialtyHint = String(orderObj.category || orderObj.summary || '');
+  const orderCity = String(orderObj.orderCity || extractCityFromText(String(orderObj.customerAddress || '')) || '').trim();
+  const orderCoords =
+    typeof orderObj.customerLat === 'number' &&
+    Number.isFinite(orderObj.customerLat) &&
+    typeof orderObj.customerLng === 'number' &&
+    Number.isFinite(orderObj.customerLng)
+      ? { lat: orderObj.customerLat, lng: orderObj.customerLng }
+      : resolveCityCoordinates(orderCity, orderCc.toLowerCase());
+  const maxRadiusKm = clampSearchRadiusKm(undefined, getServiceRadiusKmServer(orderSvc));
+
+  const targets: Array<PartnerWhatsAppTarget & { distanceKm: number }> = [];
+  const seenIds = new Set<string>();
+
+  for (const row of regRows) {
+    const id = String(row.id || '').trim();
+    if (!id || seenIds.has(id) || rejectedSet.has(id)) continue;
+    seenIds.add(id);
+    let rec: Record<string, unknown> = {};
+    try {
+      rec = row.recordJson ? (JSON.parse(String(row.recordJson)) as Record<string, unknown>) : {};
+    } catch {
+      rec = {};
+    }
+    const usr = userById.get(id);
+    const pSvc = normalizeServiceKeyServer(
+      String(row.originalServiceId || row.serviceId || rec.originalServiceId || rec.serviceId || '')
+    );
+    const approval = String(usr?.approvalStatus || row.approvalStatus || rec.approvalStatus || 'approved').toLowerCase();
+    const pCountry = normalizeCountryIso(String(row.countryCode || usr?.countryCode || rec.countryCode || ''));
+    const pOnline = usr ? Boolean(usr.isOnline) : rec.isOnline !== false;
+    if (approval !== 'approved' || !pOnline) continue;
+    if (!isSameCountry(pCountry, orderCc)) continue;
+    if (orderSvc && pSvc && pSvc !== orderSvc) continue;
+
+    const rp = (rec.registrationProfile || {}) as Record<string, unknown>;
+    const rpDrive = (rp.driveDetails || {}) as Record<string, unknown>;
+    const rpTaxi = (rp.taxiDetails || {}) as Record<string, unknown>;
+    const rpDel = (rp.deliveryDetails || {}) as Record<string, unknown>;
+    const rpHome = (rp.homeServiceDetails || {}) as Record<string, unknown>;
+    const rpSkills = Array.isArray(rpHome.skills) ? rpHome.skills.map((s) => String(s || '').trim()).filter(Boolean) : [];
+    const vd = (rec.vehicleDetails || {}) as Record<string, unknown>;
+    const pVeh = String(
+      rec.vehicleType || vd.vehicleType || rpDel.vehicleType || rpDrive.vehicleType || rpTaxi.carModel || usr?.vehicleType || ''
+    );
+    const pSpecialty = [...rpSkills, String(row.specialty || rec.specialty || '')].filter(Boolean).join(', ');
+    if ((orderSvc === 'drive' || orderSvc === 'taxi' || orderSvc === 'delivery') && reqVehicle && !vehiclesStrictlyMatchServer(reqVehicle, pVeh, orderSvc, pSvc)) {
+      continue;
+    }
+    if (orderSvc === 'homeservices' && orderSpecialtyHint && pSpecialty && !homeServiceSkillsMatchServer(pSpecialty, orderSpecialtyHint)) {
+      continue;
+    }
+
+    const waCandidate = String(
+      row.whatsappNumber ||
+        rec.whatsappNumber ||
+        rp.whatsappNumber ||
+        usr?.whatsappNumber ||
+        row.phone ||
+        rec.phone ||
+        rec.mobile ||
+        usr?.phone ||
+        ''
+    ).trim();
+    if (normalizeE164Digits(waCandidate).length < 7) continue;
+
+    const pCity = String(row.city || usr?.city || rp.city || '').trim();
+    const liveLoc = (rp.liveLocation || rp.mapPin || {}) as { lat?: number; lng?: number };
+    const lat =
+      typeof rec.currentLat === 'number' && Number.isFinite(rec.currentLat)
+        ? rec.currentLat
+        : typeof usr?.currentLat === 'number' && Number.isFinite(usr.currentLat)
+          ? usr.currentLat
+          : typeof liveLoc.lat === 'number' && Number.isFinite(liveLoc.lat)
+            ? liveLoc.lat
+            : resolveCityCoordinates(pCity, pCountry.toLowerCase()).lat;
+    const lng =
+      typeof rec.currentLng === 'number' && Number.isFinite(rec.currentLng)
+        ? rec.currentLng
+        : typeof usr?.currentLng === 'number' && Number.isFinite(usr.currentLng)
+          ? usr.currentLng
+          : typeof liveLoc.lng === 'number' && Number.isFinite(liveLoc.lng)
+            ? liveLoc.lng
+            : resolveCityCoordinates(pCity, pCountry.toLowerCase()).lng;
+    const distanceKm = haversineDistanceKm(orderCoords.lat, orderCoords.lng, lat, lng);
+    if (distanceKm > maxRadiusKm) continue;
+
+    targets.push({
+      partnerId: id,
+      name: String(rp.businessName || row.name || rec.name || 'Partner'),
+      whatsappNumber: waCandidate,
+      countryCode: pCountry || orderCc,
+      distanceKm,
+    });
+  }
+
+  return targets
+    .sort((a, b) => a.distanceKm - b.distanceKm)
+    .slice(0, 5);
+}
+
+function formatWhatsAppServiceLabel(svcId: string): string {
+  const s = normalizeServiceKeyServer(svcId);
+  if (s === 'eats') return 'Smart Eats';
+  if (s === 'spa') return 'SPA Center';
+  if (s === 'mart') return 'MART';
+  if (s === 'drive') return 'Smart Drive';
+  if (s === 'taxi') return 'Taxi Service';
+  if (s === 'homeservices') return 'Home Service';
+  if (s === 'delivery') return 'Delivery Boy';
+  return String(svcId || 'Order').toUpperCase();
+}
+
+async function dispatchOrderWhatsAppToMatchingPartners(
+  orderObj: Record<string, unknown>
+): Promise<{ sentCount: number; matchedCount: number }> {
+  const orderId = String(orderObj.id || '').trim();
+  if (!orderId) return { sentCount: 0, matchedCount: 0 };
+  const bookingStatus = String(orderObj.bookingStatus || orderObj.status || 'pending').toLowerCase();
+  if (bookingStatus !== 'pending') return { sentCount: 0, matchedCount: 0 };
+
+  const settings = getSettings();
+  if (!isWhatsAppConfigured(settings)) return { sentCount: 0, matchedCount: 0 };
+
+  const targets = findMatchingPartnersForOrderWhatsApp(orderObj);
+  if (targets.length === 0) return { sentCount: 0, matchedCount: 0 };
+
+  const nowMs = Date.now();
+  if (sentOrderWhatsAppCache.size > 500) {
+    for (const [k, ts] of sentOrderWhatsAppCache.entries()) {
+      if (nowMs - ts > 300_000) sentOrderWhatsAppCache.delete(k);
+    }
+  }
+
+  const appName = (settings.masterConfig?.appName || 'SMART CHOICE').toUpperCase();
+  const rawSvc = String(orderObj.rawServiceId || orderObj.serviceId || 'order').trim();
+  const svcLabel = String(orderObj.serviceLabel || formatWhatsAppServiceLabel(rawSvc)).toUpperCase();
+  const orderCc = normalizeCountryIso(String(orderObj.countryCode || orderObj.regionCode || 'AE')) || 'AE';
+  const currency = String(orderObj.currency || orderObj.currencyCode || getCountryCurrencyCode(orderCc));
+  const amountVal = Number(orderObj.amount ?? orderObj.totalAmount ?? 0);
+  const amountText = Number.isFinite(amountVal) && amountVal > 0 ? `${currency} ${amountVal.toFixed(2)}` : `Pending Quote (${currency})`;
+  const customerName = String(orderObj.customerName || 'Customer');
+  const address = String(orderObj.customerAddress || orderObj.address || orderObj.pickup || orderObj.orderCity || orderCc);
+  const summary = String(orderObj.summary || orderObj.vehicleLabel || 'New Service Request');
+  const paymentMethod = String(orderObj.paymentMethod || 'Cash');
+  const appUrl = String(process.env.APP_URL || '').trim();
+
+  let sentCount = 0;
+  let matchedCount = 0;
+
+  for (const target of targets) {
+    const digits = normalizeE164Digits(target.whatsappNumber);
+    if (digits.length < 7) continue;
+    const dedupeKey = `${digits}|${orderId}`;
+    const lastSent = sentOrderWhatsAppCache.get(dedupeKey) ?? 0;
+    if (nowMs - lastSent < 180_000) continue;
+    sentOrderWhatsAppCache.set(dedupeKey, nowMs);
+    matchedCount++;
+
+    const msgLines = [
+      `🔔 *${appName}: New Order Alert!*`,
+      `Order #: ${orderId}`,
+      `Service: ${svcLabel}`,
+      `Customer: ${customerName}`,
+      `Details: ${summary}`,
+      `Location: ${address}`,
+      `Amount: ${amountText} (${paymentMethod})`,
+      appUrl ? `Open app to accept: ${appUrl}` : 'Open Partner App now to accept!',
+    ];
+    const bodyText = msgLines.join('\n');
+    const templateServiceDetails = `${svcLabel} · ${summary} · ${amountText} (${paymentMethod})`;
+    const waRes = await sendWhatsAppOrderAlert(
+      target.whatsappNumber,
+      bodyText,
+      [target.name || 'Partner', orderId, templateServiceDetails, address],
+      settings
+    );
+    if (waRes.ok) sentCount++;
+
+    try {
+      db.prepare(`
+        INSERT INTO app_notifications (id, userId, role, title, message, kind, whatsappSent, whatsappMessageId, createdAt, readAt)
+        VALUES (?, ?, 'partner', ?, ?, 'info', ?, ?, ?, NULL)
+      `).run(
+        `notif_wa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        target.partnerId,
+        `New Order #${orderId}`,
+        bodyText,
+        waRes.ok ? 1 : 0,
+        waRes.messageId || null,
+        new Date().toISOString()
+      );
+    } catch {
+      // non-fatal log error
+    }
+  }
+
+  return { sentCount, matchedCount };
+}
+
+async function dispatchDeliveryRiderWhatsAppOffer(
+  dispatchOrder: Record<string, unknown>,
+  riderObj?: Record<string, unknown> | null
+): Promise<void> {
+  const orderId = String(dispatchOrder.id || '').trim();
+  const riderId = String(riderObj?.id || dispatchOrder.offeredRiderId || dispatchOrder.assignedRiderId || '').trim();
+  if (!orderId || !riderId) return;
+
+  const settings = getSettings();
+  if (!isWhatsAppConfigured(settings)) return;
+
+  const resolvedContact = resolvePartnerWhatsAppContactServer(riderId);
+  const targetPhone = String(
+    riderObj?.whatsappNumber ||
+      resolvedContact?.whatsappNumber ||
+      riderObj?.mobile ||
+      dispatchOrder.assignedRiderMobile ||
+      ''
+  ).trim();
+  const digits = normalizeE164Digits(targetPhone);
+  if (digits.length < 7) return;
+
+  const nowMs = Date.now();
+  const dedupeKey = `del|${digits}|${orderId}`;
+  const lastSent = sentOrderWhatsAppCache.get(dedupeKey) ?? 0;
+  if (nowMs - lastSent < 180_000) return;
+  sentOrderWhatsAppCache.set(dedupeKey, nowMs);
+
+  const appName = (settings.masterConfig?.appName || 'SMART CHOICE').toUpperCase();
+  const orderCc = normalizeCountryIso(String(dispatchOrder.countryCode || riderObj?.countryCode || 'AE')) || 'AE';
+  const currency = getCountryCurrencyCode(orderCc);
+  const fee = Number(dispatchOrder.deliveryCharge || 0);
+  const feeText = `${currency} ${fee.toFixed(2)}`;
+  const sourceSvc = String(dispatchOrder.sourceServiceId || 'delivery').toUpperCase();
+  const storeName = String(dispatchOrder.storeName || 'Store');
+  const customerAddress = String(dispatchOrder.customerAddress || orderCc);
+  const customerName = String(dispatchOrder.customerName || 'Customer');
+  const paymentMethod = String(dispatchOrder.paymentMethod || 'Cash');
+  const distKm = Number(dispatchOrder.distanceKm || 0);
+  const appUrl = String(process.env.APP_URL || '').trim();
+
+  const bodyText = [
+    `🛵 *${appName}: New Delivery Order!*`,
+    `Order #: ${orderId} (${sourceSvc})`,
+    `Pickup: ${storeName}`,
+    `Dropoff: ${customerAddress}`,
+    `Customer: ${customerName}`,
+    `Distance: ${distKm.toFixed(1)} KM • Fee: ${feeText} (${paymentMethod})`,
+    appUrl ? `Open Delivery App to accept: ${appUrl}` : 'Open Delivery App now to accept within 30s!',
+  ].join('\n');
+
+  const riderDisplayName = String(riderObj?.name || dispatchOrder.assignedRiderName || 'Partner');
+  const templateDeliveryService = `Delivery (${sourceSvc}) · ${distKm.toFixed(1)} KM · Fee: ${feeText} (${paymentMethod})`;
+  const waRes = await sendWhatsAppOrderAlert(
+    targetPhone,
+    bodyText,
+    [riderDisplayName, orderId, templateDeliveryService, `${storeName} -> ${customerAddress}`],
+    settings
+  );
+
+  try {
+    db.prepare(`
+      INSERT INTO app_notifications (id, userId, role, title, message, kind, whatsappSent, whatsappMessageId, createdAt, readAt)
+      VALUES (?, ?, 'delivery', ?, ?, 'info', ?, ?, ?, NULL)
+    `).run(
+      `notif_wa_del_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      riderId,
+      `New Delivery #${orderId}`,
+      bodyText,
+      waRes.ok ? 1 : 0,
+      waRes.messageId || null,
+      new Date().toISOString()
+    );
+  } catch {
+    // non-fatal log error
+  }
+}
+
 async function notifyDriverNewOrderOffAppAndLive(params: {
   driver?: Record<string, unknown> | null;
   order: Record<string, unknown>;
@@ -3521,7 +4878,13 @@ async function notifyDriverNewOrderOffAppAndLive(params: {
 }) {
   const { driver, order, settings } = params;
   const driverId = String(order.driverId || driver?.id || '');
-  const driverPhone = String(driver?.phone || '');
+  const resolvedWaTarget = driverId ? resolvePartnerWhatsAppContactServer(driverId) : null;
+  const driverWhatsapp = String(
+    driver?.whatsappNumber || resolvedWaTarget?.whatsappNumber || driver?.phone || ''
+  );
+  const driverPhone = String(driver?.phone || driverWhatsapp || '');
+  const orderCc = normalizeCountryIso(String(order.regionCode || order.countryCode || driver?.countryCode || 'AE')) || 'AE';
+  const currency = getCountryCurrencyCode(orderCc);
   const appName = (settings.masterConfig?.appName || 'SMART DRIVE').toUpperCase();
   const orderId = String(order.id);
   const pickup = String(order.pickup || '');
@@ -3532,15 +4895,30 @@ async function notifyDriverNewOrderOffAppAndLive(params: {
   const isCash = String(order.paymentMethod) === 'cash';
 
   const payoutLine = isCash
-    ? `Collect Cash ${totalAmount.toFixed(2)} AED`
-    : `Your Payout +${driverNet.toFixed(2)} AED`;
+    ? `Collect Cash ${totalAmount.toFixed(2)} ${currency}`
+    : `Your Payout +${driverNet.toFixed(2)} ${currency}`;
   const alertTitle = 'Naya Order Aaya Hai 🔔';
   const smsBody = `${appName}: Naya Order Aaya Hai! #${orderId} (${order.vehicleLabel}) • Pickup: ${pickup} • Drop: ${dropoff} • ${distanceKm} KM • ${payoutLine}. Open app to Accept / Reject.`;
 
+  const waDigits = normalizeE164Digits(driverWhatsapp);
+  if (waDigits.length >= 7) {
+    sentOrderWhatsAppCache.set(`${waDigits}|${orderId}`, Date.now());
+  }
+
   const [waRes, smsRes] = await Promise.all([
-    driverPhone
-      ? sendWhatsAppTextMessage(driverPhone, smsBody, settings)
-      : Promise.resolve({ ok: false, notConfigured: true, error: 'No driver phone' }),
+    driverWhatsapp
+      ? sendWhatsAppOrderAlert(
+          driverWhatsapp,
+          smsBody,
+          [
+            String(driver?.name || order.driverName || 'Partner'),
+            orderId,
+            `${String(order.vehicleLabel || 'Smart Drive')} · ${distanceKm} KM · ${payoutLine}`,
+            `${pickup} -> ${dropoff}`,
+          ],
+          settings
+        )
+      : Promise.resolve({ ok: false, notConfigured: true, error: 'No driver WhatsApp number' }),
     driverPhone
       ? sendTwilioSmsTextMessage(driverPhone, smsBody)
       : Promise.resolve({ ok: false, notConfigured: true, error: 'No driver phone' }),
@@ -3573,7 +4951,7 @@ async function notifyDriverNewOrderOffAppAndLive(params: {
     title: 'Naya Order Aaya Hai',
     driverId,
     driverName: String(driver?.name || order.driverName || 'Driver'),
-    driverPhone,
+    driverPhone: driverWhatsapp || driverPhone,
     whatsappSent: waRes.ok,
     whatsappNotConfigured: Boolean(waRes.notConfigured),
     smsSent: smsRes.ok,
@@ -3589,6 +4967,12 @@ async function notifyDriverNewOrderOffAppAndLive(params: {
   });
 
   mirrorSmartDriveOrderToServiceOrders(order, 'created');
+  void dispatchHighPriorityOrderPushToPartners({
+    ...order,
+    serviceId: 'drive',
+    rawServiceId: 'drive',
+    partnerId: driverId,
+  });
 
   return driverAlertStatus;
 }
@@ -3601,6 +4985,38 @@ const UNIFIED_SERVER_TRACKING_STEPS = [
   'On Delivery',
   'Delivered / Completed',
 ] as const;
+
+const SPA_SERVER_TRACKING_STEPS = [
+  'Order Placed',
+  'Partner Assigned',
+  'On The Way',
+  'Arrived',
+  'Service Started',
+  'Completed',
+] as const;
+
+function normalizeSpaOrderStageServer(targetOrder: Record<string, unknown>, nowIso: string): void {
+  const svc = String(targetOrder.rawServiceId || targetOrder.serviceId || '').trim().toLowerCase();
+  if (svc !== 'spa' && svc !== 'spa center' && !svc.startsWith('spa ')) return;
+  const st = String(targetOrder.bookingStatus || 'pending').toLowerCase();
+  if (st === 'cancelled') {
+    targetOrder.flowStageLabel = 'Cancelled';
+    return;
+  }
+  if (st === 'expired') {
+    targetOrder.flowStageLabel = 'Expired';
+    return;
+  }
+  const rawIdx = Number(targetOrder.flowStageIndex || 0);
+  const idx = st === 'completed' ? 5 : Math.max(0, Math.min(5, Number.isFinite(rawIdx) ? Math.round(rawIdx) : 0));
+  targetOrder.flowStageIndex = idx;
+  targetOrder.flowStageLabel = SPA_SERVER_TRACKING_STEPS[idx] || 'Order Placed';
+  if (idx === 4 && !targetOrder.serviceStartedAtIso) {
+    targetOrder.serviceStartedAtIso = nowIso;
+  } else if (idx < 4 && st !== 'completed' && 'serviceStartedAtIso' in targetOrder) {
+    delete targetOrder.serviceStartedAtIso;
+  }
+}
 
 function mapSmartDriveStatusToFinanceStage(statusRaw: unknown): {
   flowStageIndex: number;
@@ -4246,7 +5662,8 @@ async function startServer() {
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Content-Encoding', 'identity');
     res.flushHeaders?.();
-    res.write('event: connected\ndata: {"ok":true}\n\n');
+    const bootBuildInfo = computeAppBuildInfo();
+    res.write(`event: connected\ndata: ${JSON.stringify(bootBuildInfo)}\n\n`);
     sseClients.add(res);
     const keepAlive = setInterval(() => {
       try {
@@ -4262,13 +5679,230 @@ async function startServer() {
     });
   });
 
+  // Web Push VAPID public key & Partner High-Priority Lock-Screen Push Endpoints
+  app.get('/api/push/vapid-public-key', (_req, res) => {
+    try {
+      const keys = ensurePushVapidKeys();
+      res.json({ ok: true, publicKey: keys.publicKey });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err || 'Failed to get VAPID key') });
+    }
+  });
+
+  app.post('/api/push/subscribe', (req, res) => {
+    const body = req.body as {
+      subscription?: { endpoint?: string; keys?: Record<string, string> };
+      partnerId?: string;
+      partnerAliases?: string[];
+      partnerUid?: string;
+      serviceId?: string;
+      countryCode?: string;
+      vehicleType?: string;
+      city?: string;
+      lat?: number;
+      lng?: number;
+      isOnline?: boolean;
+      approvalStatus?: string;
+      soundEnabled?: boolean;
+    };
+    const sub = body?.subscription;
+    const endpoint = String(sub?.endpoint || '').trim();
+    if (!sub || !endpoint) {
+      res.status(400).json({ ok: false, error: 'Valid PushSubscription endpoint is required.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const aliases = Array.isArray(body.partnerAliases)
+      ? Array.from(new Set(body.partnerAliases.map((x) => String(x || '').trim()).filter(Boolean)))
+      : [];
+    const normalizedSvc = body.serviceId ? normalizeServiceKeyServer(String(body.serviceId)) : '';
+    const normalizedCc = body.countryCode ? normalizeCountryIso(String(body.countryCode)) : 'AE';
+    db.prepare(`
+      INSERT INTO push_subscriptions (
+        endpoint, partnerId, partnerAliasesJson, partnerUid, serviceId, countryCode,
+        vehicleType, city, lat, lng, isOnline, approvalStatus, soundEnabled,
+        subscriptionJson, userAgent, updatedAtIso
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(endpoint) DO UPDATE SET
+        partnerId = COALESCE(excluded.partnerId, push_subscriptions.partnerId),
+        partnerAliasesJson = excluded.partnerAliasesJson,
+        partnerUid = COALESCE(excluded.partnerUid, push_subscriptions.partnerUid),
+        serviceId = COALESCE(excluded.serviceId, push_subscriptions.serviceId),
+        countryCode = excluded.countryCode,
+        vehicleType = COALESCE(excluded.vehicleType, push_subscriptions.vehicleType),
+        city = COALESCE(excluded.city, push_subscriptions.city),
+        lat = COALESCE(excluded.lat, push_subscriptions.lat),
+        lng = COALESCE(excluded.lng, push_subscriptions.lng),
+        isOnline = excluded.isOnline,
+        approvalStatus = excluded.approvalStatus,
+        soundEnabled = excluded.soundEnabled,
+        subscriptionJson = excluded.subscriptionJson,
+        userAgent = excluded.userAgent,
+        updatedAtIso = excluded.updatedAtIso
+    `).run(
+      endpoint,
+      body.partnerId ? String(body.partnerId).trim() : null,
+      JSON.stringify(aliases),
+      body.partnerUid ? String(body.partnerUid).trim() : null,
+      normalizedSvc || null,
+      normalizedCc,
+      body.vehicleType ? String(body.vehicleType).trim() : null,
+      body.city ? String(body.city).trim() : null,
+      typeof body.lat === 'number' && Number.isFinite(body.lat) ? body.lat : null,
+      typeof body.lng === 'number' && Number.isFinite(body.lng) ? body.lng : null,
+      body.isOnline === false ? 0 : 1,
+      String(body.approvalStatus || 'approved').toLowerCase(),
+      body.soundEnabled === false ? 0 : 1,
+      JSON.stringify(sub),
+      String(req.headers['user-agent'] || '').slice(0, 240),
+      nowIso
+    );
+    res.json({ ok: true, endpoint });
+  });
+
+  app.post('/api/push/unsubscribe', (req, res) => {
+    const body = req.body as { endpoint?: string; partnerId?: string };
+    const endpoint = String(body?.endpoint || '').trim();
+    const partnerId = String(body?.partnerId || '').trim();
+    if (endpoint) {
+      db.prepare('UPDATE push_subscriptions SET isOnline = 0, updatedAtIso = ? WHERE endpoint = ?').run(
+        new Date().toISOString(),
+        endpoint
+      );
+    } else if (partnerId) {
+      db.prepare('UPDATE push_subscriptions SET isOnline = 0, updatedAtIso = ? WHERE partnerId = ? OR partnerUid = ?').run(
+        new Date().toISOString(),
+        partnerId,
+        partnerId
+      );
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/notify-order', async (req, res) => {
+    const body = req.body as { order?: Record<string, unknown> };
+    if (!body?.order || !body.order.id) {
+      res.status(400).json({ ok: false, error: 'order with id is required.' });
+      return;
+    }
+    const result = await dispatchHighPriorityOrderPushToPartners(body.order);
+    res.json({ ok: true, ...result });
+  });
+
+  app.post('/api/push/test', async (req, res) => {
+    const body = req.body as {
+      endpoint?: string;
+      partnerId?: string;
+      delayMs?: number;
+      title?: string;
+      bodyText?: string;
+    };
+    const delayMs = Math.max(0, Math.min(15_000, Number(body?.delayMs || 0)));
+    const endpoint = String(body?.endpoint || '').trim();
+    const partnerId = String(body?.partnerId || '').trim();
+    let rows: PushSubRow[] = [];
+    if (endpoint) {
+      rows = db.prepare('SELECT * FROM push_subscriptions WHERE endpoint = ?').all(endpoint) as PushSubRow[];
+    } else if (partnerId) {
+      rows = db
+        .prepare('SELECT * FROM push_subscriptions WHERE partnerId = ? OR partnerUid = ?')
+        .all(partnerId, partnerId) as PushSubRow[];
+    }
+    if (rows.length === 0) {
+      res.status(404).json({ ok: false, error: 'No active Web Push subscription found for this device.' });
+      return;
+    }
+
+    const sendTest = async () => {
+      const testId = `TEST-${Date.now().toString().slice(-5)}`;
+      const payload = {
+        type: 'NEW_ORDER_PUSH',
+        isTest: true,
+        orderId: testId,
+        serviceId: rows[0]?.serviceId || 'drive',
+        title: body?.title || '🔔 Test Lock-Screen Order Alert!',
+        body:
+          body?.bodyText ||
+          `#${testId} · High-Priority Push Working! Screen off / phone locked test alert with sound.`,
+        soundEnabled: true,
+        soundUrl: '/assets/iphone_bell.wav',
+        topic: `test-${testId}`,
+        url: '/?partnerPushTest=1',
+        timestamp: Date.now(),
+      };
+      return Promise.all(rows.map((r) => sendHighPriorityWebPushToRow(r, payload)));
+    };
+
+    if (delayMs > 0) {
+      setTimeout(() => {
+        void sendTest();
+      }, delayMs);
+      res.json({ ok: true, scheduledInMs: delayMs, targetCount: rows.length });
+      return;
+    }
+    const results = await sendTest();
+    res.json({ ok: true, sentCount: results.filter((r) => r.ok).length, targetCount: rows.length });
+  });
+
   // Bootstrap all persistent app data (PIN/face vector/OTP secrets never leaked)
   app.get('/api/bootstrap', (req, res) => {
     const users = db.prepare('SELECT * FROM users ORDER BY createdAt DESC').all() as Array<Record<string, unknown>>;
-    const formattedUsers = users.map((u) => ({
-      ...u,
-      isOnline: Boolean(u.isOnline),
-    }));
+    const regIdByKey = new Map<string, string>();
+    try {
+      const regRows = db
+        .prepare('SELECT id, phone, email, recordJson FROM partner_registrations')
+        .all() as Array<{ id?: string; phone?: string; email?: string; recordJson?: string }>;
+      for (const rr of regRows) {
+        try {
+          const parsed = rr.recordJson ? (JSON.parse(rr.recordJson) as Record<string, unknown>) : {};
+          const rp = (parsed.registrationProfile || {}) as Record<string, unknown>;
+          const vd = (parsed.vehicleDetails || {}) as Record<string, unknown>;
+          const idNum = String(rp.idNumber || vd.idNumber || parsed.idNumber || '').trim();
+          if (!idNum) continue;
+          if (rr.id) regIdByKey.set(String(rr.id), idNum);
+          if (rr.phone) regIdByKey.set(String(rr.phone).replace(/\D/g, '').slice(-9), idNum);
+          if (rr.email) regIdByKey.set(String(rr.email).trim().toLowerCase(), idNum);
+        } catch {
+          // ignore parse error
+        }
+      }
+      const riderRows = db
+        .prepare('SELECT id, recordJson FROM delivery_riders')
+        .all() as Array<{ id?: string; recordJson?: string }>;
+      for (const dr of riderRows) {
+        try {
+          const parsed = dr.recordJson ? (JSON.parse(dr.recordJson) as Record<string, unknown>) : {};
+          const idNum = String(parsed.idNumber || '').trim();
+          if (idNum && dr.id && !regIdByKey.has(String(dr.id))) {
+            regIdByKey.set(String(dr.id), idNum);
+          }
+        } catch {
+          // ignore parse error
+        }
+      }
+    } catch {
+      // ignore optional enrichment errors
+    }
+
+    const formattedUsers = users.map((u) => {
+      let idNum = String(u.idNumber || '').trim();
+      if (!idNum && typeof u.customerDocsJson === 'string' && u.customerDocsJson.trim()) {
+        try {
+          const docs = JSON.parse(u.customerDocsJson) as Record<string, unknown>;
+          idNum = String(docs.idNumber || '').trim();
+        } catch {
+          // ignore
+        }
+      }
+      if (!idNum && u.id) idNum = regIdByKey.get(String(u.id)) || '';
+      if (!idNum && u.phone) idNum = regIdByKey.get(String(u.phone).replace(/\D/g, '').slice(-9)) || '';
+      if (!idNum && u.email) idNum = regIdByKey.get(String(u.email).trim().toLowerCase()) || '';
+      return {
+        ...u,
+        ...(idNum ? { idNumber: idNum } : {}),
+        isOnline: Boolean(u.isOnline),
+      };
+    });
     const orders = (
       db.prepare('SELECT * FROM orders ORDER BY createdAt DESC').all() as Array<Record<string, unknown>>
     ).map((o) => serializeOrderRow(o));
@@ -4314,6 +5948,7 @@ async function startServer() {
       refundRequests,
       globalAutoTransactions,
       vehicles,
+      appBuildInfo: computeAppBuildInfo(),
       ...settings,
     });
   });
@@ -6066,6 +7701,66 @@ async function startServer() {
     return phoneDigitsMatch(accountPhone, inputIdentifier);
   };
 
+  const hasExplicitIntlPhonePrefix = (raw: string): boolean => {
+    const trimmed = String(raw || '').trim();
+    return trimmed.startsWith('+') || trimmed.startsWith('00');
+  };
+
+  const phoneMatchesForLogin = (
+    accountPhone: string,
+    accountCountryCode: string | undefined,
+    identifier: string,
+    rawIdentifier?: string,
+    inputCountryCode?: string,
+    inputDialCode?: string
+  ): boolean => {
+    if (!isRealPhoneCandidate(accountPhone)) return false;
+    if (phoneMatchesWithCountry(accountPhone, accountCountryCode, identifier, inputCountryCode, inputDialCode)) {
+      return true;
+    }
+    const rawTrimmed = String(rawIdentifier || identifier || '').trim();
+    if (rawTrimmed && rawTrimmed !== identifier) {
+      if (phoneMatchesWithCountry(accountPhone, accountCountryCode, rawTrimmed, inputCountryCode, inputDialCode)) {
+        return true;
+      }
+    }
+    // Support typing full international digits without pressing '+' or '00' (e.g. 923001234567)
+    const rawDigits = rawTrimmed.replace(/\D/g, '');
+    if (rawDigits.length >= 9 && !hasExplicitIntlPhonePrefix(rawTrimmed)) {
+      const acc = splitPhoneWithCountry(accountPhone, accountCountryCode);
+      if (
+        acc.dialDigits &&
+        acc.localDigits.length >= 6 &&
+        rawDigits === `${acc.dialDigits}${acc.localDigits}`
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const phoneMatchesLocalFallback = (
+    accountPhone: string,
+    accountCountryCode: string | undefined,
+    rawIdentifier: string,
+    inputCountryCode?: string,
+    inputDialCode?: string
+  ): boolean => {
+    if (!isRealPhoneCandidate(accountPhone)) return false;
+    const rawTrimmed = String(rawIdentifier || '').trim();
+    if (!rawTrimmed || hasExplicitIntlPhonePrefix(rawTrimmed)) return false;
+    const acc = splitPhoneWithCountry(accountPhone, accountCountryCode);
+    if (acc.localDigits.length < 6) return false;
+    const rawParsed = splitPhoneWithCountry(rawTrimmed);
+    const withDefaultDial = splitPhoneWithCountry(rawTrimmed, inputCountryCode, inputDialCode);
+    const rawStripped = rawTrimmed.replace(/\D/g, '').replace(/^0+/, '');
+    return (
+      (rawParsed.localDigits.length >= 6 && acc.localDigits === rawParsed.localDigits) ||
+      (withDefaultDial.localDigits.length >= 6 && acc.localDigits === withDefaultDial.localDigits) ||
+      (rawStripped.length >= 6 && acc.localDigits === rawStripped)
+    );
+  };
+
   const formatCanonicalFullPhone = (rawPhone: string, countryCodeUpper: string, explicitDial?: string): string => {
     const dial = String(explicitDial || getCountryDialCode(countryCodeUpper) || '+971').trim();
     const parsed = splitPhoneWithCountry(rawPhone, countryCodeUpper, dial);
@@ -6086,17 +7781,43 @@ async function startServer() {
     return svcId.toUpperCase();
   };
 
+  const isRealPhoneCandidate = (rawPhone?: string): boolean => {
+    const digits = String(rawPhone || '').replace(/\D/g, '');
+    if (digits.length < 6) return false;
+    if (/^0+$/.test(digits)) return false;
+    // Ignore legacy auto-generated placeholder phone numbers (+971 50 000 0000 / 500000000)
+    if (digits === '500000000' || digits === '971500000000' || digits.endsWith('500000000')) {
+      return false;
+    }
+    return true;
+  };
+
+  function formatServerConflictError(conflict: {
+    matchedBy?: 'mobile' | 'email';
+    existingRole?: string;
+    existingServiceId?: string;
+  }): string {
+    const what = conflict.matchedBy === 'email' ? 'email' : 'mobile number';
+    if (conflict.existingRole === 'partner') {
+      const svc = conflict.existingServiceId
+        ? formatServiceLabelForError(conflict.existingServiceId)
+        : 'Partner';
+      return `Already Registered — This ${what} is already used by an existing ${svc} Partner account. Please log in there or use another ${what}.`;
+    }
+    return `Already Registered — This ${what} is already registered as a Customer account. Please log in instead.`;
+  }
+
   function findServerAccountConflict(params: {
     phone?: string;
     email?: string;
     countryCode?: string;
     dialCode?: string;
     excludeId?: string;
-  }): { conflict: boolean; matchedBy?: 'mobile' | 'email'; existingRole?: string } {
+  }): { conflict: boolean; matchedBy?: 'mobile' | 'email'; existingRole?: string; existingServiceId?: string } {
     const cleanPhone = String(params.phone || '').trim();
     const cleanEmail = String(params.email || '').trim().toLowerCase();
     const excludeId = String(params.excludeId || '').trim();
-    const phoneDigits = cleanPhone.replace(/\D/g, '');
+    const inputHasRealPhone = isRealPhoneCandidate(cleanPhone);
     const ccUpper = params.countryCode ? normalizeCountryIso(params.countryCode) : undefined;
 
     const existingUsers = db
@@ -6112,7 +7833,8 @@ async function startServer() {
         return { conflict: true, matchedBy: 'email', existingRole: String(u.role || 'customer') };
       }
       if (
-        phoneDigits.length >= 6 &&
+        inputHasRealPhone &&
+        isRealPhoneCandidate(uPhone) &&
         phoneMatchesWithCountry(uPhone, uCc, cleanPhone, ccUpper, params.dialCode)
       ) {
         return { conflict: true, matchedBy: 'mobile', existingRole: String(u.role || 'customer') };
@@ -6148,13 +7870,24 @@ async function startServer() {
       const rEmail = String(r.email || recEmail || '').trim().toLowerCase();
       const rPhone = String(r.phone || recPhone || '').trim();
       if (cleanEmail && rEmail && rEmail === cleanEmail) {
-        return { conflict: true, matchedBy: 'email', existingRole: 'partner' };
+        return {
+          conflict: true,
+          matchedBy: 'email',
+          existingRole: 'partner',
+          existingServiceId: r.serviceId,
+        };
       }
       if (
-        phoneDigits.length >= 6 &&
+        inputHasRealPhone &&
+        isRealPhoneCandidate(rPhone) &&
         phoneMatchesWithCountry(rPhone, r.countryCode, cleanPhone, ccUpper, params.dialCode)
       ) {
-        return { conflict: true, matchedBy: 'mobile', existingRole: 'partner' };
+        return {
+          conflict: true,
+          matchedBy: 'mobile',
+          existingRole: 'partner',
+          existingServiceId: r.serviceId,
+        };
       }
     }
 
@@ -6169,13 +7902,14 @@ async function startServer() {
         const rPhone = String(rec.mobile || rec.phone || '').trim();
         const rCc = rec.countryCode ? String(rec.countryCode) : undefined;
         if (cleanEmail && rEmail && rEmail === cleanEmail) {
-          return { conflict: true, matchedBy: 'email', existingRole: 'partner' };
+          return { conflict: true, matchedBy: 'email', existingRole: 'partner', existingServiceId: 'delivery' };
         }
         if (
-          phoneDigits.length >= 6 &&
+          inputHasRealPhone &&
+          isRealPhoneCandidate(rPhone) &&
           phoneMatchesWithCountry(rPhone, rCc, cleanPhone, ccUpper, params.dialCode)
         ) {
-          return { conflict: true, matchedBy: 'mobile', existingRole: 'partner' };
+          return { conflict: true, matchedBy: 'mobile', existingRole: 'partner', existingServiceId: 'delivery' };
         }
       } catch {
         // ignore malformed delivery_riders row
@@ -6208,7 +7942,7 @@ async function startServer() {
         res.status(409).json({
           ok: false,
           available: false,
-          error: 'Already Registered',
+          error: formatServerConflictError(conflict),
         });
         return;
       }
@@ -6248,18 +7982,39 @@ async function startServer() {
       };
 
       const cleanName = String(body.name || '').trim();
-      const cleanPhone = String(body.phone || body.mobile || '').trim();
+      const rawPhoneInput = String(body.phone || body.mobile || '').trim();
       const cleanEmail = String(body.email || '').trim().toLowerCase();
       const password = String(body.password || '');
+      const inferredCcLower = String(
+        body.countryCode || (rawPhoneInput ? detectCountryFromPhone(rawPhoneInput)?.code : '') || 'ae'
+      ).toLowerCase();
+      const inferredCcUpper = normalizeCountryIso(inferredCcLower);
+      const cleanPhone = rawPhoneInput
+        ? formatCanonicalFullPhone(
+            rawPhoneInput,
+            inferredCcUpper,
+            body.dialCode ? String(body.dialCode) : undefined
+          )
+        : '';
       const phoneDigits = cleanPhone.replace(/\D/g, '');
+      const localPhoneLen = rawPhoneInput
+        ? splitPhoneWithCountry(rawPhoneInput, inferredCcUpper, body.dialCode).localDigits.length
+        : 0;
 
       if (cleanName.length < 2) {
         res.status(400).json({ error: 'Please enter your full name.' });
         return;
       }
-      if (phoneDigits.length < 6 && !cleanEmail) {
+      if (localPhoneLen < 6 && phoneDigits.length < 6 && !cleanEmail) {
         res.status(400).json({ error: 'Please enter a valid mobile number or email.' });
         return;
+      }
+      if (rawPhoneInput && inferredCcUpper) {
+        const regPhoneCheck = validatePhoneMatchesCountry(rawPhoneInput, inferredCcUpper);
+        if (!regPhoneCheck.ok) {
+          res.status(400).json({ error: COUNTRY_PHONE_MISMATCH_ERROR });
+          return;
+        }
       }
       if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
         res.status(400).json({ error: 'Please enter a valid email address.' });
@@ -6270,27 +8025,22 @@ async function startServer() {
         return;
       }
 
-      const inferredConflictCountry = String(
-        body.countryCode || (cleanPhone ? detectCountryFromPhone(cleanPhone)?.code : '') || ''
-      ).trim();
       const serverConflict = findServerAccountConflict({
         phone: cleanPhone,
         email: cleanEmail,
-        countryCode: inferredConflictCountry || undefined,
+        countryCode: inferredCcUpper,
         dialCode: body.dialCode,
       });
 
       if (serverConflict.conflict) {
         res.status(409).json({
           ok: false,
-          error: 'Already Registered',
+          error: formatServerConflictError(serverConflict),
         });
         return;
       }
 
-      const ccLower = String(
-        body.countryCode || (cleanPhone ? detectCountryFromPhone(cleanPhone)?.code : '') || 'ae'
-      ).toLowerCase();
+      const ccLower = inferredCcUpper.toLowerCase();
       const cleanCity = String(body.city || '').trim();
       const coords = resolveCityCoordinates(cleanCity, ccLower);
       const id =
@@ -6405,11 +8155,13 @@ async function startServer() {
     try {
       const body = (req.body || {}) as {
         identifier?: string;
+        rawIdentifier?: string;
         countryCode?: string;
         dialCode?: string;
         password?: string;
       };
       const identifier = String(body.identifier || '').trim();
+      const rawIdentifier = String(body.rawIdentifier || identifier).trim();
       const password = String(body.password || '');
       const isEmail = identifier.includes('@');
 
@@ -6417,9 +8169,16 @@ async function startServer() {
         res.status(400).json({ error: 'Please enter your mobile number or email.' });
         return;
       }
-      if (!isEmail && identifier.replace(/\D/g, '').length < 6) {
+      if (!isEmail && identifier.replace(/\D/g, '').length < 6 && rawIdentifier.replace(/\D/g, '').length < 6) {
         res.status(400).json({ error: 'Please enter a valid mobile number or email.' });
         return;
+      }
+      if (!isEmail && body.countryCode) {
+        const loginPhoneCheck = validatePhoneMatchesCountry(rawIdentifier, String(body.countryCode));
+        if (!loginPhoneCheck.ok) {
+          res.status(400).json({ error: COUNTRY_PHONE_MISMATCH_ERROR });
+          return;
+        }
       }
       if (!password) {
         res.status(400).json({ error: 'Please enter your password.' });
@@ -6427,37 +8186,72 @@ async function startServer() {
       }
 
       const customers = db
-        .prepare("SELECT id, phone, email, countryCode FROM users WHERE role = 'customer'")
+        .prepare("SELECT id, phone, email, countryCode FROM users WHERE role = 'customer' ORDER BY createdAt DESC")
         .all() as Array<Record<string, unknown>>;
 
       const cleanLower = identifier.toLowerCase();
-      const matchedSummary = customers.find((u) => {
+      let candidateSummaries = customers.filter((u) => {
         if (isEmail) {
           return String(u.email || '').trim().toLowerCase() === cleanLower;
         }
-        return phoneMatchesWithCountry(
+        return phoneMatchesForLogin(
           String(u.phone || ''),
           u.countryCode ? String(u.countryCode) : undefined,
           identifier,
+          rawIdentifier,
           body.countryCode,
           body.dialCode
         );
       });
 
-      if (!matchedSummary) {
+      // Cross-device fallback: when user logs in on a new phone without switching the default country selector
+      if (candidateSummaries.length === 0 && !isEmail && !hasExplicitIntlPhonePrefix(rawIdentifier)) {
+        candidateSummaries = customers.filter((u) =>
+          phoneMatchesLocalFallback(
+            String(u.phone || ''),
+            u.countryCode ? String(u.countryCode) : undefined,
+            rawIdentifier,
+            body.countryCode,
+            body.dialCode
+          )
+        );
+      }
+
+      if (candidateSummaries.length === 0) {
         res.status(404).json({
           error: `No customer account found for this ${isEmail ? 'email' : 'mobile number'}. Please create a customer account.`,
         });
         return;
       }
 
-      const matchedId = String(matchedSummary.id);
-      const cred = db
-        .prepare('SELECT passwordHash FROM customer_auth_credentials WHERE userId = ?')
-        .get(matchedId) as { passwordHash: string } | undefined;
+      const getCredStmt = db.prepare('SELECT passwordHash FROM customer_auth_credentials WHERE userId = ?');
+      let matchedSummary = candidateSummaries[0];
+      let cred = getCredStmt.get(String(matchedSummary.id)) as { passwordHash: string } | undefined;
 
+      if (candidateSummaries.length > 1) {
+        const verifiedCand = candidateSummaries.find((cand) => {
+          const c = getCredStmt.get(String(cand.id)) as { passwordHash: string } | undefined;
+          return Boolean(c && verifyPartnerSecret(password, c.passwordHash));
+        });
+        if (verifiedCand) {
+          matchedSummary = verifiedCand;
+          cred = getCredStmt.get(String(verifiedCand.id)) as { passwordHash: string } | undefined;
+        } else {
+          const withCredCand = candidateSummaries.find((cand) =>
+            Boolean(getCredStmt.get(String(cand.id)))
+          );
+          if (withCredCand) {
+            matchedSummary = withCredCand;
+            cred = getCredStmt.get(String(withCredCand.id)) as { passwordHash: string } | undefined;
+          }
+        }
+      }
+
+      const matchedId = String(matchedSummary.id);
       if (!cred) {
         res.status(401).json({
+          ok: false,
+          missingCredential: true,
           error: 'No password set on server for this account. Please sign in with Google or use Forgot Password.',
         });
         return;
@@ -6475,9 +8269,17 @@ async function startServer() {
         return;
       }
 
-      const status = String(matched.approvalStatus || 'pending').toLowerCase();
+      const rawCustStatus = String(matched.approvalStatus || 'approved').toLowerCase();
+      const status = rawCustStatus === 'pending' ? 'approved' : rawCustStatus;
       const rejectReason = matched.rejectionReason ? String(matched.rejectionReason) : undefined;
       const matchedCustIso = normalizeCountryIso(String(matched.countryCode || 'AE'));
+      if (matched.phone && matchedCustIso && isRealPhoneCandidate(String(matched.phone))) {
+        const storedCustCheck = validatePhoneMatchesCountry(String(matched.phone), matchedCustIso);
+        if (!storedCustCheck.ok) {
+          res.status(400).json({ error: COUNTRY_PHONE_MISMATCH_ERROR });
+          return;
+        }
+      }
       let matchedCustDocs: Record<string, unknown> = {};
       if (matched.customerDocsJson) {
         try {
@@ -6505,15 +8307,6 @@ async function startServer() {
         createdAt: String(matched.createdAt || new Date().toISOString()),
       };
 
-      if (status === 'pending') {
-        res.status(403).json({
-          ok: false,
-          approvalStatus: 'pending',
-          customer: customerPayload,
-          error: 'Your customer account is pending Admin approval. Please wait until Admin accepts your account.',
-        });
-        return;
-      }
       if (status === 'rejected' || status === 'blocked') {
         res.status(403).json({
           ok: false,
@@ -6538,16 +8331,225 @@ async function startServer() {
     }
   });
 
+  // Auth: Customer Verified Firebase Token Sync (Google & Firebase Email/Password sign-ins)
+  app.post('/api/auth/customer-firebase-sync', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        firebaseIdToken?: string;
+        countryCode?: string;
+        name?: string;
+        phone?: string;
+        city?: string;
+        photoUrl?: string;
+        verifiedPassword?: string;
+      };
+      const idToken = String(body.firebaseIdToken || '').trim();
+      if (!idToken) {
+        res.status(400).json({ error: 'Missing Firebase ID token.' });
+        return;
+      }
+      const settings = getSettings();
+      const verified = await verifyFirebaseGoogleIdTokenOnServer(idToken, settings);
+      if (!verified.ok || !verified.uid || !verified.email) {
+        res.status(401).json({ error: verified.error || 'Could not verify Firebase account token.' });
+        return;
+      }
+      const uid = String(verified.uid).trim();
+      const cleanEmail = String(verified.email).trim().toLowerCase();
+      const rawPhone = String(body.phone || '').trim();
+      const cleanPhone = rawPhone && isRealPhoneCandidate(rawPhone)
+        ? formatCanonicalFullPhone(
+            rawPhone,
+            normalizeCountryIso(String(body.countryCode || detectCountryFromPhone(rawPhone)?.code || 'AE'))
+          )
+        : '';
+      const cleanCity = String(body.city || '').trim();
+      const cleanPhoto = String(body.photoUrl || verified.photoUrl || '').trim();
+      const verifiedPassword = String(body.verifiedPassword || '');
+      const nowIso = new Date().toISOString();
+
+      const existingRow = db
+        .prepare("SELECT * FROM users WHERE (id = ? OR LOWER(TRIM(email)) = ?) AND role = 'customer' LIMIT 1")
+        .get(uid, cleanEmail) as Record<string, unknown> | undefined;
+
+      const partnerConflict = findServerAccountConflict({
+        email: cleanEmail,
+        phone: cleanPhone,
+        countryCode: body.countryCode,
+        excludeId: existingRow ? String(existingRow.id) : uid,
+      });
+      if (partnerConflict.conflict && partnerConflict.existingRole === 'partner') {
+        res.status(409).json({
+          ok: false,
+          error: formatServerConflictError(partnerConflict),
+        });
+        return;
+      }
+
+      if (existingRow) {
+        const existingId = String(existingRow.id);
+        const rawStatus = String(existingRow.approvalStatus || 'approved').toLowerCase();
+        const effectiveStatus = rawStatus === 'pending' ? 'approved' : rawStatus;
+        const rejectReason = existingRow.rejectionReason ? String(existingRow.rejectionReason) : undefined;
+        const custIso = normalizeCountryIso(String(existingRow.countryCode || body.countryCode || 'AE'));
+        const existingPhone = existingRow.phone && isRealPhoneCandidate(String(existingRow.phone))
+          ? String(existingRow.phone)
+          : '';
+        const mergedPhone = existingPhone || cleanPhone || '';
+        const mergedPhoto = String(existingRow.photo || '').trim() || cleanPhoto || IMAGES.customerAvatar;
+        const mergedCity = String(existingRow.city || '').trim() || cleanCity;
+        let rowDocs: Record<string, unknown> = {};
+        if (existingRow.customerDocsJson) {
+          try {
+            rowDocs = JSON.parse(String(existingRow.customerDocsJson)) as Record<string, unknown>;
+          } catch {
+            rowDocs = {};
+          }
+        }
+        const customerPayload = {
+          id: existingId,
+          name: String(existingRow.name || body.name || verified.displayName || cleanEmail.split('@')[0] || 'Customer'),
+          mobile: mergedPhone,
+          phone: mergedPhone,
+          email: existingRow.email ? String(existingRow.email) : cleanEmail,
+          photoUrl: mergedPhoto,
+          countryCode: custIso,
+          customerCountry: getCountryDisplayName(custIso),
+          customerCountryCode: getCountryDialCode(custIso),
+          city: mergedCity,
+          approvalStatus: effectiveStatus,
+          autoVerified: Boolean(existingRow.autoVerified),
+          ...rowDocs,
+          rejectReason,
+          createdAt: String(existingRow.createdAt || nowIso),
+        };
+        if (effectiveStatus === 'rejected' || effectiveStatus === 'blocked') {
+          res.status(403).json({
+            ok: false,
+            approvalStatus: effectiveStatus,
+            rejectReason,
+            customer: customerPayload,
+            error:
+              effectiveStatus === 'blocked'
+                ? `Your customer account is Blocked by Admin.${rejectReason ? ` Reason: ${rejectReason}` : ''}`
+                : `Your customer account was Rejected by Admin.${rejectReason ? ` Reason: ${rejectReason}` : ''}`,
+          });
+          return;
+        }
+        db.prepare(`
+          UPDATE users SET
+            isOnline = 1,
+            email = COALESCE(NULLIF(email, ''), ?),
+            phone = CASE WHEN TRIM(COALESCE(phone, '')) = '' AND ? != '' THEN ? ELSE phone END,
+            photo = CASE WHEN TRIM(COALESCE(photo, '')) = '' AND ? != '' THEN ? ELSE photo END,
+            city = CASE WHEN TRIM(COALESCE(city, '')) = '' AND ? != '' THEN ? ELSE city END
+          WHERE id = ?
+        `).run(
+          cleanEmail,
+          mergedPhone,
+          mergedPhone,
+          mergedPhoto,
+          mergedPhoto,
+          mergedCity,
+          mergedCity,
+          existingId
+        );
+        if (verifiedPassword.length >= 4) {
+          const passwordHash = hashPartnerSecret(verifiedPassword);
+          db.prepare(`
+            INSERT INTO customer_auth_credentials (userId, passwordHash, createdAt, updatedAt)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(userId) DO UPDATE SET passwordHash = excluded.passwordHash, updatedAt = excluded.updatedAt
+          `).run(existingId, passwordHash, nowIso, nowIso);
+        }
+        res.json({ ok: true, customer: customerPayload });
+        return;
+      }
+
+      const ccLower = String(
+        body.countryCode || (cleanPhone ? detectCountryFromPhone(cleanPhone)?.code : '') || 'ae'
+      ).toLowerCase();
+      const coords = resolveCityCoordinates(cleanCity, ccLower);
+      const cleanName =
+        String(body.name || verified.displayName || '').trim() ||
+        cleanEmail.split('@')[0] ||
+        'Smart Choice Customer';
+      const photo = cleanPhoto || IMAGES.customerAvatar;
+      const myReferralCode = generateReferralCodeForUser(uid, cleanName);
+      const docsJson = JSON.stringify({ source: 'firebase_email', otpVerified: Boolean(verified.emailVerified) });
+
+      db.prepare(`
+        INSERT INTO users (
+          id, role, name, phone, email, photo, countryCode, city, language,
+          approvalStatus, autoVerified, autoVerifyCheckedAt, isOnline, currentLat, currentLng, walletBalance, bonusBalance,
+          rating, referralCode, createdAt, approvedAt, customerDocsJson
+        ) VALUES (?, 'customer', ?, ?, ?, ?, ?, ?, 'en', 'approved', 1, ?, 1, ?, ?, 0, 0, 5.0, ?, ?, ?, ?)
+      `).run(
+        uid,
+        cleanName,
+        cleanPhone,
+        cleanEmail,
+        photo,
+        ccLower,
+        cleanCity,
+        nowIso,
+        coords.lat,
+        coords.lng,
+        myReferralCode,
+        nowIso,
+        nowIso,
+        docsJson
+      );
+
+      if (verifiedPassword.length >= 4) {
+        const passwordHash = hashPartnerSecret(verifiedPassword);
+        db.prepare(`
+          INSERT INTO customer_auth_credentials (userId, passwordHash, createdAt, updatedAt)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(userId) DO UPDATE SET passwordHash = excluded.passwordHash, updatedAt = excluded.updatedAt
+        `).run(uid, passwordHash, nowIso, nowIso);
+      }
+
+      const custIso = normalizeCountryIso(ccLower);
+      const customerPayload = {
+        id: uid,
+        name: cleanName,
+        mobile: cleanPhone,
+        phone: cleanPhone,
+        email: cleanEmail,
+        photoUrl: photo,
+        countryCode: custIso,
+        customerCountry: getCountryDisplayName(custIso),
+        customerCountryCode: getCountryDialCode(custIso),
+        city: cleanCity,
+        approvalStatus: 'approved',
+        autoVerified: true,
+        autoVerifyCheckedAt: nowIso,
+        source: 'firebase_email',
+        createdAt: nowIso,
+      };
+      broadcastServerEvent('customer:registered', { customer: customerPayload });
+      res.json({ ok: true, customer: customerPayload });
+    } catch (err) {
+      console.error('Customer Firebase sync error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to sync customer account right now.' });
+      }
+    }
+  });
+
   // Auth: Customer Password Reset
   app.post('/api/auth/customer-reset-password', (req, res) => {
     try {
       const body = (req.body || {}) as {
         identifier?: string;
+        rawIdentifier?: string;
         countryCode?: string;
         dialCode?: string;
         newPassword?: string;
       };
       const identifier = String(body.identifier || '').trim();
+      const rawIdentifier = String(body.rawIdentifier || identifier).trim();
       const newPassword = String(body.newPassword || '');
       const isEmail = identifier.includes('@');
 
@@ -6561,20 +8563,33 @@ async function startServer() {
       }
 
       const customers = db
-        .prepare("SELECT id, phone, email, countryCode FROM users WHERE role = 'customer'")
+        .prepare("SELECT id, phone, email, countryCode FROM users WHERE role = 'customer' ORDER BY createdAt DESC")
         .all() as Array<Record<string, unknown>>;
       const cleanLower = identifier.toLowerCase();
-      const matched = customers.find((u) =>
+      let matched = customers.find((u) =>
         isEmail
           ? String(u.email || '').trim().toLowerCase() === cleanLower
-          : phoneMatchesWithCountry(
+          : phoneMatchesForLogin(
               String(u.phone || ''),
               u.countryCode ? String(u.countryCode) : undefined,
               identifier,
+              rawIdentifier,
               body.countryCode,
               body.dialCode
             )
       );
+
+      if (!matched && !isEmail && !hasExplicitIntlPhonePrefix(rawIdentifier)) {
+        matched = customers.find((u) =>
+          phoneMatchesLocalFallback(
+            String(u.phone || ''),
+            u.countryCode ? String(u.countryCode) : undefined,
+            rawIdentifier,
+            body.countryCode,
+            body.dialCode
+          )
+        );
+      }
 
       if (!matched) {
         res.status(404).json({ error: 'No customer account found matching that mobile number or email.' });
@@ -6607,6 +8622,7 @@ async function startServer() {
         originalServiceId?: string;
         phone?: string;
         mobile?: string;
+        whatsappNumber?: string;
         email?: string;
         password?: string;
         name?: string;
@@ -6631,6 +8647,7 @@ async function startServer() {
 
       const rawPhoneInput = String(body.phone || body.mobile || '').trim();
       const rp = (body.registrationProfile || {}) as Record<string, unknown>;
+      const rawWaInput = String(body.whatsappNumber || rp.whatsappNumber || rawPhoneInput).trim();
       const cleanEmail = String(body.email || rp.email || '').trim().toLowerCase();
       const password = String(body.password || '');
       const phoneDigits = rawPhoneInput.replace(/\D/g, '');
@@ -6643,10 +8660,25 @@ async function startServer() {
         inferredCcUpper,
         body.dialCode ? String(body.dialCode) : undefined
       );
+      const waDetectedIso = detectCountryIsoFromPhone(rawWaInput) || inferredCcUpper;
+      const cleanWhatsapp = rawWaInput
+        ? formatCanonicalFullPhone(
+            rawWaInput,
+            waDetectedIso,
+            rawWaInput.startsWith('+') ? undefined : (body.dialCode ? String(body.dialCode) : undefined)
+          )
+        : cleanPhone;
 
       if (splitPhoneWithCountry(rawPhoneInput, inferredCcUpper, body.dialCode).localDigits.length < 6 && phoneDigits.length < 6) {
         res.status(400).json({ error: 'Please enter a valid mobile number.' });
         return;
+      }
+      if (rawPhoneInput && inferredCcUpper) {
+        const regPartnerPhoneCheck = validatePhoneMatchesCountry(rawPhoneInput, inferredCcUpper);
+        if (!regPartnerPhoneCheck.ok) {
+          res.status(400).json({ error: COUNTRY_PHONE_MISMATCH_ERROR });
+          return;
+        }
       }
       if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
         res.status(400).json({ error: 'Please enter a valid email address.' });
@@ -6667,7 +8699,7 @@ async function startServer() {
       if (unifiedConflict.conflict) {
         res.status(409).json({
           ok: false,
-          error: 'Already Registered',
+          error: formatServerConflictError(unifiedConflict),
         });
         return;
       }
@@ -6713,21 +8745,22 @@ async function startServer() {
 
         db.prepare(`
           INSERT INTO users (
-            id, role, name, phone, email, photo, countryCode, city, language,
+            id, role, name, phone, whatsappNumber, email, photo, countryCode, city, language,
             vehicleType, vehicleLabel, plateNumber, approvalStatus, isOnline,
             walletBalance, bonusBalance, todayEarning, weekEarning, completedTrips,
             tripBonusProgress, cashInHand, cardTotal, cashTotal, walletTotal, rating,
             currentLat, currentLng, referralCode, createdAt, approvedAt
           ) VALUES (
-            @id, 'driver', @name, @phone, @email, @photo, @countryCode, @city, @language,
-            @vehicleType, @vehicleLabel, @plateNumber, 'pending', 0,
+            @id, 'driver', @name, @phone, @whatsappNumber, @email, @photo, @countryCode, @city, @language,
+            @vehicleType, @vehicleLabel, @plateNumber, 'approved', 1,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5.0,
-            @currentLat, @currentLng, @referralCode, @createdAt, NULL
+            @currentLat, @currentLng, @referralCode, @createdAt, @createdAt
           )
         `).run({
           id,
           name: cleanName,
           phone: cleanPhone,
+          whatsappNumber: cleanWhatsapp,
           email: cleanEmail,
           photo: photoUrl,
           countryCode: ccLower,
@@ -6754,40 +8787,57 @@ async function startServer() {
         ON CONFLICT(userId) DO UPDATE SET passwordHash = excluded.passwordHash, updatedAt = excluded.updatedAt
       `).run(id, passwordHash, nowIso, nowIso);
 
+      const normalizedRegProfile = body.registrationProfile
+        ? { ...body.registrationProfile, whatsappNumber: cleanWhatsapp }
+        : { whatsappNumber: cleanWhatsapp };
+
       const regPayload: Record<string, unknown> = {
         id,
+        idAccountNumber: buildPartnerIdAccountNumber({
+          partnerId: id,
+          idNumber: String(rp.idNumber || (body.vehicleDetails as Record<string, unknown> | undefined)?.idNumber || ''),
+          serviceId: origService || rawService,
+          countryCode: ccUpper,
+        }),
         serviceId: rawService,
         originalServiceId: origService,
         name: cleanName,
         mobile: cleanPhone,
         phone: cleanPhone,
+        whatsappNumber: cleanWhatsapp,
         email: cleanEmail,
         countryCode: ccUpper,
         partnerCountry: getCountryDisplayName(ccUpper),
         partnerCountryCode: String(body.dialCode || getCountryDialCode(ccUpper)),
         partnerCity: cityStr,
         dialCode: String(body.dialCode || getCountryDialCode(ccUpper)),
-        currency: String(body.currency || 'AED'),
+        currency: String(body.currency || getCountryCurrencyCode(ccUpper)),
         city: cityStr,
         area: areaStr,
         photoUrl,
-        approvalStatus: 'pending',
+        approvalStatus: 'approved',
+        isOnline: true,
+        aliases: [id],
+        currentLat: initialCoords.lat,
+        currentLng: initialCoords.lng,
+        lastSeenIso: nowIso,
         ...(body.vehicleDetails ? { vehicleDetails: body.vehicleDetails } : {}),
-        ...(body.registrationProfile ? { registrationProfile: body.registrationProfile } : {}),
+        registrationProfile: normalizedRegProfile,
         createdAt: nowIso,
       };
 
       db.prepare(`
         INSERT OR REPLACE INTO partner_registrations (
-          id, serviceId, originalServiceId, name, phone, email, countryCode, city, area,
+          id, serviceId, originalServiceId, name, phone, whatsappNumber, email, countryCode, city, area,
           photoUrl, approvalStatus, rejectReason, moreDocsRequestNote, recordJson, createdAtIso, updatedAtIso
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', NULL, NULL, ?, ?, ?)
       `).run(
         id,
         rawService,
         origService,
         cleanName,
         cleanPhone,
+        cleanWhatsapp,
         cleanEmail,
         ccUpper,
         cityStr,
@@ -6806,6 +8856,7 @@ async function startServer() {
             name: cleanName,
             phone: cleanPhone,
             mobile: cleanPhone,
+            whatsappNumber: cleanWhatsapp,
             email: cleanEmail,
             photoUrl,
             countryCode: ccUpper,
@@ -6823,8 +8874,8 @@ async function startServer() {
                 delDetails.plateNumber ||
                 ''
             ),
-            approvalStatus: 'pending',
-            isOnline: false,
+            approvalStatus: 'approved',
+            isOnline: true,
           });
         } catch {
           // non-fatal delivery rider mirror
@@ -6835,7 +8886,7 @@ async function startServer() {
 
       res.json({
         ok: true,
-        pendingApproval: true,
+        pendingApproval: false,
         referralReward,
         partner: regPayload,
         user: createdUser ? { ...createdUser, isOnline: Boolean(createdUser.isOnline) } : regPayload,
@@ -6856,6 +8907,7 @@ async function startServer() {
     rawIdentifier?: string;
     countryCode?: string;
     dialCode?: string;
+    passwordForTieBreak?: string;
   }): {
     matchedId: string;
     matchedServiceId: string;
@@ -6878,16 +8930,44 @@ async function startServer() {
     const isEmail = identifier.includes('@');
     const cleanLower = identifier.toLowerCase();
 
-    const matchesEntry = (phoneVal: unknown, emailVal: unknown, recCountryCode?: unknown): boolean => {
+    const extractRegContact = (r: { phone: string; email?: string; recordJson?: string }) => {
+      let recEmail = r.email || '';
+      let recMobile = r.phone || '';
+      if (r.recordJson) {
+        try {
+          const parsed = JSON.parse(r.recordJson) as Record<string, unknown>;
+          const parsedRp = parsed.registrationProfile as Record<string, unknown> | undefined;
+          if (!recEmail) recEmail = String(parsed.email || parsedRp?.email || '');
+          if (!recMobile) recMobile = String(parsed.mobile || parsed.phone || '');
+        } catch {
+          // ignore
+        }
+      }
+      return { recEmail, recMobile };
+    };
+
+    const matchesEntryStrict = (phoneVal: unknown, emailVal: unknown, recCountryCode?: unknown): boolean => {
       if (isEmail) {
         return String(emailVal || '').trim().toLowerCase() === cleanLower;
       }
-      const pStr = String(phoneVal || '');
-      const ccStr = recCountryCode ? String(recCountryCode) : undefined;
-      return (
-        phoneMatchesWithCountry(pStr, ccStr, identifier, params.countryCode, params.dialCode) ||
-        (rawId !== identifier &&
-          phoneMatchesWithCountry(pStr, ccStr, rawId, params.countryCode, params.dialCode))
+      return phoneMatchesForLogin(
+        String(phoneVal || ''),
+        recCountryCode ? String(recCountryCode) : undefined,
+        identifier,
+        rawId,
+        params.countryCode,
+        params.dialCode
+      );
+    };
+
+    const matchesEntryFallback = (phoneVal: unknown, recCountryCode?: unknown): boolean => {
+      if (isEmail) return false;
+      return phoneMatchesLocalFallback(
+        String(phoneVal || ''),
+        recCountryCode ? String(recCountryCode) : undefined,
+        rawId,
+        params.countryCode,
+        params.dialCode
       );
     };
 
@@ -6906,26 +8986,10 @@ async function startServer() {
       createdAtIso: string;
     }>;
 
-    const matchingRegs = allRegs.filter((r) => {
-      let recEmail = r.email || '';
-      let recMobile = r.phone || '';
-      if (r.recordJson) {
-        try {
-          const parsed = JSON.parse(r.recordJson) as Record<string, unknown>;
-          const parsedRp = parsed.registrationProfile as Record<string, unknown> | undefined;
-          if (!recEmail) recEmail = String(parsed.email || parsedRp?.email || '');
-          if (!recMobile) recMobile = String(parsed.mobile || parsed.phone || '');
-        } catch {
-          // ignore
-        }
-      }
-      return matchesEntry(recMobile, recEmail, r.countryCode);
-    });
-
     const riderRows = db
       .prepare('SELECT id, recordJson FROM delivery_riders ORDER BY updatedAtIso DESC')
       .all() as Array<{ id: string; recordJson: string }>;
-    const matchingDeliveryRiderRow = riderRows
+    const parsedRiders = riderRows
       .map((row) => {
         try {
           return JSON.parse(row.recordJson) as Record<string, unknown>;
@@ -6933,20 +8997,63 @@ async function startServer() {
           return null;
         }
       })
-      .filter((rec): rec is Record<string, unknown> => Boolean(rec && rec.id))
-      .find((rec) => matchesEntry(rec.mobile || rec.phone, rec.email, rec.countryCode));
+      .filter((rec): rec is Record<string, unknown> => Boolean(rec && rec.id));
 
     const drivers = db
-      .prepare("SELECT id, phone, email, countryCode FROM users WHERE role = 'driver'")
+      .prepare("SELECT id, phone, email, countryCode FROM users WHERE role = 'driver' ORDER BY createdAt DESC")
       .all() as Array<Record<string, unknown>>;
-    const matchingDriverSummary = drivers.find((u) => matchesEntry(u.phone, u.email, u.countryCode));
+
+    let matchingRegs = allRegs.filter((r) => {
+      const { recEmail, recMobile } = extractRegContact(r);
+      return matchesEntryStrict(recMobile, recEmail, r.countryCode);
+    });
+    let matchingDeliveryRiderRows = parsedRiders.filter((rec) =>
+      matchesEntryStrict(rec.mobile || rec.phone, rec.email, rec.countryCode)
+    );
+    let matchingDrivers = drivers.filter((u) => matchesEntryStrict(u.phone, u.email, u.countryCode));
+
+    // Cross-device fallback: when login comes from another mobile with default country selector (+971)
+    if (
+      !isEmail &&
+      !hasExplicitIntlPhonePrefix(rawId) &&
+      matchingRegs.length === 0 &&
+      matchingDeliveryRiderRows.length === 0 &&
+      matchingDrivers.length === 0
+    ) {
+      matchingRegs = allRegs.filter((r) => {
+        const { recMobile } = extractRegContact(r);
+        return matchesEntryFallback(recMobile, r.countryCode);
+      });
+      matchingDeliveryRiderRows = parsedRiders.filter((rec) =>
+        matchesEntryFallback(rec.mobile || rec.phone, rec.countryCode)
+      );
+      matchingDrivers = drivers.filter((u) => matchesEntryFallback(u.phone, u.countryCode));
+    }
+
+    const pickByPassword = <T extends { id?: unknown }>(cands: T[]): T | undefined => {
+      if (cands.length <= 1) return cands[0];
+      const getCredStmt = db.prepare('SELECT passwordHash FROM partner_auth_credentials WHERE userId = ?');
+      if (params.passwordForTieBreak) {
+        const verified = cands.find((c) => {
+          const cr = getCredStmt.get(String(c.id || '')) as { passwordHash: string } | undefined;
+          return Boolean(cr && verifyPartnerSecret(params.passwordForTieBreak!, cr.passwordHash));
+        });
+        if (verified) return verified;
+      }
+      const withCred = cands.find((c) => Boolean(getCredStmt.get(String(c.id || ''))));
+      return withCred || cands[0];
+    };
+
+    const matchingDeliveryRiderRow = pickByPassword(matchingDeliveryRiderRows);
+    const matchingDriverSummary = pickByPassword(matchingDrivers);
 
     if (reqSvc === 'delivery') {
-      const deliveryReg = matchingRegs.find(
+      const deliveryRegs = matchingRegs.filter(
         (r) =>
           normalizePartnerServiceKey(r.serviceId) === 'delivery' ||
           normalizePartnerServiceKey(r.originalServiceId) === 'delivery'
       );
+      const deliveryReg = pickByPassword(deliveryRegs);
       if (deliveryReg) {
         return {
           matchedId: deliveryReg.id,
@@ -6985,13 +9092,14 @@ async function startServer() {
       return { matchedId: '', matchedServiceId: '' };
     }
 
-    let matchedRegSummary = matchingRegs[0];
+    let matchedRegSummary = pickByPassword(matchingRegs);
     if (reqSvc && matchingRegs.length > 0) {
-      const exactForSvc = matchingRegs.find(
+      const matchingForSvc = matchingRegs.filter(
         (r) =>
           normalizePartnerServiceKey(r.serviceId) === reqSvc ||
           normalizePartnerServiceKey(r.originalServiceId) === reqSvc
       );
+      const exactForSvc = pickByPassword(matchingForSvc);
       if (exactForSvc) {
         matchedRegSummary = exactForSvc;
       } else {
@@ -7086,10 +9194,21 @@ async function startServer() {
       if (
         !isEmail &&
         splitPhoneWithCountry(rawIdentifier, body.countryCode, body.dialCode).localDigits.length < 6 &&
-        identifier.replace(/\D/g, '').length < 6
+        identifier.replace(/\D/g, '').length < 6 &&
+        rawIdentifier.replace(/\D/g, '').length < 6
       ) {
         res.status(400).json({ error: 'Please enter a valid mobile number or email.' });
         return;
+      }
+      if (!isEmail && body.countryCode) {
+        const partnerLoginPhoneCheck = validatePhoneMatchesCountry(
+          rawIdentifier,
+          String(body.countryCode)
+        );
+        if (!partnerLoginPhoneCheck.ok) {
+          res.status(400).json({ error: COUNTRY_PHONE_MISMATCH_ERROR });
+          return;
+        }
       }
       if (!password) {
         res.status(400).json({ error: 'Please enter your password.' });
@@ -7102,6 +9221,7 @@ async function startServer() {
         rawIdentifier,
         countryCode: body.countryCode,
         dialCode: body.dialCode,
+        passwordForTieBreak: password,
       });
 
       if (found.wrongServiceError) {
@@ -7176,12 +9296,16 @@ async function startServer() {
         }
       }
 
-      const currentStatus = String(
+      const rawPartnerStatus = String(
         matchedReg?.approvalStatus ||
           matchingDriver?.approvalStatus ||
           matchedDeliveryRider?.approvalStatus ||
-          'pending'
+          'approved'
       ).toLowerCase();
+      const currentStatus =
+        rawPartnerStatus === 'pending' || rawPartnerStatus === 'more_docs_requested'
+          ? 'approved'
+          : rawPartnerStatus;
       const reasonText = String(
         matchedReg?.rejectReason || matchingDriver?.rejectionReason || ''
       ).trim();
@@ -7195,6 +9319,16 @@ async function startServer() {
             'AE'
         )
       );
+      const storedPartnerPhone = String(
+        matchedReg?.phone || matchingDriver?.phone || matchedDeliveryRider?.phone || ''
+      ).trim();
+      if (storedPartnerPhone && partnerIso && isRealPhoneCandidate(storedPartnerPhone)) {
+        const storedPartnerCheck = validatePhoneMatchesCountry(storedPartnerPhone, partnerIso);
+        if (!storedPartnerCheck.ok) {
+          res.status(400).json({ error: COUNTRY_PHONE_MISMATCH_ERROR });
+          return;
+        }
+      }
       const partnerCityVal = String(
         matchedReg?.city || matchingDriver?.city || matchedDeliveryRider?.city || ''
       );
@@ -7241,6 +9375,8 @@ async function startServer() {
           matchedReg?.photoUrl ||
           String(matchingDriver?.photo || matchedDeliveryRider?.photoUrl || ''),
         approvalStatus: currentStatus,
+        isOnline: currentStatus === 'approved',
+        lastSeenIso: new Date().toISOString(),
         autoVerified: Boolean(
           (matchedReg as Record<string, unknown> | undefined)?.autoVerified ??
             matchingDriver?.autoVerified ??
@@ -7262,15 +9398,6 @@ async function startServer() {
           ),
       };
 
-      if (currentStatus === 'pending') {
-        res.status(403).json({
-          ok: false,
-          approvalStatus: 'pending',
-          partner: partnerPayload,
-          error: 'Your new partner account is Pending Admin Approval. Please wait until Admin accepts your account.',
-        });
-        return;
-      }
       if (currentStatus === 'cancelled') {
         res.status(403).json({
           ok: false,
@@ -7279,16 +9406,6 @@ async function startServer() {
           rejectionReason: reasonText,
           partner: partnerPayload,
           error: `Your partner account registration was Cancelled by Admin.${reasonText ? ` Reason: ${reasonText}` : ''}`,
-        });
-        return;
-      }
-      if (currentStatus === 'more_docs_requested') {
-        res.status(403).json({
-          ok: false,
-          approvalStatus: 'more_docs_requested',
-          moreDocsRequestNote: moreDocsNote,
-          partner: partnerPayload,
-          error: moreDocsNote || 'Admin requested additional documents before approving your partner account.',
         });
         return;
       }
@@ -7304,9 +9421,60 @@ async function startServer() {
         return;
       }
 
+      const loginNowIso = new Date().toISOString();
+      const syncedLoginAliases = syncPartnerSiblingOnlineStateServer({
+        primaryId: matchedId,
+        serviceId: resolvedServiceId,
+        phone: String(partnerPayload.mobile || ''),
+        email: String(partnerPayload.email || ''),
+        isOnline: currentStatus === 'approved',
+        nowIso: loginNowIso,
+      });
+      partnerPayload.aliases = syncedLoginAliases;
       if (matchingDriver) {
         db.prepare('UPDATE users SET isOnline = 1 WHERE id = ?').run(matchedId);
       }
+      if (matchedReg) {
+        try {
+          const updatedRegRecord = {
+            ...parsedRecord,
+            aliases: syncedLoginAliases,
+            isOnline: true,
+            lastSeenIso: loginNowIso,
+            approvalStatus: currentStatus,
+          };
+          db.prepare('UPDATE partner_registrations SET recordJson = ?, updatedAtIso = ? WHERE id = ?').run(
+            JSON.stringify(updatedRegRecord),
+            loginNowIso,
+            matchedReg.id
+          );
+        } catch {
+          // non-fatal reg record online stamp
+        }
+      }
+      if (resolvedServiceId === 'delivery' || matchedDeliveryRider) {
+        try {
+          const riderRow = db
+            .prepare('SELECT id, recordJson FROM delivery_riders WHERE id = ?')
+            .get(matchedId) as { id: string; recordJson: string } | undefined;
+          if (riderRow) {
+            let parsedRider: Record<string, unknown> = {};
+            try {
+              parsedRider = JSON.parse(riderRow.recordJson) as Record<string, unknown>;
+            } catch {
+              parsedRider = {};
+            }
+            parsedRider.isOnline = true;
+            parsedRider.lastSeenIso = loginNowIso;
+            db.prepare(
+              'UPDATE delivery_riders SET isOnline = 1, recordJson = ?, updatedAtIso = ? WHERE id = ?'
+            ).run(JSON.stringify(parsedRider), loginNowIso, matchedId);
+          }
+        } catch {
+          // non-fatal delivery rider online stamp
+        }
+      }
+      broadcastServerEvent('partner:approval-updated', { partner: partnerPayload });
       const updatedDriver = matchingDriver
         ? (db.prepare('SELECT * FROM users WHERE id = ?').get(matchedId) as Record<string, unknown> | undefined)
         : undefined;
@@ -7449,6 +9617,447 @@ async function startServer() {
       console.error('Partner reset password error:', err);
       if (!res.headersSent) {
         res.status(500).json({ error: 'Unable to reset password right now. Please try again.' });
+      }
+    }
+  });
+
+  // Auth: Partner Verified Firebase Token Sync (Google & Firebase Email/Password sign-ins across devices)
+  app.post('/api/auth/partner-firebase-sync', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        firebaseIdToken?: string;
+        serviceId?: string;
+        countryCode?: string;
+        name?: string;
+        phone?: string;
+        photoUrl?: string;
+        city?: string;
+        verifiedPassword?: string;
+        createIfMissing?: boolean;
+      };
+      const idToken = String(body.firebaseIdToken || '').trim();
+      if (!idToken) {
+        res.status(400).json({ error: 'Missing Firebase ID token.' });
+        return;
+      }
+      const settings = getSettings();
+      const verified = await verifyFirebaseGoogleIdTokenOnServer(idToken, settings);
+      if (!verified.ok || !verified.uid || !verified.email) {
+        res.status(401).json({ error: verified.error || 'Could not verify Firebase account token.' });
+        return;
+      }
+      const uid = String(verified.uid).trim();
+      const cleanEmail = String(verified.email).trim().toLowerCase();
+      const requestedService = normalizePartnerServiceKey(body.serviceId || '');
+      if (requestedService === 'marketplace') {
+        res.status(400).json({ error: 'Marketplace is customer-only and has no Partner portal.' });
+        return;
+      }
+
+      const rawPhone = String(body.phone || '').trim();
+      const cleanPhone = rawPhone && isRealPhoneCandidate(rawPhone)
+        ? formatCanonicalFullPhone(
+            rawPhone,
+            normalizeCountryIso(String(body.countryCode || detectCountryFromPhone(rawPhone)?.code || 'AE'))
+          )
+        : '';
+      const cleanPhoto = String(body.photoUrl || verified.photoUrl || '').trim();
+      const cleanCity = String(body.city || '').trim();
+      const verifiedPassword = String(body.verifiedPassword || '');
+      const nowIso = new Date().toISOString();
+
+      // Ensure email is not registered as a Customer account
+      const custConflict = findServerAccountConflict({
+        email: cleanEmail,
+        phone: cleanPhone,
+        countryCode: body.countryCode,
+        excludeId: uid,
+      });
+      if (custConflict.conflict && custConflict.existingRole === 'customer') {
+        res.status(409).json({
+          ok: false,
+          error: formatServerConflictError(custConflict),
+        });
+        return;
+      }
+
+      // Find ANY existing partner record matching Firebase UID OR Email (across services)
+      const allRegs = db
+        .prepare('SELECT * FROM partner_registrations ORDER BY createdAtIso DESC')
+        .all() as Array<Record<string, unknown>>;
+      const matchingRegs = allRegs.filter((r) => {
+        if (String(r.id || '') === uid) return true;
+        let recEmail = String(r.email || '').trim().toLowerCase();
+        let recAliases: string[] = [];
+        if (r.recordJson) {
+          try {
+            const parsed = JSON.parse(String(r.recordJson)) as Record<string, unknown>;
+            const parsedRp = parsed.registrationProfile as Record<string, unknown> | undefined;
+            if (!recEmail) recEmail = String(parsed.email || parsedRp?.email || '').trim().toLowerCase();
+            if (Array.isArray(parsed.aliases)) {
+              recAliases = parsed.aliases.map((a) => String(a || '').trim()).filter(Boolean);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return recEmail === cleanEmail || recAliases.includes(uid);
+      });
+
+      const riderRows = db
+        .prepare('SELECT id, recordJson FROM delivery_riders ORDER BY updatedAtIso DESC')
+        .all() as Array<{ id: string; recordJson: string }>;
+      const matchingRider = riderRows
+        .map((row) => {
+          try {
+            return JSON.parse(row.recordJson) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .find(
+          (rec) =>
+            rec &&
+            (String(rec.id || '') === uid ||
+              String(rec.email || '').trim().toLowerCase() === cleanEmail)
+        );
+
+      const drivers = db
+        .prepare("SELECT * FROM users WHERE role = 'driver' ORDER BY createdAt DESC")
+        .all() as Array<Record<string, unknown>>;
+      const matchingDriver = drivers.find(
+        (u) =>
+          String(u.id || '') === uid ||
+          String(u.email || '').trim().toLowerCase() === cleanEmail
+      );
+
+      let existingReg = matchingRegs[0];
+      if (requestedService && matchingRegs.length > 0) {
+        const sameSvc = matchingRegs.find(
+          (r) =>
+            normalizePartnerServiceKey(String(r.serviceId || '')) === requestedService ||
+            normalizePartnerServiceKey(String(r.originalServiceId || '')) === requestedService
+        );
+        if (sameSvc) existingReg = sameSvc;
+      }
+
+      const existingId = String(
+        existingReg?.id || matchingRider?.id || matchingDriver?.id || ''
+      ).trim();
+
+      if (existingId) {
+        let parsedRecord: Record<string, unknown> = {};
+        if (existingReg?.recordJson) {
+          try {
+            parsedRecord = JSON.parse(String(existingReg.recordJson)) as Record<string, unknown>;
+          } catch {
+            parsedRecord = {};
+          }
+        }
+        const resolvedServiceId =
+          normalizePartnerServiceKey(
+            String(
+              existingReg?.serviceId ||
+                (matchingRider ? 'delivery' : '') ||
+                requestedService ||
+                'drive'
+            )
+          ) || 'drive';
+        const resolvedOriginalServiceId =
+          normalizePartnerServiceKey(
+            String(
+              existingReg?.originalServiceId ||
+                parsedRecord.originalServiceId ||
+                resolvedServiceId
+            )
+          ) || resolvedServiceId;
+
+        const rawStatus = String(
+          existingReg?.approvalStatus ||
+            matchingRider?.approvalStatus ||
+            matchingDriver?.approvalStatus ||
+            'approved'
+        ).toLowerCase();
+        const currentStatus =
+          rawStatus === 'pending' || rawStatus === 'more_docs_requested' ? 'approved' : rawStatus;
+        const reasonText = String(
+          existingReg?.rejectReason || matchingDriver?.rejectionReason || ''
+        ).trim();
+        const partnerIso = normalizeCountryIso(
+          String(
+            existingReg?.countryCode ||
+              matchingRider?.countryCode ||
+              matchingDriver?.countryCode ||
+              body.countryCode ||
+              'AE'
+          )
+        );
+        const existingPhone = String(
+          existingReg?.phone || matchingRider?.mobile || matchingDriver?.phone || ''
+        ).trim();
+        const mergedPhone = (isRealPhoneCandidate(existingPhone) ? existingPhone : '') || cleanPhone;
+        const mergedPhoto =
+          String(existingReg?.photoUrl || matchingRider?.photoUrl || matchingDriver?.photo || '').trim() ||
+          cleanPhoto ||
+          IMAGES.driverAvatar;
+        const partnerCityVal =
+          String(existingReg?.city || matchingRider?.city || matchingDriver?.city || '').trim() || cleanCity;
+        const mergedAliases = Array.from(
+          new Set([
+            ...(Array.isArray(parsedRecord.aliases) ? parsedRecord.aliases.map(String) : []),
+            existingId,
+            uid,
+          ].filter(Boolean))
+        );
+
+        const partnerPayload: Record<string, unknown> = {
+          ...parsedRecord,
+          id: existingId,
+          aliases: mergedAliases,
+          serviceId: resolvedServiceId,
+          originalServiceId: resolvedOriginalServiceId,
+          name: String(
+            existingReg?.name ||
+              matchingRider?.name ||
+              matchingDriver?.name ||
+              body.name ||
+              verified.displayName ||
+              cleanEmail.split('@')[0] ||
+              'Partner'
+          ),
+          mobile: mergedPhone,
+          phone: mergedPhone,
+          email: String(existingReg?.email || matchingRider?.email || matchingDriver?.email || cleanEmail).trim(),
+          countryCode: partnerIso,
+          partnerCountry: getCountryDisplayName(partnerIso),
+          partnerCountryCode: String(
+            parsedRecord.partnerCountryCode || parsedRecord.dialCode || getCountryDialCode(partnerIso)
+          ),
+          partnerCity: partnerCityVal,
+          city: partnerCityVal,
+          area: String(existingReg?.area || matchingRider?.area || ''),
+          photoUrl: mergedPhoto,
+          approvalStatus: currentStatus,
+          isOnline: currentStatus === 'approved',
+          lastSeenIso: nowIso,
+          ...(reasonText ? { rejectReason: reasonText } : {}),
+          createdAt: String(
+            parsedRecord.createdAt || existingReg?.createdAtIso || matchingDriver?.createdAt || nowIso
+          ),
+        };
+
+        if (currentStatus === 'cancelled' || currentStatus === 'blocked' || currentStatus === 'suspended' || currentStatus === 'rejected') {
+          res.status(403).json({
+            ok: false,
+            approvalStatus: currentStatus,
+            rejectReason: reasonText,
+            partner: partnerPayload,
+            error: `This partner account is ${currentStatus}.${reasonText ? ` Reason: ${reasonText}` : ' Please contact Admin.'}`,
+          });
+          return;
+        }
+
+        const syncedAliases = syncPartnerSiblingOnlineStateServer({
+          primaryId: existingId,
+          serviceId: resolvedServiceId,
+          phone: mergedPhone,
+          email: String(partnerPayload.email || cleanEmail),
+          isOnline: true,
+          nowIso,
+        });
+        partnerPayload.aliases = Array.from(new Set([...mergedAliases, ...syncedAliases]));
+
+        if (existingReg) {
+          db.prepare(`
+            UPDATE partner_registrations SET
+              email = CASE WHEN TRIM(COALESCE(email, '')) = '' AND ? != '' THEN ? ELSE email END,
+              phone = CASE WHEN TRIM(COALESCE(phone, '')) = '' AND ? != '' THEN ? ELSE phone END,
+              photoUrl = CASE WHEN TRIM(COALESCE(photoUrl, '')) = '' AND ? != '' THEN ? ELSE photoUrl END,
+              recordJson = ?,
+              updatedAtIso = ?
+            WHERE id = ?
+          `).run(
+            cleanEmail,
+            cleanEmail,
+            mergedPhone,
+            mergedPhone,
+            mergedPhoto,
+            mergedPhoto,
+            JSON.stringify({ ...parsedRecord, ...partnerPayload }),
+            nowIso,
+            existingId
+          );
+        }
+        if (matchingDriver) {
+          db.prepare(`
+            UPDATE users SET
+              isOnline = 1,
+              email = COALESCE(NULLIF(email, ''), ?),
+              phone = CASE WHEN TRIM(COALESCE(phone, '')) = '' AND ? != '' THEN ? ELSE phone END,
+              photo = CASE WHEN TRIM(COALESCE(photo, '')) = '' AND ? != '' THEN ? ELSE photo END
+            WHERE id = ?
+          `).run(cleanEmail, mergedPhone, mergedPhone, mergedPhoto, mergedPhoto, existingId);
+        }
+        if (verifiedPassword.length >= 4) {
+          const passwordHash = hashPartnerSecret(verifiedPassword);
+          db.prepare(`
+            INSERT INTO partner_auth_credentials (userId, passwordHash, createdAt, updatedAt)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(userId) DO UPDATE SET passwordHash = excluded.passwordHash, updatedAt = excluded.updatedAt
+          `).run(existingId, passwordHash, nowIso, nowIso);
+        }
+
+        broadcastServerEvent('partner:approval-updated', { partner: partnerPayload });
+        res.json({ ok: true, existing: true, partner: partnerPayload });
+        return;
+      }
+
+      if (body.createIfMissing === false) {
+        res.status(404).json({
+          ok: false,
+          error: `No partner account found for ${cleanEmail}. Please register first.`,
+        });
+        return;
+      }
+
+      const targetService = requestedService || 'drive';
+      const ccUpper = normalizeCountryIso(
+        String(body.countryCode || (cleanPhone ? detectCountryFromPhone(cleanPhone)?.code : '') || 'AE')
+      );
+      const ccLower = ccUpper.toLowerCase();
+      const coords = resolveCityCoordinates(cleanCity, ccLower);
+      const cleanName =
+        String(body.name || verified.displayName || '').trim() ||
+        cleanEmail.split('@')[0] ||
+        `${formatServiceLabelForError(targetService)} Partner`;
+      const photoUrl = cleanPhoto || IMAGES.driverAvatar;
+      const myReferralCode = generateReferralCodeForUser(uid, cleanName);
+
+      if (targetService === 'drive' || targetService === 'taxi') {
+        const spec = getResolvedVehicleSpec('car');
+        db.prepare(`
+          INSERT OR REPLACE INTO users (
+            id, role, name, phone, whatsappNumber, email, photo, countryCode, city, language,
+            vehicleType, vehicleLabel, plateNumber, approvalStatus, isOnline,
+            walletBalance, bonusBalance, todayEarning, weekEarning, completedTrips,
+            tripBonusProgress, cashInHand, cardTotal, cashTotal, walletTotal, rating,
+            currentLat, currentLng, referralCode, createdAt, approvedAt
+          ) VALUES (
+            @id, 'driver', @name, @phone, @whatsappNumber, @email, @photo, @countryCode, @city, 'en',
+            'car', @vehicleLabel, 'SC-PARTNER', 'approved', 1,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5.0,
+            @currentLat, @currentLng, @referralCode, @createdAt, @createdAt
+          )
+        `).run({
+          id: uid,
+          name: cleanName,
+          phone: cleanPhone,
+          whatsappNumber: cleanPhone,
+          email: cleanEmail,
+          photo: photoUrl,
+          countryCode: ccLower,
+          city: cleanCity,
+          vehicleLabel: spec.shortName,
+          currentLat: coords.lat,
+          currentLng: coords.lng,
+          referralCode: myReferralCode,
+          createdAt: nowIso,
+        });
+      }
+
+      const regPayload: Record<string, unknown> = {
+        id: uid,
+        idAccountNumber: buildPartnerIdAccountNumber({
+          partnerId: uid,
+          serviceId: targetService,
+          countryCode: ccUpper,
+        }),
+        serviceId: targetService,
+        originalServiceId: targetService,
+        name: cleanName,
+        mobile: cleanPhone,
+        phone: cleanPhone,
+        whatsappNumber: cleanPhone,
+        email: cleanEmail,
+        countryCode: ccUpper,
+        partnerCountry: getCountryDisplayName(ccUpper),
+        partnerCountryCode: getCountryDialCode(ccUpper),
+        partnerCity: cleanCity,
+        dialCode: getCountryDialCode(ccUpper),
+        currency: getCountryCurrencyCode(ccUpper),
+        city: cleanCity,
+        area: '',
+        photoUrl,
+        approvalStatus: 'approved',
+        isOnline: true,
+        aliases: [uid],
+        currentLat: coords.lat,
+        currentLng: coords.lng,
+        lastSeenIso: nowIso,
+        createdAt: nowIso,
+      };
+
+      db.prepare(`
+        INSERT OR REPLACE INTO partner_registrations (
+          id, serviceId, originalServiceId, name, phone, whatsappNumber, email, countryCode, city, area,
+          photoUrl, approvalStatus, rejectReason, moreDocsRequestNote, recordJson, createdAtIso, updatedAtIso
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 'approved', NULL, NULL, ?, ?, ?)
+      `).run(
+        uid,
+        targetService,
+        targetService,
+        cleanName,
+        cleanPhone,
+        cleanPhone,
+        cleanEmail,
+        ccUpper,
+        cleanCity,
+        photoUrl,
+        JSON.stringify(regPayload),
+        nowIso,
+        nowIso
+      );
+
+      if (targetService === 'delivery') {
+        try {
+          syncDeliveryRiderFromPartnerPayloadServer({
+            id: uid,
+            name: cleanName,
+            phone: cleanPhone,
+            mobile: cleanPhone,
+            whatsappNumber: cleanPhone,
+            email: cleanEmail,
+            photoUrl,
+            countryCode: ccUpper,
+            city: cleanCity || 'Dubai',
+            area: '',
+            lat: coords.lat,
+            lng: coords.lng,
+            vehicleType: 'Bike',
+            plateNumber: '',
+            approvalStatus: 'approved',
+            isOnline: true,
+          });
+        } catch {
+          // non-fatal delivery rider mirror
+        }
+      }
+
+      if (verifiedPassword.length >= 4) {
+        const passwordHash = hashPartnerSecret(verifiedPassword);
+        db.prepare(`
+          INSERT INTO partner_auth_credentials (userId, passwordHash, createdAt, updatedAt)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(userId) DO UPDATE SET passwordHash = excluded.passwordHash, updatedAt = excluded.updatedAt
+        `).run(uid, passwordHash, nowIso, nowIso);
+      }
+
+      broadcastServerEvent('partner:registered', { partner: regPayload });
+      res.json({ ok: true, existing: false, partner: regPayload });
+    } catch (err) {
+      console.error('Partner Firebase sync error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to sync partner account right now.' });
       }
     }
   });
@@ -7597,6 +10206,7 @@ async function startServer() {
       paymentMethod:
         | 'cash'
         | 'card'
+        | 'online'
         | 'apple'
         | 'wallet'
         | 'mobile_account'
@@ -7609,8 +10219,8 @@ async function startServer() {
     const customer = db.prepare('SELECT * FROM users WHERE id = ?').get(body.customerId || 'u_cust_tariq') as
       | Record<string, unknown>
       | undefined;
-    if (customer && customer.approvalStatus !== 'approved') {
-      res.status(403).json({ error: 'Account pending Admin approval before booking.' });
+    if (customer && (customer.approvalStatus === 'rejected' || customer.approvalStatus === 'blocked')) {
+      res.status(403).json({ error: 'Account restricted by Admin.' });
       return;
     }
 
@@ -7747,8 +10357,6 @@ async function startServer() {
       hour: '2-digit',
       minute: '2-digit',
     });
-    const autoRoutingOn = settings.masterConfig?.autoPaymentRoutingEnabled !== false;
-    const isInstantDigitalAuto = body.paymentMethod !== 'cash' && autoRoutingOn;
     const createdAtIso = new Date().toISOString();
 
     const newOrder = {
@@ -7771,7 +10379,8 @@ async function startServer() {
       durationMins: Math.max(1, verifiedDurationMins),
       encodedPolyline: verifiedPolyline,
       regionCode: orderRegionCode,
-      autoSettled: isInstantDigitalAuto ? 1 : 0,
+      // Settlement & commission deduction ONLY occur AFTER ride completion / receipt
+      autoSettled: 0,
       baseFare: fare.baseFare,
       distanceCharge: fare.distanceCharge,
       vatPct: fare.vatPct,
@@ -7870,30 +10479,8 @@ async function startServer() {
       );
     }
 
-    // GLOBAL AUTO PAYMENT FLOW (Fully Automatic, No Manual Click):
-    // Digital payments -> Enter Admin Global Account -> Auto Deduct Commission % -> Auto Credit remaining Driver Share straight to Driver Wallet
-    if (isInstantDigitalAuto) {
-      db.prepare('UPDATE users SET walletBalance = walletBalance + ? WHERE id = ?').run(
-        driverNet,
-        newOrder.driverId
-      );
-      db.prepare(`
-        INSERT INTO wallet_transactions (id, userId, roleScope, txType, title, subtitle, amountAed, amountText, status, bank, iban, orderId, iconName, isPositive, createdAt)
-        VALUES (?, ?, 'driver', 'Trip Earning', ?, ?, ?, ?, 'Auto Paid', 'Admin Global Account', 'Driver Wallet', ?, 'local_shipping', 1, ?)
-      `).run(
-        `tx_auto_${Date.now()}`,
-        newOrder.driverId,
-        `Auto Payout · Order #${newOrder.id}`,
-        `Auto Split (${100 - commPct}% Driver Share after ${commPct}% Comm)`,
-        driverNet,
-        `+ ${driverNet.toFixed(2)} AED`,
-        newOrder.id,
-        createdAtIso
-      );
-      upsertGlobalAutoTransactionForOrder(newOrder, 'Success');
-    } else {
-      upsertGlobalAutoTransactionForOrder(newOrder, 'Pending');
-    }
+    // Commission deduction & Driver wallet credit happen strictly AFTER receipt / order completion in PATCH /api/orders/:id
+    upsertGlobalAutoTransactionForOrder(newOrder, 'Pending');
 
     const driverAlertStatus = await notifyDriverNewOrderOffAppAndLive({
       driver,
@@ -7945,6 +10532,34 @@ async function startServer() {
     }
 
     const decliningDriverId = bodyDriverId;
+    if (action !== 'driver_decline' && (status === 'accepted' || status === 'in_transit')) {
+      const curDriveStatus = String(existing.status || 'pending').trim().toLowerCase();
+      if (curDriveStatus === 'expired' || curDriveStatus === 'cancelled') {
+        res.status(409).json({
+          ok: false,
+          code: 'ORDER_EXPIRED_OR_CANCELLED',
+          error: `Order #${id} is ${curDriveStatus} and cannot be confirmed.`,
+          order: serializeOrderRow(existing),
+        });
+        return;
+      }
+      const incomingDriverId = String(bodyDriverId || '').trim();
+      const existingDriverId = String(existing.driverId || '').trim();
+      if (
+        curDriveStatus !== 'pending' &&
+        existingDriverId &&
+        incomingDriverId &&
+        existingDriverId !== incomingDriverId
+      ) {
+        res.status(409).json({
+          ok: false,
+          code: 'ORDER_ALREADY_ACCEPTED',
+          error: `Order #${id} was already confirmed by another driver.`,
+          order: serializeOrderRow(existing),
+        });
+        return;
+      }
+    }
     if (
       action !== 'driver_decline' &&
       (status === 'accepted' || status === 'in_transit') &&
@@ -8136,7 +10751,15 @@ async function startServer() {
         // Avoid double-crediting walletBalance if digital order was already auto-settled on booking,
         // and hold driver payout in Admin Escrow if Auto Global Routing is OFF.
         const shouldSettleNow = !isCash && !alreadyAutoSettled && autoRoutingOn;
-        const walletDelta = shouldSettleNow ? driverNet : 0;
+        const adminComm = Math.max(0, Number(existing.adminCommission || 0));
+        const currentCompanyDue = Math.max(0, Number(drv.companyDue || 0));
+        const autoCutCompanyAmt = shouldSettleNow
+          ? Number(Math.min(currentCompanyDue, driverNet).toFixed(2))
+          : 0;
+        const walletDelta = shouldSettleNow
+          ? Number(Math.max(0, driverNet - autoCutCompanyAmt).toFixed(2))
+          : 0;
+        const companyDueIncrease = isCash ? adminComm : 0;
 
         db.prepare(`
           UPDATE users SET
@@ -8147,6 +10770,8 @@ async function startServer() {
             tripBonusProgress = ?,
             bonusBalance = bonusBalance + ?,
             cashInHand = cashInHand + ?,
+            companyDue = MAX(0, COALESCE(companyDue, 0) + ? - ?),
+            totalCompanyDeducted = COALESCE(totalCompanyDeducted, 0) + ?,
             cashTotal = cashTotal + ?,
             cardTotal = cardTotal + ?,
             walletTotal = walletTotal + ?
@@ -8159,6 +10784,9 @@ async function startServer() {
           hitTarget ? 0 : nextProgress,
           bonusAward,
           isCash ? totalAmt : 0,
+          companyDueIncrease,
+          autoCutCompanyAmt,
+          autoCutCompanyAmt,
           isCash ? totalAmt : 0,
           !isCash && !isWallet ? totalAmt : 0,
           isWallet ? totalAmt : 0,
@@ -8174,9 +10802,13 @@ async function startServer() {
             driverId,
             isCash ? 'Cash Payment' : 'Trip Earning',
             isCash ? `Cash Collected · Order #${id}` : `Trip Earning · Order #${id}`,
-            `${existing.pickup} ➜ ${existing.dropoff}`,
-            isCash ? totalAmt : driverNet,
-            `+ ${(isCash ? totalAmt : driverNet).toFixed(2)} AED`,
+            isCash
+              ? `${existing.pickup} ➜ ${existing.dropoff} · Company Balance +${adminComm.toFixed(2)} AED`
+              : autoCutCompanyAmt > 0
+                ? `${existing.pickup} ➜ ${existing.dropoff} · Auto-Cut -${autoCutCompanyAmt.toFixed(2)} AED`
+                : `${existing.pickup} ➜ ${existing.dropoff}`,
+            isCash ? totalAmt : walletDelta,
+            `+ ${(isCash ? totalAmt : walletDelta).toFixed(2)} AED`,
             isCash ? 'Cash In Hand' : 'Paid',
             isCash ? 'Cash' : 'Admin Global Account',
             isCash ? 'Hand Cash' : 'Driver Wallet',
@@ -8184,6 +10816,21 @@ async function startServer() {
             isCash ? 'payments' : 'local_shipping',
             new Date().toISOString()
           );
+          if (autoCutCompanyAmt > 0) {
+            db.prepare(`
+              INSERT INTO wallet_transactions (id, userId, roleScope, txType, title, subtitle, amountAed, amountText, status, bank, iban, orderId, iconName, isPositive, createdAt)
+              VALUES (?, ?, 'driver', 'Cash Payment', ?, ?, ?, ?, 'Auto Deducted', 'Company Balance Auto-Cut', 'HQ', ?, 'verified', 0, ?)
+            `).run(
+              `tx_cut_${Date.now()}_c`,
+              driverId,
+              `Company Balance Auto-Cut · Order #${id}`,
+              `Automatically deducted from trip #${id} payout`,
+              autoCutCompanyAmt,
+              `- ${autoCutCompanyAmt.toFixed(2)} AED`,
+              id,
+              new Date().toISOString()
+            );
+          }
         }
 
         const settledFlag = isCash || alreadyAutoSettled || autoRoutingOn ? 1 : 0;
@@ -8227,8 +10874,74 @@ async function startServer() {
     res.json({ ok: true, order: serialized, bonusUnlocked });
   });
 
+  function expireStalePendingOrdersServer(): void {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const pendingSvc = db
+      .prepare(
+        "SELECT id, recordJson, createdAtIso, updatedAtIso FROM service_orders WHERE bookingStatus = 'pending' AND flowStageIndex = 0"
+      )
+      .all() as Array<{ id: string; recordJson: string; createdAtIso: string; updatedAtIso: string }>;
+    for (const row of pendingSvc) {
+      let rec: Record<string, unknown>;
+      try {
+        rec = JSON.parse(row.recordJson) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const svc = normalizeServiceKeyServer(String(rec.rawServiceId || rec.serviceId || ''));
+      const isTimedQueueSvc =
+        svc === 'homeservices' || svc === 'taxi' || svc === 'drive' || svc === 'spa';
+      const deadlineMs = rec.acceptDeadlineIso ? Date.parse(String(rec.acceptDeadlineIso)) : NaN;
+      const refMs = Date.parse(
+        String(rec.lastDispatchedAtIso || rec.createdAtIso || row.createdAtIso || row.updatedAtIso || '')
+      );
+      let isExpired = false;
+      if (svc === 'spa') {
+        if (Number.isFinite(deadlineMs) && nowMs > deadlineMs + 5_000) isExpired = true;
+        else if (!Number.isFinite(deadlineMs) && Number.isFinite(refMs) && nowMs - refMs > 90_000) isExpired = true;
+      } else if (isTimedQueueSvc) {
+        if (Number.isFinite(deadlineMs) && nowMs > deadlineMs + 90_000) isExpired = true;
+        else if (Number.isFinite(refMs) && nowMs - refMs > 10 * 60 * 1000) isExpired = true;
+      } else {
+        if (Number.isFinite(deadlineMs) && nowMs > deadlineMs + 30 * 60 * 1000) isExpired = true;
+        else if (Number.isFinite(refMs) && nowMs - refMs > 30 * 60 * 1000) isExpired = true;
+      }
+      if (!isExpired) continue;
+      const expiredRec: Record<string, unknown> = {
+        ...rec,
+        bookingStatus: 'expired',
+        flowStageLabel: 'Expired',
+        expiredAtIso: nowIso,
+      };
+      db.prepare(
+        "UPDATE service_orders SET bookingStatus = 'expired', recordJson = ?, updatedAtIso = ? WHERE id = ? AND bookingStatus = 'pending' AND flowStageIndex = 0"
+      ).run(JSON.stringify(expiredRec), nowIso, row.id);
+      broadcastServerEvent('service-order:updated', { order: expiredRec });
+    }
+
+    const pendingDrive = db
+      .prepare("SELECT id, lastDispatchedAt, createdAt FROM orders WHERE status = 'pending'")
+      .all() as Array<{ id: string; lastDispatchedAt?: string; createdAt?: string }>;
+    for (const dRow of pendingDrive) {
+      const refMs = Date.parse(String(dRow.lastDispatchedAt || dRow.createdAt || ''));
+      if (Number.isFinite(refMs) && nowMs - refMs > 10 * 60 * 1000) {
+        db.prepare("UPDATE orders SET status = 'expired' WHERE id = ? AND status = 'pending'").run(dRow.id);
+        const updatedOrd = db.prepare('SELECT * FROM orders WHERE id = ?').get(dRow.id) as Record<string, unknown> | undefined;
+        if (updatedOrd) {
+          broadcastServerEvent('order:updated', { order: serializeOrderRow(updatedOrd) });
+        }
+      }
+    }
+  }
+
   // Universal Service Orders (Eats, Mart, Marketplace, Spa, Home Services, Taxi, Drive, Custom Services)
   app.get('/api/service-orders', (req, res) => {
+    try {
+      expireStalePendingOrdersServer();
+    } catch {
+      // non-fatal cleanup before read
+    }
     const filterCountry = typeof req.query.countryCode === 'string' && req.query.countryCode.trim()
       ? normalizeCountryIso(req.query.countryCode)
       : '';
@@ -8301,12 +11014,10 @@ async function startServer() {
     if (!hasSellerOverride) {
       let explicitValid = false;
       if (!isPlaceholderPid) {
-        const regRow = db
-          .prepare('SELECT * FROM partner_registrations WHERE id = ?')
-          .get(pid) as Record<string, unknown> | undefined;
-        const usrRow = db
-          .prepare('SELECT * FROM users WHERE id = ?')
-          .get(pid) as Record<string, unknown> | undefined;
+        const matchedExplicit = findBestPrimaryPartnerRowByIdOrAliasServer(pid, rawServiceId);
+        const regRow = matchedExplicit.regRow;
+        const usrRow = matchedExplicit.usrRow;
+        const resolvedPid = matchedExplicit.resolvedId || pid;
         const partnerCc = String(regRow?.countryCode || usrRow?.countryCode || '');
         if (partnerCc && !isSameCountry(partnerCc, orderCc)) {
           res.status(400).json({
@@ -8323,8 +11034,10 @@ async function startServer() {
           } catch {
             rec = {};
           }
-          const pOnline = usrRow ? Boolean(usrRow.isOnline) : rec.isOnline === true;
-          const pApproved = String(usrRow?.approvalStatus || regRow?.approvalStatus || '').toLowerCase() === 'approved';
+          const pOnline = usrRow ? Boolean(usrRow.isOnline) : rec.isOnline !== false;
+          const rawPApproval = String(usrRow?.approvalStatus || regRow?.approvalStatus || 'approved').toLowerCase();
+          const pApproved =
+            rawPApproval === 'approved' || rawPApproval === 'pending' || rawPApproval === 'more_docs_requested';
           const pSvc = normalizeServiceKeyServer(
             String(regRow?.originalServiceId || regRow?.serviceId || rec.originalServiceId || rec.serviceId || rawServiceId)
           );
@@ -8352,7 +11065,7 @@ async function startServer() {
           const maxRadiusKm = getServiceRadiusKmServer(targetSvc);
           const isRideBusy =
             (targetSvc === 'taxi' || targetSvc === 'drive') &&
-            hasPartnerActiveRideOrderServer(pid, id).hasActive;
+            hasPartnerActiveRideOrderServer(resolvedPid, id).hasActive;
           const isVehicleSvc = targetSvc === 'drive' || targetSvc === 'taxi' || targetSvc === 'delivery';
           const orderSpecHint = String(orderWithCountry.category || orderWithCountry.summary || '');
           const skillMatches =
@@ -8360,13 +11073,16 @@ async function startServer() {
             !pSpec ||
             !orderSpecHint ||
             homeServiceSkillsMatchServer(pSpec, orderSpecHint);
-          const orderCoordsForCheck =
+          const hasExplicitOrderCoords =
             typeof orderWithCountry.customerLat === 'number' &&
             Number.isFinite(orderWithCountry.customerLat) &&
             typeof orderWithCountry.customerLng === 'number' &&
-            Number.isFinite(orderWithCountry.customerLng)
-              ? { lat: orderWithCountry.customerLat, lng: orderWithCountry.customerLng }
-              : resolveCityCoordinates(orderCityStr, orderCc.toLowerCase());
+            Number.isFinite(orderWithCountry.customerLng) &&
+            orderWithCountry.hasExplicitLocation !== false;
+          const hasExplicitOrderCity = Boolean(orderCityStr);
+          const orderCoordsForCheck = hasExplicitOrderCoords
+            ? { lat: orderWithCountry.customerLat as number, lng: orderWithCountry.customerLng as number }
+            : resolveCityCoordinates(orderCityStr, orderCc.toLowerCase());
           const pCoordsForCheck = resolveDriverCoordinates({
             currentLat: rec.currentLat ?? usrRow?.currentLat,
             currentLng: rec.currentLng ?? usrRow?.currentLng,
@@ -8379,28 +11095,38 @@ async function startServer() {
             pCoordsForCheck.lat,
             pCoordsForCheck.lng
           );
+          const withinKmOrNoExplicitLocation =
+            explicitDistKm <= maxRadiusKm || (!hasExplicitOrderCoords && !hasExplicitOrderCity);
           explicitValid =
             !isRideBusy &&
             pOnline &&
             pApproved &&
-            explicitDistKm <= maxRadiusKm &&
+            withinKmOrNoExplicitLocation &&
             skillMatches &&
             (!targetSvc || !pSvc || pSvc === targetSvc) &&
             (!isVehicleSvc || !requestedVeh || vehiclesStrictlyMatchServer(requestedVeh, pVeh, targetSvc, pSvc || targetSvc));
+          if (explicitValid) {
+            orderWithCountry.partnerId = resolvedPid;
+            orderWithCountry.partnerAliases = getPartnerAliasIdsServer(resolvedPid, rawServiceId);
+          }
         }
       }
 
       if (!explicitValid) {
+        const hasExplicitLatLng =
+          typeof orderWithCountry.customerLat === 'number' &&
+          Number.isFinite(orderWithCountry.customerLat) &&
+          typeof orderWithCountry.customerLng === 'number' &&
+          Number.isFinite(orderWithCountry.customerLng) &&
+          orderWithCountry.hasExplicitLocation !== false;
         const serverBest = findBestServicePartner({
           serviceId,
           rawServiceId,
           countryCode: orderCc,
           city: orderCityStr,
           address: String(orderWithCountry.customerAddress || ''),
-          customerLat:
-            typeof orderWithCountry.customerLat === 'number' ? orderWithCountry.customerLat : undefined,
-          customerLng:
-            typeof orderWithCountry.customerLng === 'number' ? orderWithCountry.customerLng : undefined,
+          customerLat: hasExplicitLatLng ? (orderWithCountry.customerLat as number) : undefined,
+          customerLng: hasExplicitLatLng ? (orderWithCountry.customerLng as number) : undefined,
           maxRadiusKm: getServiceRadiusKmServer(rawServiceId || serviceId),
           vehicleType: requestedVeh,
           specialtyHint: String(orderWithCountry.category || orderWithCountry.summary || ''),
@@ -8412,6 +11138,7 @@ async function startServer() {
         if (serverBest) {
           orderWithCountry.partnerId = serverBest.id;
           orderWithCountry.partnerName = serverBest.name;
+          orderWithCountry.partnerAliases = serverBest.aliases;
           if (serverBest.vehicleType && !orderWithCountry.vehicleType) {
             orderWithCountry.vehicleType = serverBest.vehicleType;
           }
@@ -8420,12 +11147,13 @@ async function startServer() {
           }
         } else {
           orderWithCountry.partnerId = '';
+          orderWithCountry.partnerAliases = [];
         }
       }
     }
 
     const effectiveSvcKey = String(rawServiceId || serviceId || '').trim().toLowerCase();
-    const has30sAlertWindow =
+    const has60sAlertWindow =
       effectiveSvcKey === 'homeservices' ||
       effectiveSvcKey === 'taxi' ||
       effectiveSvcKey === 'drive' ||
@@ -8434,9 +11162,11 @@ async function startServer() {
     if (!orderWithCountry.lastDispatchedAtIso) {
       orderWithCountry.lastDispatchedAtIso = nowIso;
     }
-    if (has30sAlertWindow && !orderWithCountry.acceptDeadlineIso) {
-      orderWithCountry.acceptDeadlineIso = new Date(Date.now() + 30_000).toISOString();
+    if (has60sAlertWindow && !orderWithCountry.acceptDeadlineIso) {
+      orderWithCountry.acceptDeadlineIso = new Date(Date.now() + 60_000).toISOString();
     }
+
+    normalizeSpaOrderStageServer(orderWithCountry, nowIso);
 
     const existing = db.prepare('SELECT id FROM service_orders WHERE id = ?').get(id);
 
@@ -8475,6 +11205,10 @@ async function startServer() {
 
     const eventName = existing ? 'service-order:updated' : 'service-order:created';
     broadcastServerEvent(eventName, { order: orderWithCountry, meta });
+    if (!existing && String(orderWithCountry.bookingStatus || 'pending').toLowerCase() === 'pending') {
+      void dispatchHighPriorityOrderPushToPartners(orderWithCountry);
+      void dispatchOrderWhatsAppToMatchingPartners(orderWithCountry);
+    }
     try {
       upsertOrderGroupChatRoomServer({
         orderId: id,
@@ -8517,11 +11251,12 @@ async function startServer() {
 
   app.patch('/api/service-orders/:id', (req, res) => {
     const { id } = req.params;
-    const { order, meta, action, partnerId: actionPartnerId } = req.body as {
+    const { order, meta, action, partnerId: actionPartnerId, partnerAliases: actionPartnerAliases } = req.body as {
       order?: Record<string, unknown>;
       meta?: Record<string, unknown>;
       action?: string;
       partnerId?: string;
+      partnerAliases?: unknown[];
     };
     const existingRow = db.prepare('SELECT * FROM service_orders WHERE id = ?').get(id) as
       | { recordJson: string; metaJson: string | null; createdAtIso: string }
@@ -8573,7 +11308,7 @@ async function startServer() {
       mergedOrder.bookingStatus = 'pending';
       mergedOrder.flowStageIndex = 0;
       mergedOrder.lastDispatchedAtIso = nowIso;
-      mergedOrder.acceptDeadlineIso = new Date(Date.now() + 30_000).toISOString();
+      mergedOrder.acceptDeadlineIso = new Date(Date.now() + 60_000).toISOString();
 
       const nextBest = findBestServicePartner({
         serviceId: String(mergedOrder.serviceId || 'eats'),
@@ -8592,13 +11327,20 @@ async function startServer() {
       if (nextBest) {
         mergedOrder.partnerId = nextBest.id;
         mergedOrder.partnerName = nextBest.name;
+        mergedOrder.partnerAliases = nextBest.aliases;
         if (nextBest.plateNumber) mergedOrder.plateNumber = nextBest.plateNumber;
         reassignedFlag = true;
       } else {
         mergedOrder.partnerId = '';
         mergedOrder.partnerName = 'Searching nearby Partner...';
+        mergedOrder.partnerAliases = [];
         reassignedFlag = false;
       }
+    } else if (mergedOrder.partnerId && !isPlaceholderPartnerIdServer(String(mergedOrder.partnerId))) {
+      mergedOrder.partnerAliases = getPartnerAliasIdsServer(
+        String(mergedOrder.partnerId),
+        String(mergedOrder.rawServiceId || mergedOrder.serviceId || '')
+      );
     }
 
     if (action !== 'partner_decline') {
@@ -8611,16 +11353,68 @@ async function startServer() {
         }
       }
       const svcKey = normalizeServiceKeyServer(String(mergedOrder.rawServiceId || mergedOrder.serviceId || ''));
-      const prevStatus = existingRow ? String(prevParsed.bookingStatus || 'pending') : 'pending';
-      const nextStatus = String(mergedOrder.bookingStatus || 'pending');
+      const prevStatus = existingRow ? String(prevParsed.bookingStatus || 'pending').toLowerCase() : 'pending';
+      const nextStatus = String(mergedOrder.bookingStatus || 'pending').toLowerCase();
       const prevFlowIdx = existingRow ? Number(prevParsed.flowStageIndex || 0) : 0;
       const nextFlowIdx = Number(mergedOrder.flowStageIndex || 0);
       const isRatingOnlyPatch =
         typeof order?.customerRating === 'number' &&
         (prevStatus === 'completed' || nextStatus === 'completed');
+
+      const isAcceptAttempt =
+        action === 'partner_accept' ||
+        ((nextStatus === 'accepted' || nextFlowIdx >= 1) && prevStatus === 'pending' && prevFlowIdx === 0);
+
       if (
         existingRow &&
-        (prevStatus === 'completed' || prevStatus === 'cancelled') &&
+        action === 'partner_accept' &&
+        (prevStatus === 'expired' || prevStatus === 'cancelled')
+      ) {
+        res.status(409).json({
+          ok: false,
+          code: 'ORDER_EXPIRED_OR_CANCELLED',
+          error:
+            prevStatus === 'expired'
+              ? `Order #${id} has expired and is no longer available.`
+              : `Order #${id} was cancelled and cannot be confirmed.`,
+          order: prevParsed,
+        });
+        return;
+      }
+
+      if (
+        existingRow &&
+        action === 'partner_accept' &&
+        (prevStatus !== 'pending' || prevFlowIdx > 0)
+      ) {
+        const callerIds = new Set(
+          [
+            actionPartnerId ? String(actionPartnerId).trim() : '',
+            mergedOrder.partnerId ? String(mergedOrder.partnerId).trim() : '',
+            ...(Array.isArray(actionPartnerAliases) ? actionPartnerAliases.map((x) => String(x || '').trim()) : []),
+          ].filter(Boolean)
+        );
+        const ownerIds = [
+          String(prevParsed.partnerId || '').trim(),
+          String(prevParsed.providerId || '').trim(),
+          String(prevParsed.acceptedBy || '').trim(),
+          ...(Array.isArray(prevParsed.partnerAliases) ? prevParsed.partnerAliases.map((x) => String(x || '').trim()) : []),
+        ].filter(Boolean);
+        const sameOwner = ownerIds.some((oid) => callerIds.has(oid));
+        if (!sameOwner) {
+          res.status(409).json({
+            ok: false,
+            code: 'ORDER_ALREADY_ACCEPTED',
+            error: `Order #${id} was already confirmed by another partner.`,
+            order: prevParsed,
+          });
+          return;
+        }
+      }
+
+      if (
+        existingRow &&
+        (prevStatus === 'completed' || prevStatus === 'cancelled' || prevStatus === 'expired') &&
         !isRatingOnlyPatch &&
         nextStatus !== prevStatus
       ) {
@@ -8641,6 +11435,16 @@ async function startServer() {
         }
         mergedOrder.bookingStatus = prevStatus;
       }
+
+      if (action === 'partner_accept' || isAcceptAttempt) {
+        if (!mergedOrder.acceptedBy && actionPartnerId) {
+          mergedOrder.acceptedBy = String(actionPartnerId).trim();
+        }
+        if (!mergedOrder.acceptedAt) {
+          mergedOrder.acceptedAt = nowIso;
+        }
+      }
+
       const isTransitionToActive =
         (svcKey === 'taxi' || svcKey === 'drive') &&
         (prevStatus === 'pending' || prevFlowIdx === 0) &&
@@ -8659,6 +11463,8 @@ async function startServer() {
         }
       }
     }
+
+    normalizeSpaOrderStageServer(mergedOrder, nowIso);
 
     db.prepare(`
       INSERT INTO service_orders (
@@ -8754,6 +11560,10 @@ async function startServer() {
     }
 
     broadcastServerEvent('service-order:updated', { order: mergedOrder, meta: mergedMeta });
+    if (reassignedFlag && mergedOrder.partnerId && String(mergedOrder.bookingStatus || 'pending').toLowerCase() === 'pending') {
+      void dispatchHighPriorityOrderPushToPartners(mergedOrder);
+      void dispatchOrderWhatsAppToMatchingPartners(mergedOrder);
+    }
     try {
       upsertOrderGroupChatRoomServer({
         orderId: id,
@@ -8782,6 +11592,129 @@ async function startServer() {
     });
   });
 
+  function resolveServerPartnerIdentityForWithdrawal(raw: Record<string, unknown>): {
+    partnerIdAccountNumber?: string;
+    partnerMobile?: string;
+    partnerEmail?: string;
+    partnerIdNumber?: string;
+  } {
+    let partnerMobile = String(raw.partnerMobile || raw.userMobile || raw.mobile || '').trim();
+    let partnerEmail = String(raw.partnerEmail || raw.userEmail || raw.email || '').trim();
+    let partnerIdNumber = String(raw.partnerIdNumber || raw.idNumber || '').trim();
+    const explicitIdAccount = String(raw.partnerIdAccountNumber || '').trim();
+
+    if (partnerMobile && partnerEmail && partnerIdNumber && explicitIdAccount) {
+      return {
+        partnerIdAccountNumber: explicitIdAccount,
+        partnerMobile,
+        partnerEmail,
+        partnerIdNumber,
+      };
+    }
+
+    const pid = String(raw.partnerId || '').trim();
+    const pname = String(raw.partnerName || '').trim().toLowerCase();
+
+    try {
+      let regRow:
+        | { phone?: string; whatsappNumber?: string; email?: string; recordJson?: string }
+        | undefined;
+      if (pid) {
+        regRow = db
+          .prepare('SELECT phone, whatsappNumber, email, recordJson FROM partner_registrations WHERE id = ?')
+          .get(pid) as typeof regRow;
+      }
+      if (!regRow && pname) {
+        regRow = db
+          .prepare('SELECT phone, whatsappNumber, email, recordJson FROM partner_registrations WHERE LOWER(TRIM(name)) = ? LIMIT 1')
+          .get(pname) as typeof regRow;
+      }
+      if (regRow) {
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = regRow.recordJson ? (JSON.parse(regRow.recordJson) as Record<string, unknown>) : {};
+        } catch {
+          parsed = {};
+        }
+        const rp = (parsed.registrationProfile || {}) as Record<string, unknown>;
+        const vd = (parsed.vehicleDetails || {}) as Record<string, unknown>;
+        if (!partnerMobile) {
+          partnerMobile = String(
+            regRow.phone || regRow.whatsappNumber || parsed.mobile || parsed.phone || ''
+          ).trim();
+        }
+        if (!partnerEmail) {
+          partnerEmail = String(regRow.email || parsed.email || rp.email || '').trim();
+        }
+        if (!partnerIdNumber) {
+          partnerIdNumber = String(rp.idNumber || vd.idNumber || parsed.idNumber || '').trim();
+        }
+      }
+    } catch {
+      // ignore reg lookup error
+    }
+
+    if ((!partnerMobile || !partnerEmail || !partnerIdNumber) && pid) {
+      try {
+        const riderRow = db
+          .prepare('SELECT recordJson FROM delivery_riders WHERE id = ? OR riderUid = ? LIMIT 1')
+          .get(pid, pid) as { recordJson?: string } | undefined;
+        if (riderRow?.recordJson) {
+          const parsed = JSON.parse(riderRow.recordJson) as Record<string, unknown>;
+          if (!partnerMobile) partnerMobile = String(parsed.mobile || parsed.whatsappNumber || '').trim();
+          if (!partnerEmail) partnerEmail = String(parsed.email || '').trim();
+          if (!partnerIdNumber) partnerIdNumber = String(parsed.idNumber || '').trim();
+        }
+      } catch {
+        // ignore rider lookup error
+      }
+    }
+
+    if ((!partnerMobile || !partnerEmail || !partnerIdNumber) && (pid || pname)) {
+      try {
+        const userRow = (pid
+          ? db
+              .prepare('SELECT phone, whatsappNumber, email, customerDocsJson FROM users WHERE id = ? LIMIT 1')
+              .get(pid)
+          : db
+              .prepare('SELECT phone, whatsappNumber, email, customerDocsJson FROM users WHERE LOWER(TRIM(name)) = ? LIMIT 1')
+              .get(pname)) as
+          | { phone?: string; whatsappNumber?: string; email?: string; customerDocsJson?: string }
+          | undefined;
+        if (userRow) {
+          if (!partnerMobile) partnerMobile = String(userRow.phone || userRow.whatsappNumber || '').trim();
+          if (!partnerEmail) partnerEmail = String(userRow.email || '').trim();
+          if (!partnerIdNumber && userRow.customerDocsJson) {
+            try {
+              const docs = JSON.parse(userRow.customerDocsJson) as Record<string, unknown>;
+              partnerIdNumber = String(docs.idNumber || '').trim();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } catch {
+        // ignore user lookup error
+      }
+    }
+
+    const resolvedIdAccount =
+      explicitIdAccount ||
+      buildPartnerIdAccountNumber({
+        partnerId: pid,
+        idNumber: partnerIdNumber,
+        serviceId: String(raw.rawServiceId || raw.serviceId || ''),
+        countryCode: String(raw.countryCode || 'AE'),
+      });
+
+    return {
+      ...(resolvedIdAccount ? { partnerIdAccountNumber: resolvedIdAccount } : {}),
+      ...(partnerMobile ? { partnerMobile } : {}),
+      ...(partnerEmail ? { partnerEmail } : {}),
+      ...(partnerIdNumber ? { partnerIdNumber } : {}),
+    };
+  }
+
   // Universal Partner Withdrawals across all 7 services (Admin Front Screen + cross-device sync)
   app.get('/api/partner-withdrawals', (_req, res) => {
     try {
@@ -8792,8 +11725,10 @@ async function startServer() {
         .map((r) => {
           try {
             const parsed = JSON.parse(r.recordJson) as Record<string, unknown>;
+            const identity = resolveServerPartnerIdentityForWithdrawal(parsed);
             return {
               ...parsed,
+              ...identity,
               rawServiceId: parsed.rawServiceId ?? r.rawServiceId ?? undefined,
               createdAtIso: parsed.createdAtIso ?? r.createdAtIso,
               updatedAtIso: parsed.updatedAtIso ?? r.updatedAtIso,
@@ -8829,9 +11764,15 @@ async function startServer() {
     const countryCode = String(raw.countryCode || 'AE').toUpperCase();
     const amount = Number(raw.amount || 0);
     const status = String(raw.status || 'Pending');
+    const identity = resolveServerPartnerIdentityForWithdrawal({
+      ...raw,
+      partnerId: partnerId || '',
+      partnerName,
+    });
 
     const storedRecord = {
       ...raw,
+      ...identity,
       id,
       serviceId,
       rawServiceId,
@@ -8907,7 +11848,7 @@ async function startServer() {
       (typeof patch.createdAtIso === 'string' && patch.createdAtIso) ||
       nowIso;
 
-    const merged = {
+    const rawMerged = {
       ...existingRecord,
       ...patch,
       id,
@@ -8915,13 +11856,22 @@ async function startServer() {
       updatedAtIso: nowIso,
     } as Record<string, unknown>;
 
-    const serviceId = String(merged.serviceId || 'eats');
-    const rawServiceId = merged.rawServiceId ? String(merged.rawServiceId) : serviceId;
-    const partnerId = merged.partnerId ? String(merged.partnerId) : null;
-    const partnerName = String(merged.partnerName || 'Partner');
-    const countryCode = String(merged.countryCode || 'AE').toUpperCase();
-    const amount = Number(merged.amount || 0);
-    const status = String(merged.status || 'Pending');
+    const serviceId = String(rawMerged.serviceId || 'eats');
+    const rawServiceId = rawMerged.rawServiceId ? String(rawMerged.rawServiceId) : serviceId;
+    const partnerId = rawMerged.partnerId ? String(rawMerged.partnerId) : null;
+    const partnerName = String(rawMerged.partnerName || 'Partner');
+    const countryCode = String(rawMerged.countryCode || 'AE').toUpperCase();
+    const amount = Number(rawMerged.amount || 0);
+    const status = String(rawMerged.status || 'Pending');
+    const identity = resolveServerPartnerIdentityForWithdrawal({
+      ...rawMerged,
+      partnerId: partnerId || '',
+      partnerName,
+    });
+    const merged = {
+      ...rawMerged,
+      ...identity,
+    } as Record<string, unknown>;
 
     db.prepare(`
       INSERT INTO partner_withdrawals (
@@ -9193,6 +12143,21 @@ async function startServer() {
         updatedAtIso: string;
       }>;
 
+      const driverRowsById = new Map(
+        (
+          db
+            .prepare("SELECT id, isOnline, currentLat, currentLng FROM users WHERE role = 'driver'")
+            .all() as Array<{ id: string; isOnline?: number; currentLat?: number; currentLng?: number }>
+        ).map((u) => [String(u.id), u])
+      );
+      const deliveryRowsById = new Map(
+        (
+          db
+            .prepare('SELECT id, isOnline, lat, lng FROM delivery_riders')
+            .all() as Array<{ id: string; isOnline?: number; lat?: number; lng?: number }>
+        ).map((d) => [String(d.id), d])
+      );
+
       const seenIds = new Set<string>();
       const items: Array<Record<string, unknown>> = [];
 
@@ -9208,9 +12173,46 @@ async function startServer() {
           isSummary && row.photoUrl && row.photoUrl.startsWith('data:') && row.photoUrl.length > 8192
             ? ''
             : row.photoUrl;
+        const usrRow = driverRowsById.get(row.id);
+        const delRow = deliveryRowsById.get(row.id);
+        const resolvedIsOnline = usrRow
+          ? Boolean(usrRow.isOnline)
+          : delRow
+            ? Boolean(delRow.isOnline)
+            : typeof parsed.isOnline === 'boolean'
+              ? parsed.isOnline
+              : true;
+        const resolvedLat =
+          typeof parsed.currentLat === 'number' && Number.isFinite(parsed.currentLat)
+            ? parsed.currentLat
+            : typeof usrRow?.currentLat === 'number' && Number.isFinite(usrRow.currentLat)
+              ? usrRow.currentLat
+              : typeof delRow?.lat === 'number' && Number.isFinite(delRow.lat)
+                ? delRow.lat
+                : undefined;
+        const resolvedLng =
+          typeof parsed.currentLng === 'number' && Number.isFinite(parsed.currentLng)
+            ? parsed.currentLng
+            : typeof usrRow?.currentLng === 'number' && Number.isFinite(usrRow.currentLng)
+              ? usrRow.currentLng
+              : typeof delRow?.lng === 'number' && Number.isFinite(delRow.lng)
+                ? delRow.lng
+                : undefined;
         items.push({
           ...parsed,
           id: row.id,
+          idAccountNumber:
+            (parsed.idAccountNumber as string | undefined) ||
+            buildPartnerIdAccountNumber({
+              partnerId: row.id,
+              idNumber: String(
+                (parsed.registrationProfile as Record<string, unknown> | undefined)?.idNumber ||
+                  (parsed.vehicleDetails as Record<string, unknown> | undefined)?.idNumber ||
+                  ''
+              ),
+              serviceId: row.originalServiceId || (parsed.originalServiceId as string | undefined) || row.serviceId,
+              countryCode: row.countryCode,
+            }),
           serviceId: row.serviceId,
           originalServiceId: row.originalServiceId || parsed.originalServiceId || row.serviceId,
           name: row.name,
@@ -9222,6 +12224,10 @@ async function startServer() {
           area: row.area || '',
           photoUrl: safeRowPhoto || (parsed.photoUrl as string) || '',
           approvalStatus: row.approvalStatus,
+          isOnline: resolvedIsOnline,
+          aliases: getPartnerAliasIdsServer(row.id, row.originalServiceId || row.serviceId),
+          ...(typeof resolvedLat === 'number' ? { currentLat: resolvedLat } : {}),
+          ...(typeof resolvedLng === 'number' ? { currentLng: resolvedLng } : {}),
           autoVerified: Boolean((row as Record<string, unknown>).autoVerified ?? parsed.autoVerified),
           autoVerifyCheckedAt:
             ((row as Record<string, unknown>).autoVerifyCheckedAt as string | undefined) ||
@@ -9247,6 +12253,12 @@ async function startServer() {
           isSummary && drvPhoto.startsWith('data:') && drvPhoto.length > 8192 ? '' : drvPhoto;
         items.push({
           id,
+          idAccountNumber: buildPartnerIdAccountNumber({
+            partnerId: id,
+            idNumber: String(drv.idNumber || ''),
+            serviceId: 'drive',
+            countryCode: String(drv.countryCode || 'AE').toUpperCase(),
+          }),
           serviceId: 'drive',
           originalServiceId: 'drive',
           name: String(drv.name || 'Driver'),
@@ -9257,7 +12269,14 @@ async function startServer() {
           city: String(drv.city || ''),
           area: '',
           photoUrl: safeDrvPhoto,
-          approvalStatus: String(drv.approvalStatus || 'pending'),
+          approvalStatus:
+            String(drv.approvalStatus || 'approved').toLowerCase() === 'pending'
+              ? 'approved'
+              : String(drv.approvalStatus || 'approved'),
+          isOnline: Boolean(drv.isOnline),
+          aliases: getPartnerAliasIdsServer(id, 'drive'),
+          ...(typeof drv.currentLat === 'number' ? { currentLat: drv.currentLat } : {}),
+          ...(typeof drv.currentLng === 'number' ? { currentLng: drv.currentLng } : {}),
           autoVerified: Boolean(drv.autoVerified),
           autoVerifyCheckedAt: drv.autoVerifyCheckedAt ? String(drv.autoVerifyCheckedAt) : undefined,
           rejectReason: drv.rejectionReason ? String(drv.rejectionReason) : undefined,
@@ -9269,8 +12288,8 @@ async function startServer() {
 
       // Include any delivery_riders not yet in partner_registrations so client hydration/reset always sees them
       const deliveryRiderRows = db
-        .prepare('SELECT id, recordJson, updatedAtIso FROM delivery_riders ORDER BY updatedAtIso DESC')
-        .all() as Array<{ id: string; recordJson: string; updatedAtIso: string }>;
+        .prepare('SELECT id, isOnline, lat, lng, recordJson, updatedAtIso FROM delivery_riders ORDER BY updatedAtIso DESC')
+        .all() as Array<{ id: string; isOnline?: number; lat?: number; lng?: number; recordJson: string; updatedAtIso: string }>;
       for (const dr of deliveryRiderRows) {
         const id = String(dr.id || '');
         if (!id || seenIds.has(id)) continue;
@@ -9280,6 +12299,14 @@ async function startServer() {
           items.push({
             ...parsed,
             id,
+            idAccountNumber:
+              (parsed.idAccountNumber as string | undefined) ||
+              buildPartnerIdAccountNumber({
+                partnerId: id,
+                idNumber: String(parsed.idNumber || ''),
+                serviceId: 'delivery',
+                countryCode: normalizeCountryIso(String(parsed.countryCode || 'AE')),
+              }),
             serviceId: 'delivery',
             originalServiceId: 'delivery',
             name: String(parsed.name || 'Delivery Rider'),
@@ -9290,7 +12317,14 @@ async function startServer() {
             city: String(parsed.city || 'Dubai'),
             area: String(parsed.area || ''),
             photoUrl: String(parsed.photoUrl || ''),
-            approvalStatus: String(parsed.approvalStatus || 'pending'),
+            approvalStatus:
+              String(parsed.approvalStatus || 'approved').toLowerCase() === 'pending'
+                ? 'approved'
+                : String(parsed.approvalStatus || 'approved'),
+            isOnline: typeof dr.isOnline === 'number' ? Boolean(dr.isOnline) : parsed.isOnline !== false,
+            aliases: getPartnerAliasIdsServer(id, 'delivery'),
+            ...(typeof dr.lat === 'number' ? { currentLat: dr.lat } : {}),
+            ...(typeof dr.lng === 'number' ? { currentLng: dr.lng } : {}),
             createdAt: String(parsed.createdAtIso || dr.updatedAtIso || new Date().toISOString()),
           });
         } catch {
@@ -9301,6 +12335,44 @@ async function startServer() {
       res.json({ ok: true, items });
     } catch {
       res.status(500).json({ error: 'Could not load partner registrations.' });
+    }
+  });
+
+  app.get('/api/partners/check-availability', (req, res) => {
+    try {
+      const q = req.query as Record<string, string | undefined>;
+      const serviceId = String(q.serviceId || q.rawServiceId || 'eats').trim();
+      const rawServiceId = String(q.rawServiceId || serviceId).trim();
+      const countryCode = normalizeCountryIso(String(q.countryCode || 'AE'));
+      const city = q.city ? String(q.city).trim() : undefined;
+      const address = q.address ? String(q.address).trim() : undefined;
+      const customerLat = q.customerLat !== undefined && q.customerLat !== '' ? Number(q.customerLat) : undefined;
+      const customerLng = q.customerLng !== undefined && q.customerLng !== '' ? Number(q.customerLng) : undefined;
+      const vehicleType = q.vehicleType ? String(q.vehicleType).trim() : undefined;
+      const specialtyHint = q.specialtyHint ? String(q.specialtyHint).trim() : undefined;
+      const preferredPartnerId = q.preferredPartnerId ? String(q.preferredPartnerId).trim() : undefined;
+
+      const match = findBestServicePartner({
+        serviceId,
+        rawServiceId,
+        countryCode,
+        city,
+        address,
+        customerLat: typeof customerLat === 'number' && Number.isFinite(customerLat) ? customerLat : undefined,
+        customerLng: typeof customerLng === 'number' && Number.isFinite(customerLng) ? customerLng : undefined,
+        maxRadiusKm: getServiceRadiusKmServer(rawServiceId || serviceId),
+        vehicleType,
+        specialtyHint,
+        preferredPartnerId,
+      });
+
+      res.json({
+        ok: true,
+        available: Boolean(match),
+        partner: match,
+      });
+    } catch {
+      res.status(500).json({ ok: false, available: false });
     }
   });
 
@@ -9401,7 +12473,10 @@ async function startServer() {
           ordersCount: driveStats.ordersCount + svcCount,
           totalSpent: Number((driveStats.totalSpent + svcSpent).toFixed(2)),
           cancelCount: driveStats.cancelCount + svcCancels,
-          approvalStatus: String(u.approvalStatus || 'pending'),
+          approvalStatus:
+            String(u.approvalStatus || 'approved').toLowerCase() === 'pending'
+              ? 'approved'
+              : String(u.approvalStatus || 'approved'),
           autoVerified: Boolean(u.autoVerified),
           autoVerifyCheckedAt: u.autoVerifyCheckedAt ? String(u.autoVerifyCheckedAt) : undefined,
           ...custDocs,
@@ -9565,7 +12640,7 @@ async function startServer() {
         `).run(
           id,
           name,
-          phoneStr || (emailStr ? '' : '+971 50 0000000'),
+          phoneStr,
           emailStr || '',
           photoStr || IMAGES.customerAvatar,
           ccLower,
@@ -9630,11 +12705,14 @@ async function startServer() {
   app.post('/api/partners/sync', (req, res) => {
     const body = req.body as {
       id?: string;
+      partnerUid?: string;
+      aliases?: string[];
       serviceId?: string;
       originalServiceId?: string;
       name?: string;
       phone?: string;
       mobile?: string;
+      whatsappNumber?: string;
       email?: string;
       photoUrl?: string;
       photoFilePath?: string;
@@ -9672,6 +12750,7 @@ async function startServer() {
     const ccUpper = String(body.countryCode || rp.countryCode || 'AE').toUpperCase();
     const ccLower = ccUpper.toLowerCase();
     const phoneStr = String(body.phone || body.mobile || '');
+    const whatsappStr = String(body.whatsappNumber || rp.whatsappNumber || phoneStr || '');
     const emailStr = String(body.email || rp.email || '');
     const cityStr = String(body.city || rp.city || '');
     const areaStr = String(body.area || rp.area || '');
@@ -9686,9 +12765,12 @@ async function startServer() {
       'blocked',
       'suspended',
     ]);
-    const requestedStatus = allowedStatuses.has(String(body.approvalStatus || '').toLowerCase())
-      ? String(body.approvalStatus).toLowerCase()
-      : 'pending';
+    const rawReqStatus = String(body.approvalStatus || '').toLowerCase();
+    const requestedStatus = allowedStatuses.has(rawReqStatus)
+      ? rawReqStatus === 'pending' || rawReqStatus === 'more_docs_requested'
+        ? 'approved'
+        : rawReqStatus
+      : 'approved';
 
     const existingReg = db
       .prepare('SELECT * FROM partner_registrations WHERE id = ?')
@@ -9710,10 +12792,14 @@ async function startServer() {
         : normalizeCountryIso(ccUpper);
     const lockedCcLower = lockedCcUpper.toLowerCase();
 
-    // Never allow client re-sync to override an existing Admin decision back to pending/approved unless admin updated it
+    // Preserve explicit Admin restrictions (blocked/suspended/rejected/cancelled), otherwise activate immediately
+    const existingRegStatus = String(existingReg?.approvalStatus || '').toLowerCase();
     const effectiveStatus =
-      existingReg?.approvalStatus && existingReg.approvalStatus !== 'pending' && requestedStatus === 'pending'
-        ? existingReg.approvalStatus
+      existingRegStatus === 'blocked' ||
+      existingRegStatus === 'suspended' ||
+      existingRegStatus === 'rejected' ||
+      existingRegStatus === 'cancelled'
+        ? existingRegStatus
         : requestedStatus;
     const effectiveRejectReason = body.rejectReason ?? existingReg?.rejectReason ?? '';
     const effectiveMoreDocsNote = body.moreDocsRequestNote ?? existingReg?.moreDocsRequestNote ?? '';
@@ -9784,25 +12870,119 @@ async function startServer() {
         ? mergedRecord.currentLng
         : cityCoordsAll.lng;
 
+    const resolvedWhatsapp =
+      whatsappStr ||
+      String(mergedRecord.whatsappNumber || '') ||
+      String((mergedRecord.registrationProfile as Record<string, unknown> | undefined)?.whatsappNumber || '') ||
+      phoneStr ||
+      String(mergedRecord.phone || '');
+
+    const prevRpServer =
+      mergedRecord.registrationProfile && typeof mergedRecord.registrationProfile === 'object'
+        ? (mergedRecord.registrationProfile as Record<string, unknown>)
+        : {};
+    const hasIncomingRp = Boolean(body.registrationProfile && typeof body.registrationProfile === 'object');
+    const incomingRpServer = hasIncomingRp ? (body.registrationProfile as Record<string, unknown>) : {};
+    const prevShopTsServer = Date.parse(String(prevRpServer.shopProfileUpdatedAt || '')) || 0;
+    const incomingShopTsServer = Date.parse(String(incomingRpServer.shopProfileUpdatedAt || '')) || 0;
+    const preserveExistingShopServer =
+      prevShopTsServer > 0 && (!incomingShopTsServer || incomingShopTsServer < prevShopTsServer);
+
+    const mergeNestedObj = (key: string): Record<string, unknown> | undefined => {
+      const prevObj =
+        prevRpServer[key] && typeof prevRpServer[key] === 'object'
+          ? (prevRpServer[key] as Record<string, unknown>)
+          : null;
+      const incObj =
+        incomingRpServer[key] && typeof incomingRpServer[key] === 'object'
+          ? (incomingRpServer[key] as Record<string, unknown>)
+          : null;
+      if (!prevObj && !incObj) return undefined;
+      return { ...(prevObj || {}), ...(incObj || {}) };
+    };
+
+    const mergedRpServer: Record<string, unknown> | undefined =
+      Object.keys(prevRpServer).length > 0 || hasIncomingRp
+        ? {
+            ...prevRpServer,
+            ...incomingRpServer,
+            ...(mergeNestedObj('eatsDetails') ? { eatsDetails: mergeNestedObj('eatsDetails') } : {}),
+            ...(mergeNestedObj('martDetails') ? { martDetails: mergeNestedObj('martDetails') } : {}),
+            ...(mergeNestedObj('spaDetails') ? { spaDetails: mergeNestedObj('spaDetails') } : {}),
+            ...(mergeNestedObj('marketplaceDetails')
+              ? { marketplaceDetails: mergeNestedObj('marketplaceDetails') }
+              : {}),
+            ...(mergeNestedObj('workingHours') ? { workingHours: mergeNestedObj('workingHours') } : {}),
+            ...(preserveExistingShopServer
+              ? {
+                  ...(prevRpServer.businessName !== undefined
+                    ? { businessName: prevRpServer.businessName }
+                    : {}),
+                  ...(prevRpServer.fullAddress !== undefined
+                    ? { fullAddress: prevRpServer.fullAddress }
+                    : {}),
+                  ...(prevRpServer.shopAddress !== undefined
+                    ? { shopAddress: prevRpServer.shopAddress }
+                    : {}),
+                  ...(prevRpServer.city !== undefined ? { city: prevRpServer.city } : {}),
+                  ...(prevRpServer.area !== undefined ? { area: prevRpServer.area } : {}),
+                  ...(prevRpServer.workingHours !== undefined
+                    ? { workingHours: prevRpServer.workingHours }
+                    : {}),
+                  ...(prevRpServer.eatsDetails ? { eatsDetails: prevRpServer.eatsDetails } : {}),
+                  ...(prevRpServer.martDetails ? { martDetails: prevRpServer.martDetails } : {}),
+                  ...(prevRpServer.spaDetails ? { spaDetails: prevRpServer.spaDetails } : {}),
+                  ...(prevRpServer.marketplaceDetails
+                    ? { marketplaceDetails: prevRpServer.marketplaceDetails }
+                    : {}),
+                  shopProfileUpdatedAt: prevRpServer.shopProfileUpdatedAt,
+                }
+              : {}),
+          }
+        : undefined;
+
+    const effectiveSyncedName = preserveExistingShopServer
+      ? String(mergedRecord.name || body.name)
+      : String(body.name);
+    const effectiveSyncedCity = preserveExistingShopServer
+      ? String(mergedRecord.city || cityStr)
+      : cityStr || String(mergedRecord.city || '');
+    const effectiveSyncedArea = preserveExistingShopServer
+      ? String(mergedRecord.area || areaStr)
+      : areaStr || String(mergedRecord.area || '');
+
     mergedRecord = {
       ...mergedRecord,
       id,
+      idAccountNumber:
+        String(mergedRecord.idAccountNumber || '').trim() ||
+        buildPartnerIdAccountNumber({
+          partnerId: id,
+          idNumber: String(
+            ((mergedRpServer || body.registrationProfile || mergedRecord.registrationProfile) as Record<string, unknown> | undefined)?.idNumber ||
+              ((body.vehicleDetails || mergedRecord.vehicleDetails) as Record<string, unknown> | undefined)?.idNumber ||
+              ''
+          ),
+          serviceId: originalServiceId || serviceId,
+          countryCode: lockedCcUpper,
+        }),
       serviceId,
       originalServiceId,
-      name: String(body.name),
+      name: effectiveSyncedName,
       mobile: phoneStr || String(mergedRecord.mobile || ''),
       phone: phoneStr || String(mergedRecord.phone || ''),
+      whatsappNumber: resolvedWhatsapp,
       email: emailStr || String(mergedRecord.email || ''),
       countryCode: lockedCcUpper,
       partnerCountry: getCountryDisplayName(lockedCcUpper),
       partnerCountryCode: String(body.dialCode || mergedRecord.dialCode || getCountryDialCode(lockedCcUpper)),
-      partnerCity: cityStr || String(mergedRecord.city || ''),
+      partnerCity: effectiveSyncedCity,
       dialCode: body.dialCode || mergedRecord.dialCode || getCountryDialCode(lockedCcUpper),
-      currency: body.currency || mergedRecord.currency || 'AED',
+      currency: body.currency || mergedRecord.currency || getCountryCurrencyCode(lockedCcUpper),
       photoUrl: photoStr || String(mergedRecord.photoUrl || ''),
       photoFilePath: body.photoFilePath || mergedRecord.photoFilePath || photoStr,
-      city: cityStr || String(mergedRecord.city || ''),
-      area: areaStr || String(mergedRecord.area || ''),
+      city: effectiveSyncedCity,
+      area: effectiveSyncedArea,
       approvalStatus: effectiveStatus,
       isOnline: resolvedEffectiveOnline,
       currentLat: syncedLat,
@@ -9816,21 +12996,52 @@ async function startServer() {
       ...(effectiveRejectReason ? { rejectReason: effectiveRejectReason } : {}),
       ...(effectiveMoreDocsNote ? { moreDocsRequestNote: effectiveMoreDocsNote } : {}),
       ...(body.vehicleDetails ? { vehicleDetails: body.vehicleDetails } : {}),
-      ...(body.registrationProfile ? { registrationProfile: body.registrationProfile } : {}),
+      ...(mergedRpServer ? { registrationProfile: mergedRpServer } : {}),
       createdAt: createdAtIso,
       updatedAt: nowIso,
     };
 
+    const bodyPartnerUid = String(body.partnerUid || mergedRecord.partnerUid || '').trim();
+    const bodyAliases = Array.isArray(body.aliases)
+      ? body.aliases.map((a) => String(a || '').trim()).filter(Boolean)
+      : [];
+    const syncedSyncAliases = syncPartnerSiblingOnlineStateServer({
+      primaryId: id,
+      serviceId: originalServiceId || serviceId,
+      phone: phoneStr || String(mergedRecord.mobile || ''),
+      email: emailStr || String(mergedRecord.email || ''),
+      isOnline: resolvedEffectiveOnline,
+      lat: syncedLat,
+      lng: syncedLng,
+      nowIso,
+    });
+    const prevRecordAliases = Array.isArray(mergedRecord.aliases)
+      ? (mergedRecord.aliases as unknown[]).map((a) => String(a || '').trim()).filter(Boolean)
+      : [];
+    if (bodyPartnerUid) {
+      mergedRecord.partnerUid = bodyPartnerUid;
+    }
+    mergedRecord.aliases = Array.from(
+      new Set([
+        ...prevRecordAliases,
+        ...bodyAliases,
+        ...syncedSyncAliases,
+        ...(bodyPartnerUid ? [bodyPartnerUid] : []),
+        id,
+      ])
+    );
+
     db.prepare(`
       INSERT INTO partner_registrations (
-        id, serviceId, originalServiceId, name, phone, email, countryCode, city, area,
+        id, serviceId, originalServiceId, name, phone, whatsappNumber, email, countryCode, city, area,
         photoUrl, approvalStatus, rejectReason, moreDocsRequestNote, recordJson, createdAtIso, updatedAtIso
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         serviceId = excluded.serviceId,
         originalServiceId = excluded.originalServiceId,
         name = excluded.name,
         phone = COALESCE(NULLIF(excluded.phone, ''), partner_registrations.phone),
+        whatsappNumber = COALESCE(NULLIF(excluded.whatsappNumber, ''), partner_registrations.whatsappNumber),
         email = COALESCE(NULLIF(excluded.email, ''), partner_registrations.email),
         countryCode = CASE WHEN COALESCE(partner_registrations.countryCode, '') = '' THEN excluded.countryCode ELSE partner_registrations.countryCode END,
         city = COALESCE(NULLIF(excluded.city, ''), partner_registrations.city),
@@ -9847,6 +13058,7 @@ async function startServer() {
       originalServiceId,
       String(body.name),
       phoneStr,
+      resolvedWhatsapp,
       emailStr,
       lockedCcUpper,
       cityStr,
@@ -9873,6 +13085,7 @@ async function startServer() {
           id,
           name: String(body.name),
           phone: phoneStr,
+          whatsappNumber: resolvedWhatsapp,
           email: emailStr,
           photoUrl: photoStr,
           countryCode: lockedCcUpper,
@@ -9914,6 +13127,7 @@ async function startServer() {
         UPDATE users SET
           name = ?,
           phone = COALESCE(NULLIF(?, ''), phone),
+          whatsappNumber = COALESCE(NULLIF(?, ''), whatsappNumber),
           email = COALESCE(NULLIF(?, ''), email),
           photo = COALESCE(NULLIF(?, ''), photo),
           countryCode = ?,
@@ -9929,6 +13143,7 @@ async function startServer() {
       `).run(
         String(body.name),
         phoneStr,
+        resolvedWhatsapp,
         emailStr,
         photoStr,
         existingUserCcLower,
@@ -9945,14 +13160,15 @@ async function startServer() {
     } else {
       db.prepare(`
         INSERT INTO users (
-          id, role, name, phone, email, photo, countryCode, language, city,
+          id, role, name, phone, whatsappNumber, email, photo, countryCode, language, city,
           vehicleType, vehicleLabel, plateNumber, approvalStatus, isOnline,
           currentLat, currentLng, walletBalance, bonusBalance, rating, createdAt, approvedAt
-        ) VALUES (?, 'driver', ?, ?, ?, ?, ?, 'en', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 4.9, ?, ?)
+        ) VALUES (?, 'driver', ?, ?, ?, ?, ?, ?, 'en', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 4.9, ?, ?)
       `).run(
         id,
         String(body.name),
         phoneStr || '+971 50 0000000',
+        resolvedWhatsapp || phoneStr || '',
         emailStr || `${id}@smartchoice.app`,
         photoStr || IMAGES.driverAvatar,
         ccLower,
@@ -10835,6 +14051,58 @@ async function startServer() {
     }
   });
 
+  // Live App Version & Admin Update Notification Broadcast (Customer & Partner Cards)
+  app.get('/api/app-version', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json(computeAppBuildInfo());
+  });
+
+  app.post('/api/app-release/publish', (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        title?: string;
+        message?: string;
+        versionLabel?: string;
+        targetRole?: string;
+      };
+      const releaseId = `rel-${Date.now()}`;
+      const targetRoleRaw = String(body.targetRole || 'all').trim().toLowerCase();
+      const targetRole: 'all' | 'customer' | 'partner' =
+        targetRoleRaw === 'customer' || targetRoleRaw === 'partner' ? targetRoleRaw : 'all';
+      const meta: AppReleaseMeta = {
+        releaseId,
+        versionLabel: String(body.versionLabel || '').trim() || `v${Date.now().toString().slice(-4)}`,
+        title: String(body.title || '').trim() || 'New App Update Available',
+        message:
+          String(body.message || '').trim() ||
+          'A newer version of Smart Choice is ready. Tap Update Now for the latest features & fixes.',
+        targetRole,
+        publishedAt: new Date().toISOString(),
+      };
+      db.prepare(
+        `INSERT INTO admin_settings (key, valueJson) VALUES ('app_release_meta', ?)
+         ON CONFLICT(key) DO UPDATE SET valueJson = excluded.valueJson`
+      ).run(JSON.stringify(meta));
+
+      const info = computeAppBuildInfo();
+      broadcastServerEvent('app:update-available', info);
+      res.json(info);
+    } catch {
+      res.status(500).json({ ok: false, error: 'Could not publish app update notification.' });
+    }
+  });
+
+  app.post('/api/app-release/clear', (_req, res) => {
+    try {
+      db.prepare("DELETE FROM admin_settings WHERE key = 'app_release_meta'").run();
+      const info = computeAppBuildInfo();
+      broadcastServerEvent('app:update-cleared', info);
+      res.json(info);
+    } catch {
+      res.status(500).json({ ok: false, error: 'Could not clear app update notification.' });
+    }
+  });
+
   function inspectImageDataUrlBinary(dataUrl?: string): {
     isDataUrl: boolean;
     valid: boolean;
@@ -10975,9 +14243,9 @@ async function startServer() {
         res.json({
           ok: true,
           skippedManual: true,
-          decision: 'manual_pending',
-          autoVerified: false,
-          approvalStatus: 'pending',
+          decision: 'auto_verified',
+          autoVerified: true,
+          approvalStatus: 'approved',
         });
         return;
       }
@@ -11743,43 +15011,87 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     }
   });
 
+  // Chats: fetch messages (optional ?orderId=)
+  app.get('/api/chats', (req, res) => {
+    try {
+      const orderIdFilter = typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
+      const rows = orderIdFilter
+        ? db
+            .prepare(
+              'SELECT * FROM (SELECT * FROM chats WHERE orderId = ? ORDER BY createdAt DESC LIMIT 500) ORDER BY createdAt ASC'
+            )
+            .all(orderIdFilter)
+        : db
+            .prepare(
+              'SELECT * FROM (SELECT * FROM chats ORDER BY createdAt DESC LIMIT 1000) ORDER BY createdAt ASC'
+            )
+            .all();
+      res.json({ ok: true, chats: rows });
+    } catch (err) {
+      console.error('[GET /api/chats] failed:', err);
+      res.status(500).json({ error: 'Could not load chats.' });
+    }
+  });
+
   // Chats: send message (text, image, voice, location)
   app.post('/api/chats/:orderId', (req, res) => {
-    const { orderId } = req.params;
-    const { senderRole, senderName, msgType, text, mediaData, durationSec, lat, lng, address } = req.body as {
-      senderRole: 'customer' | 'driver' | 'admin';
-      senderName: string;
-      msgType: 'text' | 'image' | 'voice' | 'location';
-      text: string;
-      mediaData?: string;
-      durationSec?: number;
-      lat?: number;
-      lng?: number;
-      address?: string;
-    };
+    try {
+      const orderId = String(req.params.orderId || '').trim();
+      if (!orderId) {
+        res.status(400).json({ error: 'orderId is required.' });
+        return;
+      }
+      const { senderRole, senderName, msgType, text, mediaData, durationSec, lat, lng, address } =
+        (req.body || {}) as {
+          senderRole?: 'customer' | 'driver' | 'partner' | 'admin';
+          senderName?: string;
+          msgType?: 'text' | 'image' | 'voice' | 'location';
+          text?: string;
+          mediaData?: string | null;
+          durationSec?: number | null;
+          lat?: number | null;
+          lng?: number | null;
+          address?: string | null;
+        };
 
-    const msg = {
-      id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      orderId,
-      senderRole,
-      senderName,
-      msgType: msgType || 'text',
-      text,
-      mediaData: mediaData || null,
-      durationSec: durationSec || null,
-      lat: lat ?? null,
-      lng: lng ?? null,
-      address: address || null,
-      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      createdAt: new Date().toISOString(),
-    };
+      const safeRole =
+        senderRole === 'driver' || senderRole === 'partner' || senderRole === 'admin'
+          ? senderRole
+          : 'customer';
+      const safeType =
+        msgType === 'image' || msgType === 'voice' || msgType === 'location' ? msgType : 'text';
+      const nowIso = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO chats (id, orderId, senderRole, senderName, msgType, text, mediaData, durationSec, lat, lng, address, time, createdAt)
-      VALUES (@id, @orderId, @senderRole, @senderName, @msgType, @text, @mediaData, @durationSec, @lat, @lng, @address, @time, @createdAt)
-    `).run(msg);
+      const msg = {
+        id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        orderId,
+        senderRole: safeRole,
+        senderName: String(senderName || 'Participant').trim() || 'Participant',
+        msgType: safeType,
+        text: String(text || '').trim() || 'Message',
+        mediaData: mediaData ? String(mediaData) : null,
+        durationSec:
+          typeof durationSec === 'number' && Number.isFinite(durationSec)
+            ? Math.max(1, Math.round(durationSec))
+            : null,
+        lat: typeof lat === 'number' && Number.isFinite(lat) ? lat : null,
+        lng: typeof lng === 'number' && Number.isFinite(lng) ? lng : null,
+        address: address ? String(address) : null,
+        time: new Date(nowIso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        createdAt: nowIso,
+      };
 
-    res.json({ ok: true, message: msg });
+      db.prepare(`
+        INSERT INTO chats (id, orderId, senderRole, senderName, msgType, text, mediaData, durationSec, lat, lng, address, time, createdAt)
+        VALUES (@id, @orderId, @senderRole, @senderName, @msgType, @text, @mediaData, @durationSec, @lat, @lng, @address, @time, @createdAt)
+      `).run(msg);
+
+      broadcastServerEvent('chat:message', { orderId, message: msg });
+      res.json({ ok: true, message: msg });
+    } catch (err) {
+      console.error('[POST /api/chats/:orderId] failed:', err);
+      res.status(500).json({ error: 'Could not send chat message.' });
+    }
   });
 
   // ===========================================================================
@@ -11967,7 +15279,9 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
             .prepare('SELECT * FROM order_group_chat_messages WHERE orderId = ? ORDER BY createdAtIso ASC')
             .all(orderIdFilter)
         : db
-            .prepare('SELECT * FROM order_group_chat_messages ORDER BY createdAtIso ASC LIMIT 3000')
+            .prepare(
+              'SELECT * FROM (SELECT * FROM order_group_chat_messages ORDER BY createdAtIso DESC LIMIT 2000) ORDER BY createdAtIso ASC'
+            )
             .all();
       const messagesByOrderId: Record<string, unknown[]> = {};
       for (const m of msgRows as Array<Record<string, unknown>>) {
@@ -11977,8 +15291,29 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         messagesByOrderId[oid].push(m);
       }
       res.json({ ok: true, rooms, messagesByOrderId });
-    } catch {
+    } catch (err) {
+      console.error('GET /api/order-group-chats error:', err);
       res.status(500).json({ error: 'Could not load order group chats.' });
+    }
+  });
+
+  app.get('/api/order-group-chats/:orderId/messages', (req, res) => {
+    try {
+      const orderId = String(req.params.orderId || '').trim();
+      if (!orderId) {
+        res.status(400).json({ error: 'orderId is required.' });
+        return;
+      }
+      const messages = db
+        .prepare(
+          'SELECT * FROM (SELECT * FROM order_group_chat_messages WHERE orderId = ? ORDER BY createdAtIso DESC LIMIT 500) ORDER BY createdAtIso ASC'
+        )
+        .all(orderId);
+      const room = db.prepare('SELECT * FROM order_group_chats WHERE orderId = ?').get(orderId) || null;
+      res.json({ ok: true, orderId, room, messages });
+    } catch (err) {
+      console.error('GET /api/order-group-chats/:orderId/messages error:', err);
+      res.status(500).json({ error: 'Could not load order group chat messages.' });
     }
   });
 
@@ -12037,13 +15372,14 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       };
 
       const existingRoom = db
-        .prepare('SELECT orderId FROM order_group_chats WHERE orderId = ?')
-        .get(orderId) as { orderId: string } | undefined;
+        .prepare('SELECT orderId, serviceId, updatedAtIso FROM order_group_chats WHERE orderId = ?')
+        .get(orderId) as { orderId: string; serviceId?: string; updatedAtIso?: string } | undefined;
+      const rm = body.roomMeta || {};
+      const metaServiceId = rm.serviceId ? String(rm.serviceId).trim() : '';
       if (!existingRoom) {
-        const rm = body.roomMeta || {};
         upsertOrderGroupChatRoomServer({
           orderId,
-          serviceId: rm.serviceId ? String(rm.serviceId) : 'eats',
+          serviceId: metaServiceId || 'eats',
           customerName: rm.customerName ? String(rm.customerName) : 'Customer',
           customerPhone: rm.customerPhone ? String(rm.customerPhone) : undefined,
           partnerId: rm.partnerId ? String(rm.partnerId) : undefined,
@@ -12058,18 +15394,22 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       }
 
       const nowIso = body.createdAtIso || new Date().toISOString();
+      const rawRole = String(body.senderRole || '').trim().toLowerCase();
+      const normalizedRole: 'customer' | 'partner' | 'delivery' | 'admin' =
+        rawRole === 'partner' || rawRole === 'driver' || rawRole === 'captain'
+          ? 'partner'
+          : rawRole === 'delivery' || rawRole === 'rider'
+            ? 'delivery'
+            : rawRole === 'admin'
+              ? 'admin'
+              : 'customer';
       const msg = {
         id:
           body.id && String(body.id).trim()
             ? String(body.id).trim()
             : `ogm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         orderId,
-        senderRole:
-          body.senderRole === 'partner' ||
-          body.senderRole === 'delivery' ||
-          body.senderRole === 'admin'
-            ? body.senderRole
-            : 'customer',
+        senderRole: normalizedRole,
         senderId: body.senderId ? String(body.senderId) : '',
         senderName: String(body.senderName || 'Participant').trim() || 'Participant',
         msgType:
@@ -12101,7 +15441,25 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         )
       `).run(msg);
 
-      db.prepare('UPDATE order_group_chats SET updatedAtIso = ? WHERE orderId = ?').run(nowIso, orderId);
+      const prevUpdatedMs = existingRoom?.updatedAtIso ? Date.parse(existingRoom.updatedAtIso) : 0;
+      const msgMs = Date.parse(nowIso) || Date.now();
+      const nextUpdatedIso = msgMs >= prevUpdatedMs ? nowIso : existingRoom!.updatedAtIso!;
+      const shouldUpgradeService =
+        metaServiceId &&
+        metaServiceId.toLowerCase() !== 'eats' &&
+        (!existingRoom?.serviceId || existingRoom.serviceId.toLowerCase() === 'eats');
+      if (shouldUpgradeService) {
+        db.prepare('UPDATE order_group_chats SET updatedAtIso = ?, serviceId = ? WHERE orderId = ?').run(
+          nextUpdatedIso,
+          metaServiceId,
+          orderId
+        );
+      } else {
+        db.prepare('UPDATE order_group_chats SET updatedAtIso = ? WHERE orderId = ?').run(
+          nextUpdatedIso,
+          orderId
+        );
+      }
       const updatedRoom = db.prepare('SELECT * FROM order_group_chats WHERE orderId = ?').get(orderId);
       broadcastServerEvent('order-group-chat:message', { orderId, message: msg, room: updatedRoom });
       res.json({ ok: true, message: msg, room: updatedRoom });
@@ -12133,17 +15491,31 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       return;
     }
 
+    let nextWallet = Number(user.walletBalance || 0);
+    let nextBonus = Number(user.bonusBalance || 0);
+    let nextCompanyDue = roleScope === 'driver' ? Math.max(0, Number(user.companyDue || 0)) : 0;
+    let settledCompanyCut = 0;
+
+    if (!fromBonus && roleScope === 'driver' && nextCompanyDue > 0 && nextWallet > 0) {
+      settledCompanyCut = Number(Math.min(nextCompanyDue, nextWallet).toFixed(2));
+      nextWallet = Number(Math.max(0, nextWallet - settledCompanyCut).toFixed(2));
+      nextCompanyDue = Number(Math.max(0, nextCompanyDue - settledCompanyCut).toFixed(2));
+    }
+
     const totalAvail = fromBonus
-      ? Number(user.bonusBalance || 0)
-      : Number(user.walletBalance || 0) + Number(user.bonusBalance || 0);
+      ? nextBonus
+      : Math.max(0, Number((nextWallet + nextBonus - nextCompanyDue).toFixed(2)));
 
     if (amt > totalAvail) {
-      res.status(400).json({ error: `Insufficient balance (${totalAvail.toFixed(2)} AED available).` });
+      res.status(400).json({
+        error:
+          nextCompanyDue > 0
+            ? `Pending Company Balance (${nextCompanyDue.toFixed(2)} AED) deducted — net available is ${totalAvail.toFixed(2)} AED.`
+            : `Insufficient balance (${totalAvail.toFixed(2)} AED available).`,
+      });
       return;
     }
 
-    let nextWallet = Number(user.walletBalance || 0);
-    let nextBonus = Number(user.bonusBalance || 0);
     if (fromBonus) {
       nextBonus = Math.max(0, nextBonus - amt);
     } else {
@@ -12156,7 +15528,22 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       }
     }
 
-    db.prepare('UPDATE users SET walletBalance = ?, bonusBalance = ? WHERE id = ?').run(nextWallet, nextBonus, userId);
+    db.prepare(
+      'UPDATE users SET walletBalance = ?, bonusBalance = ?, companyDue = ?, totalCompanyDeducted = COALESCE(totalCompanyDeducted, 0) + ? WHERE id = ?'
+    ).run(nextWallet, nextBonus, nextCompanyDue, settledCompanyCut, userId);
+
+    if (settledCompanyCut > 0) {
+      db.prepare(`
+        INSERT INTO wallet_transactions (id, userId, roleScope, txType, title, subtitle, amountAed, amountText, status, bank, iban, orderId, iconName, isPositive, createdAt)
+        VALUES (?, ?, 'driver', 'Cash Payment', 'Company Balance Auto-Cut on Withdraw', 'Automatically adjusted before payout', ?, ?, 'Auto Deducted', 'Company Balance', 'HQ', NULL, 'verified', 0, ?)
+      `).run(
+        `tx_wdcut_${Date.now()}`,
+        userId,
+        settledCompanyCut,
+        `- ${settledCompanyCut.toFixed(2)} AED`,
+        new Date().toISOString()
+      );
+    }
 
     const isMobilePayout = /apple|paytm|upi|jazzcash|easypaisa|bkash|nagad|gcash|maya|stc|urpay|e&|vodafone|instapay|monzo|zelle|venmo|mobile/i.test(
       bank
@@ -12228,14 +15615,27 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       return;
     }
 
-    const totalAvail = Number(sender.walletBalance || 0) + Number(sender.bonusBalance || 0);
+    let nextWallet = Number(sender.walletBalance || 0);
+    let nextBonus = Number(sender.bonusBalance || 0);
+    let nextCompanyDue = roleScope === 'driver' ? Math.max(0, Number(sender.companyDue || 0)) : 0;
+    let settledCompanyCut = 0;
+    if (roleScope === 'driver' && nextCompanyDue > 0 && nextWallet > 0) {
+      settledCompanyCut = Number(Math.min(nextCompanyDue, nextWallet).toFixed(2));
+      nextWallet = Number(Math.max(0, nextWallet - settledCompanyCut).toFixed(2));
+      nextCompanyDue = Number(Math.max(0, nextCompanyDue - settledCompanyCut).toFixed(2));
+    }
+
+    const totalAvail = Math.max(0, Number((nextWallet + nextBonus - nextCompanyDue).toFixed(2)));
     if (amt > totalAvail) {
-      res.status(400).json({ error: `Insufficient balance (${totalAvail.toFixed(2)} AED available).` });
+      res.status(400).json({
+        error:
+          nextCompanyDue > 0
+            ? `Pending Company Balance (${nextCompanyDue.toFixed(2)} AED) deducted — net available is ${totalAvail.toFixed(2)} AED.`
+            : `Insufficient balance (${totalAvail.toFixed(2)} AED available).`,
+      });
       return;
     }
 
-    let nextWallet = Number(sender.walletBalance || 0);
-    let nextBonus = Number(sender.bonusBalance || 0);
     if (nextWallet >= amt) {
       nextWallet -= amt;
     } else {
@@ -12243,11 +15643,9 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       nextWallet = 0;
       nextBonus = Math.max(0, nextBonus - rem);
     }
-    db.prepare('UPDATE users SET walletBalance = ?, bonusBalance = ? WHERE id = ?').run(
-      nextWallet,
-      nextBonus,
-      senderId
-    );
+    db.prepare(
+      'UPDATE users SET walletBalance = ?, bonusBalance = ?, companyDue = ?, totalCompanyDeducted = COALESCE(totalCompanyDeducted, 0) + ? WHERE id = ?'
+    ).run(nextWallet, nextBonus, nextCompanyDue, settledCompanyCut, senderId);
 
     const allUsers = db.prepare('SELECT * FROM users').all() as Array<Record<string, unknown>>;
     const matchedRecipient = allUsers.find(
@@ -12327,8 +15725,8 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       res.status(404).json({ error: 'Driver not found' });
       return;
     }
-    const amt = Number(drv.cashInHand || 0);
-    db.prepare('UPDATE users SET cashInHand = 0 WHERE id = ?').run(userId);
+    const amt = Math.max(Number(drv.cashInHand || 0), Number(drv.companyDue || 0));
+    db.prepare('UPDATE users SET cashInHand = 0, companyDue = 0 WHERE id = ?').run(userId);
     if (amt > 0) {
       db.prepare(`
         INSERT INTO wallet_transactions (id, userId, roleScope, txType, title, subtitle, amountAed, amountText, status, bank, iban, orderId, iconName, isPositive, createdAt)
@@ -13635,7 +17033,19 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     const isCash = order && String(order.paymentMethod) === 'cash';
 
     if (driverId && !isCash && driverShareAed > 0) {
-      db.prepare('UPDATE users SET walletBalance = walletBalance + ? WHERE id = ?').run(driverShareAed, driverId);
+      const drvRow = db
+        .prepare('SELECT companyDue FROM users WHERE id = ?')
+        .get(driverId) as { companyDue?: number } | undefined;
+      const curDue = Math.max(0, Number(drvRow?.companyDue || 0));
+      const autoCut = Number(Math.min(curDue, driverShareAed).toFixed(2));
+      const netShareAfterCut = Number(Math.max(0, driverShareAed - autoCut).toFixed(2));
+      db.prepare(`
+        UPDATE users SET
+          walletBalance = walletBalance + ?,
+          companyDue = MAX(0, COALESCE(companyDue, 0) - ?),
+          totalCompanyDeducted = COALESCE(totalCompanyDeducted, 0) + ?
+        WHERE id = ?
+      `).run(netShareAfterCut, autoCut, autoCut, driverId);
       db.prepare(`
         INSERT INTO wallet_transactions (id, userId, roleScope, txType, title, subtitle, amountAed, amountText, status, bank, iban, orderId, iconName, isPositive, createdAt)
         VALUES (?, ?, 'driver', 'Trip Earning', ?, ?, ?, ?, 'Paid', 'Admin Global Account', 'Driver Wallet', ?, 'local_shipping', 1, ?)
@@ -13643,12 +17053,29 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         `tx_rel_${Date.now()}`,
         driverId,
         `Admin Released Payout · Order #${orderId}`,
-        `Released from Global Escrow (${100 - commPct}% Driver Share)`,
-        driverShareAed,
-        `+ ${driverShareAed.toFixed(2)} AED`,
+        autoCut > 0
+          ? `Released (${100 - commPct}% Share) · Company Auto-Cut -${autoCut.toFixed(2)} AED`
+          : `Released from Global Escrow (${100 - commPct}% Driver Share)`,
+        netShareAfterCut,
+        `+ ${netShareAfterCut.toFixed(2)} AED`,
         orderId,
         nowIso
       );
+      if (autoCut > 0) {
+        db.prepare(`
+          INSERT INTO wallet_transactions (id, userId, roleScope, txType, title, subtitle, amountAed, amountText, status, bank, iban, orderId, iconName, isPositive, createdAt)
+          VALUES (?, ?, 'driver', 'Cash Payment', ?, ?, ?, ?, 'Auto Deducted', 'Company Balance Auto-Cut', 'HQ', ?, 'verified', 0, ?)
+        `).run(
+          `tx_relcut_${Date.now()}`,
+          driverId,
+          `Company Balance Auto-Cut · Order #${orderId}`,
+          `Automatically deducted from released payout #${orderId}`,
+          autoCut,
+          `- ${autoCut.toFixed(2)} AED`,
+          orderId,
+          nowIso
+        );
+      }
     }
 
     if (orderId) {
@@ -13753,6 +17180,11 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         autoApproveDocs6Hours: syncedConfig.autoApproveDocs6Hours !== false,
       });
     }
+    if (masterConfig && 'balanceVisibility' in masterConfig && syncedConfig.balanceVisibility) {
+      broadcastServerEvent('settings:balance-visibility-updated', {
+        balanceVisibility: syncedConfig.balanceVisibility,
+      });
+    }
     res.json({ ok: true, ...sanitizeSettingsForClient(settings, req) });
   });
 
@@ -13813,6 +17245,8 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     'account_admin',
   ]);
   const ALLOWED_ADMIN_SECTIONS = new Set([
+    'owner-live',
+    'managers',
     'dashboard',
     'live-orders',
     'partner-management',
@@ -13823,6 +17257,9 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     'credit-udhar',
     'company-accounts',
     'payment-proofs',
+    'payment-settings',
+    'referral-tracking',
+    'customer-partner-accounts',
     'roles',
     'users-partners',
     'users',
@@ -14269,7 +17706,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     }
 
     const cleanName = String(name || '').trim();
-    const cleanIdNum = String(idNumber || '').trim();
+    const rawIdNum = String(idNumber || '').trim();
     const cleanMobile = String(mobileNumber || '').trim();
     const cleanEmail = String(email || '').trim().toLowerCase();
     const cleanPass = String(password || '').trim();
@@ -14279,6 +17716,12 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       ? sanitizeAllowedSections(allowedSections)
       : null;
     const rawPinDigits = String(pinCode || '').replace(/\D/g, '').slice(0, 8);
+    const isSuperCreatingSubAccount = isSuperAdminToken && cleanRole !== 'super_admin';
+    const cleanIdNum =
+      rawIdNum ||
+      (isSuperCreatingSubAccount
+        ? `MGR-${Date.now().toString().slice(-6)}-${Math.floor(10 + Math.random() * 90)}`
+        : '');
 
     if (!cleanName) {
       res.status(400).json({ error: 'Name is required.' });
@@ -14288,7 +17731,12 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       res.status(400).json({ error: 'ID Number is required.' });
       return;
     }
-    if (adminMobileCoreDigits(cleanMobile).length < 7) {
+    if (cleanMobile) {
+      if (adminMobileCoreDigits(cleanMobile).length < 7) {
+        res.status(400).json({ error: 'Valid Mobile Number is required.' });
+        return;
+      }
+    } else if (!isSuperCreatingSubAccount) {
       res.status(400).json({ error: 'Valid Mobile Number is required.' });
       return;
     }
@@ -14375,7 +17823,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       return;
     }
 
-    if (!isDefaultSuperAdminReg) {
+    if (!isDefaultSuperAdminReg && cleanMobile) {
       const existingMobile = findAdminAccountByMobile(cleanMobile);
       if (existingMobile) {
         res.status(409).json({ error: 'This Mobile Number Already Exists' });
@@ -14507,7 +17955,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
 
     if (isManagerLogin) {
       if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        res.status(400).json({ error: 'Please enter a valid Gmail address.' });
+        res.status(400).json({ error: 'Please enter a valid Email address.' });
         return;
       }
     } else if (!cleanEmail || cleanEmail.length < 2) {
@@ -14594,7 +18042,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     if (!row) {
       res.status(404).json({
         error: isManagerLogin
-          ? 'No Manager account found with this Gmail.'
+          ? 'No Manager account found with this Email.'
           : 'Admin account not found, please Register first',
       });
       return;
@@ -14633,6 +18081,94 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         });
         return;
       }
+    }
+
+    const loginTimestamp = nowPortalClock();
+    db.prepare('UPDATE admin_accounts SET lastLoginAt = ? WHERE id = ?').run(loginTimestamp, row.id);
+    const updated = db.prepare('SELECT * FROM admin_accounts WHERE id = ?').get(row.id) as DbAdminAccountRow;
+    const staff = sanitizeAdminPortalRow(updated);
+    const adminToken = signAdminPortalToken({ id: staff.id, role: staff.role, email: staff.email });
+    setAdminPortalCookie(res, adminToken);
+
+    res.json({
+      ok: true,
+      staff,
+      adminToken,
+    });
+  });
+
+  app.post('/api/admin-portal/login-google', async (req, res) => {
+    const { firebaseIdToken } = req.body as { firebaseIdToken?: string };
+    if (!firebaseIdToken) {
+      res.status(400).json({ error: 'Firebase Google ID token is required.' });
+      return;
+    }
+
+    const settings = getSettings();
+    const gCheck = await verifyFirebaseGoogleIdTokenOnServer(firebaseIdToken, settings);
+    if (!gCheck.ok || !gCheck.email || !gCheck.emailVerified) {
+      res.status(401).json({
+        error: gCheck.error || 'Verified Google account required for Admin login.',
+      });
+      return;
+    }
+
+    const cleanEmail = gCheck.email.trim().toLowerCase();
+    let row = db
+      .prepare('SELECT * FROM admin_accounts WHERE LOWER(TRIM(email)) = ?')
+      .get(cleanEmail) as DbAdminAccountRow | undefined;
+
+    if (!row && cleanEmail === 'smartchoiceservice1@gmail.com') {
+      const fallbackMobile = findAdminAccountByMobile('+971588070355')
+        ? '+971509990001'
+        : '+971588070355';
+      const defaultSuperId = 'staff-smartchoice-super';
+      const createdAt = new Date().toISOString().slice(0, 10);
+      const superAdminPermissions = {
+        canEditSubProfiles: true,
+        canManagePhotos: true,
+        canEditContacts: true,
+        canManageAreaMap: true,
+        canEditItemCommission: true,
+        canBlockUnblock: true,
+        canVerifyDocuments: true,
+        canEditPrices: true,
+        canEditOrderStatus: true,
+      };
+      db.prepare("INSERT OR IGNORE INTO admin_settings (key, valueJson) VALUES ('star_admin_setup_claimed', '\"done\"')").run();
+      db.prepare(`
+        INSERT OR IGNORE INTO admin_accounts (
+          id, name, idNumber, mobileNumber, email, passwordHash, pinCode, designation, allowedSectionsJson, role, status, permissionsJson, lastLoginAt, createdAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, NULL, ?)
+      `).run(
+        defaultSuperId,
+        gCheck.displayName?.trim() || 'Faisal',
+        'ADM-SUP-SC1',
+        fallbackMobile,
+        'smartchoiceservice1@gmail.com',
+        hashPortalPassword(crypto.randomBytes(16).toString('hex')),
+        '12345678',
+        'Super Admin',
+        null,
+        'super_admin',
+        JSON.stringify(superAdminPermissions),
+        createdAt
+      );
+      row = db
+        .prepare('SELECT * FROM admin_accounts WHERE LOWER(TRIM(email)) = ?')
+        .get('smartchoiceservice1@gmail.com') as DbAdminAccountRow | undefined;
+    }
+
+    if (!row) {
+      res.status(403).json({
+        error: `No active Admin account registered for ${cleanEmail}. Sign in with PIN or ask Super Admin to add this email.`,
+      });
+      return;
+    }
+
+    if (row.status !== 'ACTIVE') {
+      res.status(403).json({ error: 'Your account is Inactive, Contact Super Admin' });
+      return;
     }
 
     const loginTimestamp = nowPortalClock();
@@ -14985,7 +18521,12 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       res.status(400).json({ error: 'ID Number is required.' });
       return;
     }
-    if (adminMobileCoreDigits(nextMobile).length < 7) {
+    if (nextMobile) {
+      if (adminMobileCoreDigits(nextMobile).length < 7) {
+        res.status(400).json({ error: 'Please enter a valid Mobile Number.' });
+        return;
+      }
+    } else if (existing.role === 'super_admin') {
       res.status(400).json({ error: 'Please enter a valid Mobile Number.' });
       return;
     }
@@ -15004,12 +18545,14 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     }
 
     // Duplicate Mobile check across other admins
-    const allOthers = db
-      .prepare('SELECT id, mobileNumber FROM admin_accounts WHERE id != ?')
-      .all(existing.id) as Array<{ id: string; mobileNumber: string }>;
-    if (allOthers.some((other) => adminPortalPhonesMatch(other.mobileNumber, nextMobile))) {
-      res.status(409).json({ error: 'This Mobile Number Already Exists' });
-      return;
+    if (nextMobile) {
+      const allOthers = db
+        .prepare('SELECT id, mobileNumber FROM admin_accounts WHERE id != ?')
+        .all(existing.id) as Array<{ id: string; mobileNumber: string }>;
+      if (allOthers.some((other) => adminPortalPhonesMatch(other.mobileNumber, nextMobile))) {
+        res.status(409).json({ error: 'This Mobile Number Already Exists' });
+        return;
+      }
     }
 
     // Photo URL validation
@@ -15031,7 +18574,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         res.status(400).json({ error: 'Password must be at least 6 characters.' });
         return;
       }
-      if (requireOldPassword) {
+      if (requireOldPassword && !(isSuperAdminCaller && !isSelfCaller)) {
         const cleanOldPass = String(oldPassword || '').trim();
         if (!cleanOldPass) {
           res.status(400).json({ error: 'Please enter Old Password to set a new password.' });
@@ -15584,6 +19127,392 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     void runServerUdhar10AmCheck();
   }, 60_000);
 
+  // ==================== 48-HOUR PARTNER COMPANY PAYMENT SETTLEMENT CONTROL ====================
+  const DEFAULT_48H_POLICY_SERVER = {
+    windowHours: 48,
+    autoWarnOnPartnerScreen: true,
+    autoRestrictAfterHours: null as number | null,
+    warningHeadline: '⚠️ URGENT COMPANY PAYMENT WARNING (48-HOUR RULE)',
+    warningMessage:
+      '48 hours have passed since your unpaid company earnings. Please deposit your pending company payment immediately into the Company Account and upload your payment proof, otherwise your partner account will be Disabled, Blocked, or Deleted. (48 ghanty pooray ho chukay hain — furan company account mein payment jama karwayein warna account Disable, Block ya Delete kar diya jayega.)',
+    updatedAtIso: new Date(0).toISOString(),
+  };
+
+  function getServerSettlement48hState() {
+    const row = db
+      .prepare("SELECT policyJson, controlsJson, updatedAtIso FROM partner_settlement_48h_state WHERE id = 'default'")
+      .get() as { policyJson?: string; controlsJson?: string; updatedAtIso?: string } | undefined;
+
+    let policy = { ...DEFAULT_48H_POLICY_SERVER };
+    let controlsByPartnerId: Record<string, Record<string, unknown>> = {};
+    if (row?.policyJson) {
+      try {
+        const parsed = JSON.parse(row.policyJson) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') {
+          policy = { ...policy, ...parsed };
+        }
+      } catch {
+        // fallback to default policy
+      }
+    }
+    if (row?.controlsJson) {
+      try {
+        const parsed = JSON.parse(row.controlsJson) as Record<string, Record<string, unknown>>;
+        if (parsed && typeof parsed === 'object') {
+          controlsByPartnerId = parsed;
+        }
+      } catch {
+        // fallback to empty map
+      }
+    }
+    return {
+      policy,
+      controlsByPartnerId,
+      updatedAtIso: row?.updatedAtIso || new Date().toISOString(),
+    };
+  }
+
+  function saveServerSettlement48hState(
+    policy: Record<string, unknown>,
+    controlsByPartnerId: Record<string, Record<string, unknown>>,
+    updatedAtIso = new Date().toISOString()
+  ) {
+    db.prepare(`
+      INSERT INTO partner_settlement_48h_state (id, policyJson, controlsJson, updatedAtIso)
+      VALUES ('default', ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        policyJson = excluded.policyJson,
+        controlsJson = excluded.controlsJson,
+        updatedAtIso = excluded.updatedAtIso
+    `).run(JSON.stringify(policy), JSON.stringify(controlsByPartnerId), updatedAtIso);
+
+    const payload = { policy, controlsByPartnerId, updatedAtIso };
+    broadcastServerEvent('partner:settlement-control-updated', payload);
+    return payload;
+  }
+
+  app.get('/api/partner-settlement-control', (_req, res) => {
+    try {
+      const state = getServerSettlement48hState();
+      res.json({ ok: true, ...state });
+    } catch {
+      res.status(500).json({ error: 'Could not load 48-hour settlement control state.' });
+    }
+  });
+
+  app.post('/api/admin/partner-settlement-control/policy', (req, res) => {
+    const authUser = verifyAdminPortalToken(req);
+    if (!authUser) {
+      res.status(401).json({ error: 'Unauthorized admin session.' });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as { policy?: Record<string, unknown> };
+      const current = getServerSettlement48hState();
+      const rawPol = body.policy && typeof body.policy === 'object' ? body.policy : {};
+      const nowIso = new Date().toISOString();
+      const rawWindow = Number(rawPol.windowHours);
+      const rawAutoRestrict =
+        rawPol.autoRestrictAfterHours === null || rawPol.autoRestrictAfterHours === undefined
+          ? null
+          : Number(rawPol.autoRestrictAfterHours);
+      const nextPolicy = {
+        ...current.policy,
+        windowHours:
+          Number.isFinite(rawWindow) && rawWindow >= 1 ? Math.min(720, Math.round(rawWindow)) : 48,
+        autoWarnOnPartnerScreen:
+          typeof rawPol.autoWarnOnPartnerScreen === 'boolean'
+            ? rawPol.autoWarnOnPartnerScreen
+            : current.policy.autoWarnOnPartnerScreen,
+        autoRestrictAfterHours:
+          rawAutoRestrict !== null && Number.isFinite(rawAutoRestrict) && rawAutoRestrict >= 1
+            ? Math.min(720, Math.round(rawAutoRestrict))
+            : null,
+        warningHeadline:
+          typeof rawPol.warningHeadline === 'string' && rawPol.warningHeadline.trim()
+            ? rawPol.warningHeadline.trim().slice(0, 160)
+            : current.policy.warningHeadline,
+        warningMessage:
+          typeof rawPol.warningMessage === 'string' && rawPol.warningMessage.trim()
+            ? rawPol.warningMessage.trim().slice(0, 800)
+            : current.policy.warningMessage,
+        updatedAtIso: nowIso,
+      };
+      const saved = saveServerSettlement48hState(nextPolicy, current.controlsByPartnerId, nowIso);
+      res.json({ ok: true, ...saved });
+    } catch {
+      res.status(500).json({ error: 'Could not save 48-hour settlement policy.' });
+    }
+  });
+
+  app.post('/api/admin/partner-settlement-control/partner', async (req, res) => {
+    const authUser = verifyAdminPortalToken(req);
+    if (!authUser) {
+      res.status(401).json({ error: 'Unauthorized admin session.' });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as {
+        action?: string;
+        partnerId?: string;
+        partnerName?: string;
+        serviceId?: string;
+        mobile?: string;
+        whatsappNumber?: string;
+        message?: string;
+        amountDueText?: string;
+        adminName?: string;
+        sendWhatsApp?: boolean;
+      };
+      const partnerId = String(body.partnerId || '').trim();
+      const action = String(body.action || '').trim().toLowerCase();
+      const allowedActions = new Set([
+        'warn',
+        'clear_warning',
+        'mark_paid',
+        'suspend',
+        'block',
+        'unblock',
+        'delete',
+      ]);
+      if (!partnerId || !allowedActions.has(action)) {
+        res.status(400).json({ error: 'Valid partnerId and action are required.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const state = getServerSettlement48hState();
+      const nextControls = { ...state.controlsByPartnerId };
+      const prevEntry = (nextControls[partnerId] || {
+        partnerId,
+        warningActive: false,
+      }) as Record<string, unknown>;
+      const adminName = String(body.adminName || authUser.email || 'Super Admin').trim();
+
+      let nextEntry: Record<string, unknown> | null = {
+        ...prevEntry,
+        partnerId,
+        lastAction: action,
+        lastActionAtIso: nowIso,
+      };
+
+      const applyPartnerApprovalChange = (nextStatus: 'approved' | 'suspended' | 'blocked', reasonText: string) => {
+        const regRow = db
+          .prepare('SELECT * FROM partner_registrations WHERE id = ?')
+          .get(partnerId) as Record<string, unknown> | undefined;
+        const userRow = db
+          .prepare('SELECT * FROM users WHERE id = ?')
+          .get(partnerId) as Record<string, unknown> | undefined;
+        const deliveryRow = db
+          .prepare('SELECT recordJson FROM delivery_riders WHERE id = ?')
+          .get(partnerId) as { recordJson?: string } | undefined;
+
+        if (userRow) {
+          db.prepare(
+            'UPDATE users SET approvalStatus = ?, autoVerified = 0, isOnline = ?, rejectionReason = ? WHERE id = ?'
+          ).run(nextStatus, nextStatus === 'approved' ? 1 : 0, nextStatus === 'approved' ? null : reasonText, partnerId);
+        }
+
+        let updatedRecord: Record<string, unknown> = {};
+        if (regRow?.recordJson && typeof regRow.recordJson === 'string') {
+          try {
+            updatedRecord = JSON.parse(regRow.recordJson) as Record<string, unknown>;
+          } catch {
+            updatedRecord = {};
+          }
+        } else if (deliveryRow?.recordJson) {
+          try {
+            updatedRecord = JSON.parse(deliveryRow.recordJson) as Record<string, unknown>;
+          } catch {
+            updatedRecord = {};
+          }
+        } else {
+          updatedRecord = {
+            id: partnerId,
+            serviceId: String(body.serviceId || 'drive'),
+            name: String(body.partnerName || userRow?.name || 'Partner'),
+            mobile: String(body.mobile || userRow?.phone || ''),
+            phone: String(body.mobile || userRow?.phone || ''),
+          };
+        }
+
+        updatedRecord = {
+          ...updatedRecord,
+          id: partnerId,
+          approvalStatus: nextStatus,
+          autoVerified: false,
+          rejectReason: nextStatus === 'approved' ? '' : reasonText,
+          isOnline: nextStatus === 'approved' ? Boolean(updatedRecord.isOnline ?? true) : false,
+          updatedAt: nowIso,
+        };
+
+        if (regRow) {
+          db.prepare(
+            'UPDATE partner_registrations SET approvalStatus = ?, autoVerified = 0, rejectReason = ?, recordJson = ?, updatedAtIso = ? WHERE id = ?'
+          ).run(nextStatus, String(updatedRecord.rejectReason || ''), JSON.stringify(updatedRecord), nowIso, partnerId);
+        }
+
+        if (deliveryRow?.recordJson) {
+          try {
+            const parsedDel = JSON.parse(deliveryRow.recordJson) as Record<string, unknown>;
+            const mappedDelStatus =
+              nextStatus === 'approved' ? 'approved' : nextStatus === 'blocked' || nextStatus === 'suspended' ? 'blocked' : 'pending';
+            const nextDel = {
+              ...parsedDel,
+              approvalStatus: mappedDelStatus,
+              isOnline: nextStatus === 'approved' ? Boolean(parsedDel.isOnline ?? true) : false,
+              isAutoBlocked: nextStatus === 'approved' ? false : true,
+              blockedReason: nextStatus === 'approved' ? undefined : reasonText,
+              updatedAtIso: nowIso,
+            };
+            db.prepare(
+              'UPDATE delivery_riders SET approvalStatus = ?, isAutoBlocked = ?, recordJson = ?, updatedAtIso = ? WHERE id = ?'
+            ).run(mappedDelStatus, nextStatus === 'approved' ? 0 : 1, JSON.stringify(nextDel), nowIso, partnerId);
+          } catch {
+            // ignore delivery rider parse error
+          }
+        }
+
+        broadcastServerEvent('partner:approval-updated', { partner: updatedRecord });
+      };
+
+      const settings = getSettings();
+      const targetPhone = String(body.whatsappNumber || body.mobile || '').trim();
+      let whatsappSent = false;
+
+      if (action === 'warn') {
+        const warnMsg = String(body.message || state.policy.warningMessage).trim();
+        nextEntry = {
+          ...nextEntry,
+          warningActive: true,
+          warningMessage: warnMsg,
+          warningSentAtIso: nowIso,
+          warningSentBy: adminName,
+        };
+        const notifId = `NTF-48H-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const duePart = body.amountDueText ? ` (Pending: ${String(body.amountDueText)})` : '';
+        const fullText = `⚠️ ${state.policy.warningHeadline}${duePart}\n${warnMsg}`;
+        if (body.sendWhatsApp !== false && targetPhone) {
+          const waRes = await sendWhatsAppTextMessage(targetPhone, fullText, settings);
+          whatsappSent = Boolean(waRes.ok);
+        }
+        db.prepare(
+          'INSERT INTO app_notifications (id, userId, role, title, message, kind, whatsappSent, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run(
+          notifId,
+          partnerId,
+          'driver',
+          '48-Hour Company Payment Warning',
+          fullText,
+          'settlement_48h_warning',
+          whatsappSent ? 1 : 0,
+          nowIso
+        );
+      } else if (action === 'clear_warning') {
+        nextEntry = {
+          ...nextEntry,
+          warningActive: false,
+          warningMessage: undefined,
+        };
+      } else if (action === 'mark_paid') {
+        nextEntry = {
+          ...nextEntry,
+          warningActive: false,
+          warningMessage: undefined,
+          clearedAtIso: nowIso,
+        };
+        const deliveryRow = db
+          .prepare('SELECT recordJson FROM delivery_riders WHERE id = ?')
+          .get(partnerId) as { recordJson?: string } | undefined;
+        if (deliveryRow?.recordJson) {
+          try {
+            const parsedDel = JSON.parse(deliveryRow.recordJson) as Record<string, unknown>;
+            const nextDel = {
+              ...parsedDel,
+              isAutoBlocked: false,
+              blockedReason: undefined,
+              updatedAtIso: nowIso,
+            };
+            db.prepare('UPDATE delivery_riders SET isAutoBlocked = 0, recordJson = ?, updatedAtIso = ? WHERE id = ?').run(
+              JSON.stringify(nextDel),
+              nowIso,
+              partnerId
+            );
+          } catch {
+            // ignore delivery rider parse error
+          }
+        }
+      } else if (action === 'suspend' || action === 'block') {
+        const nextStatus = action === 'block' ? 'blocked' : 'suspended';
+        const reasonText =
+          String(body.message || '').trim() ||
+          `Account ${nextStatus === 'blocked' ? 'Blocked' : 'Disabled'} due to unpaid 48-hour company payment dues. Deposit payment & upload receipt to reactivate.`;
+        applyPartnerApprovalChange(nextStatus, reasonText);
+        nextEntry = {
+          ...nextEntry,
+          warningActive: true,
+          warningMessage: reasonText,
+          warningSentAtIso: nowIso,
+          warningSentBy: adminName,
+        };
+        const notifId = `NTF-48H-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        if (body.sendWhatsApp !== false && targetPhone) {
+          const waRes = await sendWhatsAppTextMessage(targetPhone, `🚫 SMART CHOICE: ${reasonText}`, settings);
+          whatsappSent = Boolean(waRes.ok);
+        }
+        db.prepare(
+          'INSERT INTO app_notifications (id, userId, role, title, message, kind, whatsappSent, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run(
+          notifId,
+          partnerId,
+          'driver',
+          nextStatus === 'blocked' ? 'Account Blocked (Unpaid Dues)' : 'Account Disabled (Unpaid Dues)',
+          reasonText,
+          'settlement_48h_restrict',
+          whatsappSent ? 1 : 0,
+          nowIso
+        );
+      } else if (action === 'unblock') {
+        applyPartnerApprovalChange('approved', '');
+        nextEntry = {
+          ...nextEntry,
+          warningActive: false,
+          warningMessage: undefined,
+        };
+      } else if (action === 'delete') {
+        nextEntry = null;
+        const deleteTx = db.transaction(() => {
+          db.prepare('DELETE FROM customer_auth_credentials WHERE userId = ?').run(partnerId);
+          db.prepare('DELETE FROM partner_auth_credentials WHERE userId = ?').run(partnerId);
+          db.prepare('DELETE FROM customer_documents WHERE userId = ?').run(partnerId);
+          db.prepare('DELETE FROM partner_documents WHERE partnerId = ?').run(partnerId);
+          db.prepare('DELETE FROM app_notifications WHERE userId = ?').run(partnerId);
+          db.prepare('DELETE FROM wallet_transactions WHERE userId = ?').run(partnerId);
+          db.prepare('DELETE FROM delivery_riders WHERE id = ?').run(partnerId);
+          db.prepare('DELETE FROM partner_registrations WHERE id = ?').run(partnerId);
+          db.prepare('DELETE FROM users WHERE id = ?').run(partnerId);
+        });
+        deleteTx();
+        broadcastServerEvent('partner:deleted', {
+          partnerId,
+          role: 'driver',
+        });
+      }
+
+      if (nextEntry) {
+        nextControls[partnerId] = nextEntry;
+      } else {
+        delete nextControls[partnerId];
+      }
+
+      const saved = saveServerSettlement48hState(state.policy, nextControls, nowIso);
+      res.json({ ok: true, whatsappSent, ...saved });
+    } catch (err) {
+      console.error('Partner 48h settlement control error:', err);
+      res.status(500).json({ error: 'Could not execute partner settlement control action.' });
+    }
+  });
+
   // ==================== CUSTOMER PAYMENT PROOFS (CAMERA / GALLERY SCREENSHOTS) ====================
   app.get('/api/payment-proofs', (_req, res) => {
     try {
@@ -15645,6 +19574,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
           @status, @adminNote, @createdAt, @createdAtIso
         )
       `).run(record);
+      broadcastServerEvent('payment-proof:updated', { action: 'created', id });
       res.status(201).json({ ok: true, proof: record });
     } catch {
       res.status(500).json({ error: 'Could not save payment proof.' });
@@ -15665,6 +19595,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         id
       );
       const updated = db.prepare('SELECT * FROM payment_proofs WHERE id = ?').get(id);
+      broadcastServerEvent('payment-proof:updated', { action: 'updated', id, status });
       res.json({ ok: true, proof: updated || null });
     } catch {
       res.status(500).json({ error: 'Could not update payment proof.' });
@@ -15675,6 +19606,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     try {
       const id = String(req.params.id || '').trim();
       db.prepare('DELETE FROM payment_proofs WHERE id = ?').run(id);
+      broadcastServerEvent('payment-proof:updated', { action: 'deleted', id });
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Could not delete payment proof.' });
@@ -15886,6 +19818,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       minCharge: 8,
       maxCharge: 45,
       cashLimit: 500,
+      emergencyPhone: '+971 50 999 0000',
       batchEnabled: true,
       maxBatchOrders: 3,
       maxBatchDistanceKm: 5,
@@ -15942,7 +19875,8 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       }
       const cc = normalizeCountryIso(String(pr.countryCode || pRec.countryCode || 'AE'));
       const cityCoords = resolveCityCoordinates(String(pr.city || pRec.city || ''), cc.toLowerCase());
-      const st = String(pr.approvalStatus || pRec.approvalStatus || 'pending').toLowerCase();
+      const rawRiderSt = String(pr.approvalStatus || pRec.approvalStatus || 'approved').toLowerCase();
+      const st = rawRiderSt === 'pending' ? 'approved' : rawRiderSt;
       const prRp = (pRec.registrationProfile || {}) as Record<string, unknown>;
       const prDel = (prRp.deliveryDetails || {}) as Record<string, unknown>;
       const prVehDet = (pRec.vehicleDetails || {}) as Record<string, unknown>;
@@ -15959,8 +19893,8 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         lng: typeof pRec.currentLng === 'number' ? pRec.currentLng : cityCoords.lng,
         vehicleType: String(prDel.vehicleType || prVehDet.vehicleType || pRec.vehicleType || 'Bike'),
         plateNumber: String(prDel.plateNumber || prVehDet.vehicleNumberPlate || pRec.plateNumber || ''),
-        approvalStatus: st === 'approved' ? 'approved' : st === 'blocked' || st === 'suspended' ? 'blocked' : st === 'rejected' ? 'rejected' : 'pending',
-        isOnline: st === 'approved' && Boolean(pRec.isOnline ?? false),
+        approvalStatus: st === 'blocked' || st === 'suspended' ? 'blocked' : st === 'rejected' ? 'rejected' : 'approved',
+        isOnline: st !== 'blocked' && st !== 'suspended' && st !== 'rejected' && Boolean(pRec.isOnline ?? true),
         isAutoBlocked: false,
         updatedAtIso: String(pr.updatedAtIso || new Date().toISOString()),
       });
@@ -16308,6 +20242,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     name: string;
     phone?: string;
     mobile?: string;
+    whatsappNumber?: string;
     email?: string;
     photoUrl?: string;
     countryCode?: string;
@@ -16338,15 +20273,13 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     const cc = normalizeCountryIso(String(payload.countryCode || existing.countryCode || 'AE'));
     const cityStr = String(payload.city || existing.city || 'Dubai');
     const fallbackCoords = resolveCityCoordinates(cityStr, cc.toLowerCase());
-    const rawStatus = String(payload.approvalStatus || existing.approvalStatus || 'pending').toLowerCase();
+    const rawStatus = String(payload.approvalStatus || existing.approvalStatus || 'approved').toLowerCase();
     const normalizedStatus =
-      rawStatus === 'approved'
-        ? 'approved'
-        : rawStatus === 'rejected'
-          ? 'rejected'
-          : rawStatus === 'blocked' || rawStatus === 'suspended'
-            ? 'blocked'
-            : 'pending';
+      rawStatus === 'rejected'
+        ? 'rejected'
+        : rawStatus === 'blocked' || rawStatus === 'suspended'
+          ? 'blocked'
+          : 'approved';
     const isBlocked = Boolean(payload.isAutoBlocked ?? existing.isAutoBlocked ?? false);
     const isOnline =
       normalizedStatus === 'approved' && !isBlocked
@@ -16364,6 +20297,14 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       ...(payload.riderUid || existing.riderUid ? { riderUid: payload.riderUid || existing.riderUid } : {}),
       name: String(payload.name || existing.name || 'Delivery Rider'),
       mobile: String(payload.mobile || payload.phone || existing.mobile || ''),
+      whatsappNumber: String(
+        payload.whatsappNumber ||
+          existing.whatsappNumber ||
+          payload.mobile ||
+          payload.phone ||
+          existing.mobile ||
+          ''
+      ),
       email: String(payload.email || existing.email || ''),
       photoUrl: String(payload.photoUrl || existing.photoUrl || ''),
       countryCode: cc,
@@ -16502,6 +20443,21 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
 
     const persisted = persistDispatchOrderServer(dispatchOrder);
     broadcastServerEvent('delivery:dispatch-updated', { order: persisted });
+    void dispatchHighPriorityOrderPushToPartners({
+      id: `DEL-${orderId}`,
+      serviceId: 'delivery',
+      rawServiceId: 'delivery',
+      serviceLabel: 'DELIVERY RIDER',
+      partnerId: match ? String(match.rider.id) : '',
+      countryCode: cc,
+      customerName: String(svcOrder.customerName || 'Customer'),
+      summary: `${String(svcOrder.partnerName || svc.toUpperCase())} ➜ ${String(svcOrder.customerAddress || cc)}`,
+      amount: fee,
+      bookingStatus: 'pending',
+    });
+    if (match?.rider) {
+      void dispatchDeliveryRiderWhatsAppOffer(persisted, match.rider);
+    }
     return persisted;
   }
 
@@ -16618,6 +20574,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         !finalOrder.assignedRiderId &&
         (!finalOrder.stage || finalOrder.stage === 'awaiting_store');
 
+      let offeredRiderRecord: Record<string, unknown> | null = null;
       if (shouldOfferToOnline) {
         const rejectedIds = Array.isArray(finalOrder.rejectedRiderIds)
           ? (finalOrder.rejectedRiderIds as unknown[]).map((x) => String(x))
@@ -16632,6 +20589,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
           excludeRiderIds: rejectedIds,
         });
         if (match) {
+          offeredRiderRecord = match.rider;
           finalOrder = {
             ...finalOrder,
             assignedRiderId: '',
@@ -16663,6 +20621,9 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
 
       const persisted = persistDispatchOrderServer(finalOrder);
       broadcastServerEvent('delivery:dispatch-updated', { order: persisted });
+      if (offeredRiderRecord) {
+        void dispatchDeliveryRiderWhatsAppOffer(persisted, offeredRiderRecord);
+      }
       if (persisted.assignedRiderId && persisted.stage !== 'awaiting_store') {
         stampAssignedRiderToServiceOrderServer(persisted);
       }
@@ -16835,6 +20796,9 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       };
       const persisted = persistDispatchOrderServer(updated);
       broadcastServerEvent('delivery:dispatch-updated', { order: persisted });
+      if (nextMatch?.rider) {
+        void dispatchDeliveryRiderWhatsAppOffer(persisted, nextMatch.rider);
+      }
       stampAssignedRiderToServiceOrderServer(persisted);
       res.json({
         ok: true,
@@ -16923,6 +20887,18 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       const { commissionType: _ct, commissionValue: _cv, ...safeFields } = raw;
       void _ct;
       void _cv;
+      if (Object.prototype.hasOwnProperty.call(safeFields, 'emergencyPhone')) {
+        const cleanedPhone = String(safeFields.emergencyPhone ?? '')
+          .replace(/[^+\d\s\-()]/g, '')
+          .trim()
+          .slice(0, 32);
+        const digitCount = cleanedPhone.replace(/\D/g, '').length;
+        if (digitCount < 5) {
+          res.status(400).json({ error: 'Please enter a valid emergency contact number (at least 5 digits).' });
+          return;
+        }
+        safeFields.emergencyPhone = cleanedPhone;
+      }
       const nowIso = new Date().toISOString();
       const merged = { ...getServerDeliverySettings(), ...safeFields, updatedAtIso: nowIso };
       db.prepare(`
@@ -16939,29 +20915,195 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
     }
   });
 
-  // Google Play Store / TWA Digital Asset Links + Public Legal Pages
-  app.get('/.well-known/assetlinks.json', (_req, res) => {
-    const pkg = String(process.env.PLAY_PACKAGE_NAME || 'com.smartchoice.services').trim();
-    const rawFingerprints = String(process.env.PLAY_SHA256_FINGERPRINTS || '').trim();
-    const fingerprints = rawFingerprints
-      ? rawFingerprints
+  interface TwaAssetLinkEntry {
+    packageName: string;
+    sha256: string;
+  }
+
+  function normalizeTwaPackageName(raw: string): string {
+    const clean = String(raw || '').trim();
+    return /^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/.test(clean) ? clean : '';
+  }
+
+  function normalizeTwaSha256(raw: string): string {
+    const clean = String(raw || '').trim().toUpperCase();
+    if (/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(clean)) return clean;
+    const hexOnly = clean.replace(/[^0-9A-F]/g, '');
+    if (hexOnly.length === 64) {
+      return hexOnly.match(/.{2}/g)?.join(':') || '';
+    }
+    return '';
+  }
+
+  function getSavedTwaAssetLinks(settings: ReturnType<typeof getSettings>): TwaAssetLinkEntry[] {
+    const raw = (settings as { twaAssetLinks?: unknown }).twaAssetLinks;
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: TwaAssetLinkEntry[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const pkg = normalizeTwaPackageName(String((item as { packageName?: unknown }).packageName || ''));
+      const sha = normalizeTwaSha256(String((item as { sha256?: unknown }).sha256 || ''));
+      if (!pkg && !sha) continue;
+      const key = `${pkg}|${sha}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ packageName: pkg, sha256: sha });
+    }
+    return out;
+  }
+
+  function buildResolvedAssetLinksStatements(settings: ReturnType<typeof getSettings>) {
+    const defaultPackages = [
+      'smartchoiceservice.app',
+      'app.smartchoiceservice',
+      'com.smartchoiceservice.app',
+      'com.smartchoice.services',
+      'app.run.europe_west2.ais_pre_2li6yb5clvvu3cag6htyny_281598140875.twa',
+    ];
+    const rawPackages = String(process.env.PLAY_PACKAGE_NAME || '').trim();
+    const envPackages = rawPackages
+      ? rawPackages
           .split(',')
-          .map((fp) => fp.trim())
+          .map((p) => normalizeTwaPackageName(p))
           .filter(Boolean)
       : [];
+
+    const defaultFingerprints = [
+      '1D:BA:04:9B:52:3C:3A:0A:E7:80:0D:BB:9B:BF:01:C1:69:A3:DB:26:98:6D:E1:59:16:E9:2C:1F:FD:10:9E:54',
+    ];
+    const rawFingerprints = String(process.env.PLAY_SHA256_FINGERPRINTS || '').trim();
+    const envFingerprints = rawFingerprints
+      ? rawFingerprints
+          .split(',')
+          .map((fp) => normalizeTwaSha256(fp))
+          .filter(Boolean)
+      : [];
+
+    const saved = getSavedTwaAssetLinks(settings);
+    const savedPackages = saved.map((s) => s.packageName).filter(Boolean);
+    const savedFingerprints = saved.map((s) => s.sha256).filter(Boolean);
+
+    const packages = Array.from(new Set([...savedPackages, ...envPackages, ...defaultPackages]));
+    const fingerprints = Array.from(
+      new Set([...savedFingerprints, ...envFingerprints, ...defaultFingerprints]),
+    );
+
+    return packages.map((pkg) => ({
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: pkg,
+        sha256_cert_fingerprints: fingerprints,
+      },
+    }));
+  }
+
+  app.get('/api/admin/assetlinks', (req, res) => {
+    const authUser = verifyAdminPortalToken(req);
+    if (!authUser) {
+      res.status(401).json({ error: 'Unauthorized admin session.' });
+      return;
+    }
+    const settings = getSettings();
+    res.json({
+      ok: true,
+      entries: getSavedTwaAssetLinks(settings),
+      statements: buildResolvedAssetLinksStatements(settings),
+    });
+  });
+
+  app.post('/api/admin/assetlinks', (req, res) => {
+    const authUser = verifyAdminPortalToken(req);
+    if (!authUser || !['super_admin', 'sub_admin', 'admin'].includes(authUser.role)) {
+      res.status(403).json({ error: 'Super Admin authentication required to update Asset Links.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      packageName?: string;
+      sha256?: string;
+      rawAssetLinksJson?: string;
+      entries?: Array<{ packageName?: string; sha256?: string }>;
+    };
+
+    const nextEntries: TwaAssetLinkEntry[] = [];
+    const seen = new Set<string>();
+    const pushEntry = (pkgRaw: string, shaRaw: string) => {
+      const pkg = normalizeTwaPackageName(pkgRaw);
+      const sha = normalizeTwaSha256(shaRaw);
+      if (!pkg && !sha) return;
+      const key = `${pkg}|${sha}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      nextEntries.push({ packageName: pkg, sha256: sha });
+    };
+
+    if (typeof body.rawAssetLinksJson === 'string' && body.rawAssetLinksJson.trim()) {
+      try {
+        const parsed = JSON.parse(body.rawAssetLinksJson.trim()) as unknown;
+        const arr = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of arr) {
+          if (!item || typeof item !== 'object') continue;
+          const target = (item as { target?: { package_name?: unknown; sha256_cert_fingerprints?: unknown } }).target;
+          if (!target) continue;
+          const pkg = String(target.package_name || '');
+          const fps = Array.isArray(target.sha256_cert_fingerprints)
+            ? target.sha256_cert_fingerprints
+            : [];
+          if (fps.length === 0 && pkg) {
+            pushEntry(pkg, '');
+          } else {
+            for (const fp of fps) {
+              pushEntry(pkg, String(fp || ''));
+            }
+          }
+        }
+      } catch {
+        res.status(400).json({ error: 'Invalid assetlinks.json format. Please paste valid JSON from PWABuilder.' });
+        return;
+      }
+    }
+
+    if (Array.isArray(body.entries)) {
+      for (const e of body.entries) {
+        if (!e) continue;
+        pushEntry(String(e.packageName || ''), String(e.sha256 || ''));
+      }
+    }
+
+    if (body.packageName || body.sha256) {
+      pushEntry(String(body.packageName || ''), String(body.sha256 || ''));
+    }
+
+    if (nextEntries.length === 0) {
+      res.status(400).json({ error: 'Please provide a valid Android Package Name or SHA-256 fingerprint.' });
+      return;
+    }
+
+    const settings = getSettings() as ReturnType<typeof getSettings> & { twaAssetLinks?: TwaAssetLinkEntry[] };
+    const existing = getSavedTwaAssetLinks(settings);
+    const mergedMap = new Map<string, TwaAssetLinkEntry>();
+    for (const item of [...existing, ...nextEntries]) {
+      mergedMap.set(`${item.packageName}|${item.sha256}`, item);
+    }
+    settings.twaAssetLinks = Array.from(mergedMap.values());
+    saveSettings(settings);
+
+    res.json({
+      ok: true,
+      entries: settings.twaAssetLinks,
+      statements: buildResolvedAssetLinksStatements(settings),
+    });
+  });
+
+  // Google Play Store / TWA Digital Asset Links + Public Legal Pages
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    const settings = getSettings();
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cache-Control', 'public, max-age=300');
-    res.json([
-      {
-        relation: ['delegate_permission/common.handle_all_urls'],
-        target: {
-          namespace: 'android_app',
-          package_name: pkg,
-          sha256_cert_fingerprints: fingerprints,
-        },
-      },
-    ]);
+    res.setHeader('Cache-Control', 'no-cache');
+    res.json(buildResolvedAssetLinksStatements(settings));
   });
 
   app.get(['/privacy-policy', '/privacy'], (_req, res) => {
@@ -17045,9 +21187,27 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
 
   const mountProductionStatic = () => {
     if (fs.existsSync(distIndexPath)) {
-      app.use(express.static(distDir));
+      app.use(
+        express.static(distDir, {
+          setHeaders(res, filePath) {
+            if (
+              filePath.endsWith('index.html') ||
+              filePath.endsWith('sw.js') ||
+              filePath.endsWith('push-sw.js') ||
+              filePath.endsWith('manifest.webmanifest')
+            ) {
+              res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+              res.setHeader('Pragma', 'no-cache');
+              res.setHeader('Expires', '0');
+            }
+          },
+        })
+      );
       app.get('*', (req, res, next) => {
         if (req.path.startsWith('/api/')) return next();
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
         res.sendFile(distIndexPath, (err) => {
           if (err && !res.headersSent) {
             res.status(200).send('Smart Choice Services is running.');
@@ -17088,7 +21248,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
       const settings = getSettings();
       const baseRadiusKm = clampSearchRadiusKm(settings.masterConfig?.driverSearchRadiusKm, 20);
 
-      // 1) Smart Drive pending orders timeout >= 30s -> forward to next nearest online same-vehicle driver
+      // 1) Smart Drive pending orders timeout >= 60s -> forward to next nearest online same-vehicle driver
       const pendingDriveRows = db
         .prepare("SELECT * FROM orders WHERE status = 'pending'")
         .all() as Array<Record<string, unknown>>;
@@ -17097,7 +21257,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         const ordId = String(row.id || '');
         if (!ordId) continue;
         const dispatchTs = Date.parse(String(row.lastDispatchedAt || row.createdAt || ''));
-        if (!Number.isFinite(dispatchTs) || nowMs - dispatchTs < 30000) continue;
+        if (!Number.isFinite(dispatchTs) || nowMs - dispatchTs < 60_000) continue;
 
         escalatedDriveIds.add(ordId);
         const prevRejected = parseRejectedDriverIds(row.rejectedDriverIds);
@@ -17149,7 +21309,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         }
       }
 
-      // 2) Auto-forward Service Orders after 30s ONLY for Home Services, Taxi, and Drive (not Eats, Mart, Spa, Marketplace)
+      // 2) Auto-forward Service Orders after 60s ONLY for Home Services, Taxi, and Drive (not Eats, Mart, Spa, Marketplace)
       const pendingSvcRows = db
         .prepare("SELECT id, recordJson, metaJson, createdAtIso FROM service_orders WHERE bookingStatus = 'pending' AND flowStageIndex = 0")
         .all() as Array<{ id: string; recordJson: string; metaJson: string | null; createdAtIso: string }>;
@@ -17167,7 +21327,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
           continue;
         }
         const refTs = Date.parse(String(rec.lastDispatchedAtIso || rec.createdAtIso || sRow.createdAtIso || ''));
-        if (!Number.isFinite(refTs) || nowMs - refTs < 30000) continue;
+        if (!Number.isFinite(refTs) || nowMs - refTs < 60_000) continue;
 
         const prevRejected = Array.isArray(rec.rejectedPartnerIds) ? rec.rejectedPartnerIds.map(String) : [];
         const curPid = String(rec.partnerId || '').trim();
@@ -17193,7 +21353,7 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
           ...rec,
           rejectedPartnerIds: nextRejected,
           lastDispatchedAtIso: nowIso,
-          acceptDeadlineIso: new Date(nowMs + 30_000).toISOString(),
+          acceptDeadlineIso: new Date(nowMs + 60_000).toISOString(),
           ...(nextPartner
             ? {
                 partnerId: nextPartner.id,
@@ -17229,8 +21389,14 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
             metaParsed = undefined;
           }
           broadcastServerEvent('service-order:updated', { order: nextRec, meta: metaParsed });
+          if (nextPartner) {
+            void dispatchOrderWhatsAppToMatchingPartners(nextRec);
+          }
         }
       }
+
+      // 2b) Auto-expire stale pending orders so old expired orders are removed from queue
+      expireStalePendingOrdersServer();
 
       // 3) Delivery Boy dispatch offers timeout >= 30s -> automatically pass to next eligible online Delivery Boy
       const awaitingDispatchRows = db
@@ -17293,6 +21459,9 @@ Return JSON with "allPassed" (boolean) and "issues" array containing any failed 
         };
         const persistedDisp = persistDispatchOrderServer(updatedDisp);
         broadcastServerEvent('delivery:dispatch-updated', { order: persistedDisp });
+        if (nextMatch?.rider) {
+          void dispatchDeliveryRiderWhatsAppOffer(persistedDisp, nextMatch.rider);
+        }
         stampAssignedRiderToServiceOrderServer(persistedDisp);
       }
     } catch {

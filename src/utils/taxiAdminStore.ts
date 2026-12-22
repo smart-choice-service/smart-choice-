@@ -5,8 +5,13 @@ import {
   TaxiClassOption,
 } from '../data/servicesData';
 import { creditSuperAppWalletAllowed } from './customerWalletLedger';
-import type { PaymentMethodOption } from './serviceFinanceStore';
+import type { PaymentMethodOption } from './serviceFinanceTypes';
 import { subscribeSseEvent } from './sharedSseClient';
+import {
+  auth,
+  saveOrderOrRequestToFirestore,
+  updateOrderStatusInFirestore,
+} from '../firebase';
 
 export type TaxiRideStatus =
   | 'searching'
@@ -133,6 +138,8 @@ export interface TaxiReferralWithdrawalRequest {
   userKey: string;
   userName: string;
   userPhone: string;
+  userEmail?: string;
+  userIdNumber?: string;
   referralCode: string;
   amountAed: number;
   method: TaxiReferralWithdrawMethod;
@@ -769,13 +776,24 @@ function taxiRideQualityScore(r: TaxiRideRecord): number {
 
 export function dedupeTaxiRides(rides: TaxiRideRecord[]): TaxiRideRecord[] {
   const indexById = new Map<string, number>();
+  const indexByFingerprint = new Map<string, number>();
   const result: TaxiRideRecord[] = [];
   for (const raw of rides) {
     if (!raw || !raw.id) continue;
-    const cleaned = normalizeTaxiRideRecord(raw);
-    const existingIdx = indexById.get(cleaned.id);
+    const rawNormalizedId = String(raw.id).trim().replace(/^#+/, '');
+    if (!rawNormalizedId) continue;
+    const cleaned = normalizeTaxiRideRecord({ ...raw, id: rawNormalizedId });
+    const normIdKey = rawNormalizedId.toUpperCase();
+    const minuteStamp = cleaned.createdAtIso
+      ? cleaned.createdAtIso.slice(0, 16)
+      : (cleaned.createdAt || '').trim().toLowerCase();
+    const fpKey = `${(cleaned.pickup || '').trim().toLowerCase()}|${(cleaned.dropoff || '').trim().toLowerCase()}|${(cleaned.taxiClassName || '').trim().toLowerCase()}|${Number(cleaned.totalAed || 0).toFixed(2)}|${minuteStamp}`;
+    const existingIdx =
+      indexById.get(normIdKey) ?? (minuteStamp ? indexByFingerprint.get(fpKey) : undefined);
     if (existingIdx === undefined) {
-      indexById.set(cleaned.id, result.length);
+      const nextIdx = result.length;
+      indexById.set(normIdKey, nextIdx);
+      if (minuteStamp) indexByFingerprint.set(fpKey, nextIdx);
       result.push(cleaned);
     } else {
       const existing = result[existingIdx];
@@ -1025,6 +1043,8 @@ export function requestTaxiReferralWithdrawal(params: {
   amountAed: number;
   method: TaxiReferralWithdrawMethod;
   accountDetail: string;
+  userEmail?: string;
+  userIdNumber?: string;
 }): { ok: boolean; message: string; request?: TaxiReferralWithdrawalRequest } {
   const store = getTaxiReferralStoreState();
   const profile = store.profiles.find((p) => p.userKey === params.userKey);
@@ -1061,6 +1081,8 @@ export function requestTaxiReferralWithdrawal(params: {
     userKey: profile.userKey,
     userName: profile.userName,
     userPhone: profile.userPhone,
+    ...(params.userEmail?.trim() ? { userEmail: params.userEmail.trim() } : {}),
+    ...(params.userIdNumber?.trim() ? { userIdNumber: params.userIdNumber.trim() } : {}),
     referralCode: profile.referralCode,
     amountAed: amt,
     method: params.method,
@@ -1090,11 +1112,71 @@ export function requestTaxiReferralWithdrawal(params: {
     withdrawals: [newReq, ...store.withdrawals].slice(0, 80),
   });
 
+  void saveOrderOrRequestToFirestore({
+    orderId: newReq.id,
+    userRole: 'customer',
+    orderType: 'withdrawal',
+    userName: newReq.userName,
+    userMobile: (newReq.userPhone || auth.currentUser?.phoneNumber || '').trim(),
+    userEmail: newReq.userEmail || auth.currentUser?.email || undefined,
+    ...(newReq.userIdNumber ? { idNumber: newReq.userIdNumber } : {}),
+    amount: newReq.amountAed,
+    status: 'Pending',
+    time: newReq.createdAt,
+    serviceId: 'taxi',
+    rawServiceId: 'taxi',
+    serviceName: `Taxi Referral Withdraw (${newReq.method})`,
+    summary: `Referral Withdraw · ${newReq.method} (${newReq.accountDetail})`,
+    paymentMethod: newReq.method,
+    withdrawScope: 'taxi_referral',
+    destinationType: newReq.method,
+    providerName: newReq.method,
+    accountDetail: newReq.accountDetail,
+    referralCode: newReq.referralCode,
+    paidAmount: 0,
+    remainingAmount: newReq.amountAed,
+    createdAtIso: newReq.createdAt,
+    updatedAtIso: newReq.updatedAt,
+  });
+
   return {
     ok: true,
     message: `Referral withdraw request #${reqId} submitted to Admin for approval.`,
     request: newReq,
   };
+}
+
+export function mergeFirestoreTaxiReferralWithdrawals(
+  remoteRequests: TaxiReferralWithdrawalRequest[]
+): number {
+  if (typeof window === 'undefined' || !Array.isArray(remoteRequests) || remoteRequests.length === 0) {
+    return 0;
+  }
+  const store = getTaxiReferralStoreState();
+  const byId = new Map<string, TaxiReferralWithdrawalRequest>();
+  for (const w of store.withdrawals) {
+    if (w?.id) byId.set(w.id, w);
+  }
+  let mergedCount = 0;
+  for (const rw of remoteRequests) {
+    if (!rw?.id) continue;
+    const prev = byId.get(rw.id);
+    const nextItem: TaxiReferralWithdrawalRequest = prev ? { ...prev, ...rw } : rw;
+    if (!prev || prev.status !== nextItem.status || prev.amountAed !== nextItem.amountAed) {
+      mergedCount += 1;
+    }
+    byId.set(rw.id, nextItem);
+  }
+  if (mergedCount > 0) {
+    const sorted = Array.from(byId.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+    saveTaxiReferralStoreState({
+      ...store,
+      withdrawals: sorted.slice(0, 120),
+    });
+  }
+  return mergedCount;
 }
 
 export function adminUpdateTaxiReferralWithdrawal(params: {
@@ -1152,6 +1234,12 @@ export function adminUpdateTaxiReferralWithdrawal(params: {
     ...store,
     profiles: nextProfiles,
     withdrawals: nextWithdrawals,
+  });
+
+  void updateOrderStatusInFirestore(params.requestId, {
+    status: params.nextStatus,
+    ...(params.adminNote ? { adminNote: params.adminNote } : {}),
+    updatedAtIso: nowIso,
   });
 
   return {

@@ -15,6 +15,11 @@ import { getPartnerAccounts, updatePartnerAccountFromAdmin } from '../../utils/a
 import { patchPartnerApprovalOnServer } from '../../utils/realtimeOrderSync';
 import { createSevenDayWindow } from '../../utils/newBusinessPromo';
 import { saveManagedService, useAdminPlatformData } from '../../utils/adminServicesStore';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import { CountryFlagBadge } from '../CountryFlagBadge';
 import {
   adminGrantTaxiReferralBonus,
@@ -38,6 +43,7 @@ import { ActionButton } from '../ui/ActionButton';
 import { AdminPhotoUploadBox } from '../ui/AdminPhotoUploadBox';
 import { AdminServiceBannersPanel } from './AdminServiceBannersPanel';
 import { PartnerProfileWithDocumentsModal } from './PartnerDocumentsSection';
+import { matchesAdminDateFilter, useAdminDateFilter } from '../../utils/adminDateFilter';
 
 export type TaxiAdminSubTab = 'rides' | 'partners' | 'rates' | 'banner' | 'referrals' | 'withdrawals';
 
@@ -77,6 +83,19 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
   const rides = useTaxiRidesStore();
   const liveFleetRates = useTaxiFleetRates();
   const referralStore = useAllTaxiReferralAdminData();
+  const { dateRange } = useAdminDateFilter();
+
+  const dateFilteredRides = useMemo(
+    () => (dateRange.active ? rides.filter((r) => matchesAdminDateFilter(r, dateRange)) : rides),
+    [rides, dateRange]
+  );
+  const dateFilteredWithdrawals = useMemo(
+    () =>
+      dateRange.active
+        ? referralStore.withdrawals.filter((w) => matchesAdminDateFilter(w, dateRange))
+        : referralStore.withdrawals,
+    [referralStore.withdrawals, dateRange]
+  );
 
   const [subTab, setSubTab] = useState<TaxiAdminSubTab>(initialSubTab || 'rides');
   const [selectedTaxiPartnerId, setSelectedTaxiPartnerId] = useState<string | null>(null);
@@ -252,39 +271,63 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
   ]);
   const [grantAmounts, setGrantAmounts] = useState<Record<string, string>>({});
 
+  const formatTaxiBuckets = (
+    items: Array<{ currency: string; amount: number }>,
+    fallbackAmt = 0
+  ) => {
+    const map = new Map<string, number>();
+    items.forEach(({ currency, amount }) => {
+      if (!amount) return;
+      map.set(currency, (map.get(currency) || 0) + amount);
+    });
+    if (map.size === 0) return formatPrice(fallbackAmt);
+    return Array.from(map.entries())
+      .map(([cur, amt]) => formatAmountForCountry(amt, cur))
+      .join(' · ');
+  };
+
   const metrics = useMemo(() => {
-    const activeRides = rides.filter((r) => r.status !== 'completed' && r.status !== 'cancelled').length;
-    const completedRides = rides.filter((r) => r.status === 'completed').length;
-    const totalKm = rides.reduce((sum, r) => sum + (Number(r.distanceKm) || 0), 0);
-    const totalFareRevenue = rides
+    const activeRides = dateFilteredRides.filter(
+      (r) => r.status !== 'completed' && r.status !== 'cancelled'
+    ).length;
+    const completedRides = dateFilteredRides.filter((r) => r.status === 'completed').length;
+    const totalKm = dateFilteredRides.reduce((sum, r) => sum + (Number(r.distanceKm) || 0), 0);
+    const revenueItems = dateFilteredRides
       .filter((r) => r.status !== 'cancelled')
-      .reduce((sum, r) => sum + (Number(r.totalAed) || 0), 0);
-    const pendingWithdrawals = referralStore.withdrawals.filter(
+      .map((r) => ({
+        currency: resolveCountryMeta({
+          countryCode: r.countryCode,
+          phone: r.riderPhone || r.captainPhone,
+          address: `${r.pickup} ${r.dropoff}`,
+        }).currency,
+        amount: Number(r.totalAed) || 0,
+      }));
+    const pendingWithdrawals = dateFilteredWithdrawals.filter(
       (w) => w.status === 'Pending' || w.status === 'Approved'
     );
-    const pendingWithdrawTotal = pendingWithdrawals.reduce(
-      (sum, w) => sum + (Number(w.amountAed) || 0),
-      0
-    );
-    const totalReferralPool = referralStore.profiles.reduce(
-      (sum, p) => sum + (Number(p.availableBonusAed) || 0),
-      0
-    );
+    const pendingWithdrawItems = pendingWithdrawals.map((w) => ({
+      currency: resolveCountryMeta({ phone: w.userPhone }).currency,
+      amount: Number(w.amountAed) || 0,
+    }));
+    const referralPoolItems = referralStore.profiles.map((p) => ({
+      currency: resolveCountryMeta({ phone: p.userPhone }).currency,
+      amount: Number(p.availableBonusAed) || 0,
+    }));
     return {
-      totalRides: rides.length,
+      totalRides: dateFilteredRides.length,
       activeRides,
       completedRides,
       totalKm: Math.round(totalKm * 10) / 10,
-      totalFareRevenue: Math.round(totalFareRevenue * 100) / 100,
+      totalFareRevenueSummary: formatTaxiBuckets(revenueItems),
       pendingWithdrawCount: pendingWithdrawals.length,
-      pendingWithdrawTotal: Math.round(pendingWithdrawTotal * 100) / 100,
-      totalReferralPool: Math.round(totalReferralPool * 100) / 100,
+      pendingWithdrawSummary: formatTaxiBuckets(pendingWithdrawItems),
+      totalReferralPoolSummary: formatTaxiBuckets(referralPoolItems),
     };
-  }, [rides, referralStore]);
+  }, [dateFilteredRides, dateFilteredWithdrawals, referralStore.profiles]);
 
   const filteredRides = useMemo(() => {
     const q = rideSearch.trim().toLowerCase();
-    return rides.filter((r) => {
+    return dateFilteredRides.filter((r) => {
       if (rideStatusFilter === 'active' && (r.status === 'completed' || r.status === 'cancelled')) {
         return false;
       }
@@ -301,13 +344,13 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
         r.taxiClassName.toLowerCase().includes(q)
       );
     });
-  }, [rides, rideSearch, rideStatusFilter]);
+  }, [dateFilteredRides, rideSearch, rideStatusFilter]);
 
   const filteredWithdrawals = useMemo(() => {
-    return referralStore.withdrawals.filter((w) =>
+    return dateFilteredWithdrawals.filter((w) =>
       withdrawFilter === 'all' ? true : w.status === withdrawFilter
     );
-  }, [referralStore.withdrawals, withdrawFilter]);
+  }, [dateFilteredWithdrawals, withdrawFilter]);
 
   const activeRateCountryMeta = useMemo(() => {
     const upper = (rateCountryCode || 'ALL').trim().toUpperCase();
@@ -757,8 +800,8 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
 
         <div className="rounded-xl bg-white border border-slate-200 p-3 shadow-2xs">
           <div className="text-[11px] font-bold text-slate-500 uppercase">Taxi Revenue</div>
-          <div className="text-xl font-black text-slate-950 tabular-nums mt-0.5">
-            {formatPrice(metrics.totalFareRevenue)}
+          <div className="text-lg font-black text-slate-950 tabular-nums mt-0.5">
+            {metrics.totalFareRevenueSummary}
           </div>
           <div className="text-[11px] font-semibold text-slate-500 mt-0.5">Excl. cancelled</div>
         </div>
@@ -769,7 +812,7 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
             {referralStore.profiles.length}
           </div>
           <div className="text-[11px] font-semibold text-slate-500 mt-0.5">
-            Pool: {formatPrice(metrics.totalReferralPool)}
+            Pool: {metrics.totalReferralPoolSummary}
           </div>
         </div>
 
@@ -779,7 +822,7 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
             {metrics.pendingWithdrawCount} Pending
           </div>
           <div className="text-[11px] font-semibold text-amber-700 mt-0.5 tabular-nums">
-            {formatPrice(metrics.pendingWithdrawTotal)}
+            {metrics.pendingWithdrawSummary}
           </div>
         </div>
       </div>
@@ -788,7 +831,7 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
       <div className="flex flex-wrap items-center gap-2 bg-white rounded-xl border border-slate-200 p-2 shadow-2xs">
         {(
           [
-            { id: 'rides', label: `Taxi Bookings (${rides.length})`, icon: 'directions_car' },
+            { id: 'rides', label: `Taxi Bookings (${dateFilteredRides.length})`, icon: 'directions_car' },
             {
               id: 'partners',
               label: `Taxi Partners (${taxiPartners.length})${pendingTaxiPartnersCount > 0 ? ` · ${pendingTaxiPartnersCount} Pending` : ''}`,
@@ -799,7 +842,7 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
             { id: 'referrals', label: `Referral Codes (${referralStore.profiles.length})`, icon: 'redeem' },
             {
               id: 'withdrawals',
-              label: `Referral Withdrawals (${referralStore.withdrawals.length})`,
+              label: `Referral Withdrawals (${dateFilteredWithdrawals.length})`,
               icon: 'payments',
             },
           ] as const
@@ -849,6 +892,15 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {taxiPartners.map((prov) => {
                 const isBlocked = prov.status === 'blocked' || prov.status === 'suspended';
+                const pMeta = resolveCountryMeta({
+                  countryCode: prov.countryCode,
+                  city: prov.city,
+                  contactNumber: prov.contactNumber,
+                });
+                const formattedPartnerPhone = formatPhoneWithCountryCode(
+                  prov.contactNumber,
+                  pMeta.code
+                );
                 return (
                   <article
                     key={prov.id}
@@ -862,12 +914,18 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="font-extrabold text-slate-950 truncate">{prov.name}</div>
-                        <div className="text-[11px] text-slate-700 font-semibold">
-                          {prov.contactNumber} · {prov.email}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-extrabold text-slate-950 truncate">{prov.name}</span>
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-black text-slate-800 shrink-0">
+                            <CountryFlagBadge code={pMeta.code} flag={pMeta.flag} name={pMeta.name} size={13} />
+                            <span>{pMeta.code} ({pMeta.dialCode}) · {pMeta.currency}</span>
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-700 font-semibold mt-0.5">
+                          <span className="font-mono">{formattedPartnerPhone}</span> · {prov.email}
                         </div>
                         <div className="text-[11px] text-slate-600">
-                          {prov.city}{prov.plateNumber ? ` · Plate: ${prov.plateNumber}` : ''}
+                          {pMeta.name} · {prov.city}{prov.plateNumber ? ` · Plate: ${prov.plateNumber}` : ''}
                         </div>
                       </div>
                       <span
@@ -1082,7 +1140,16 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
             </div>
           ) : (
             <div className="space-y-3">
-              {filteredRides.map((ride) => (
+              {filteredRides.map((ride) => {
+                const rMeta = resolveCountryMeta({
+                  countryCode: ride.countryCode,
+                  phone: ride.riderPhone || ride.captainPhone,
+                  address: `${ride.pickup} ${ride.dropoff}`,
+                });
+                const formattedRiderPhone = ride.riderPhone
+                  ? formatPhoneWithCountryCode(ride.riderPhone, rMeta.code)
+                  : 'Verified';
+                return (
                 <div
                   key={ride.id}
                   className="rounded-xl border border-slate-200 p-3.5 sm:p-4 bg-slate-50/60 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
@@ -1090,6 +1157,10 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="font-black text-slate-950">#{ride.id}</span>
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-black text-slate-800">
+                        <CountryFlagBadge code={rMeta.code} flag={rMeta.flag} name={rMeta.name} size={13} />
+                        <span>{rMeta.code} ({rMeta.dialCode}) · {rMeta.currency}</span>
+                      </span>
                       <span className="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-950 font-bold">
                         {ride.taxiClassName}
                       </span>
@@ -1103,7 +1174,7 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                     </div>
                     <div className="text-xs text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
                       <span>
-                        Passenger: <strong>{ride.riderName || 'Customer'}</strong> ({ride.riderPhone || 'Verified'})
+                        Passenger: <strong>{ride.riderName || 'Customer'}</strong> ({formattedRiderPhone})
                       </span>
                       <span>
                         Captain: <strong>{ride.captainName}</strong> · {ride.plateNumber}
@@ -1116,17 +1187,17 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-500 tabular-nums">
-                      Base: {formatPrice(ride.baseFareAed)} + KM Fare: {formatPrice(ride.distanceFareAed)}
-                      {ride.airportFeeAed > 0 ? ` + Airport: ${formatPrice(ride.airportFeeAed)}` : ''}
-                      {ride.discountAed > 0 ? ` - Promo: ${formatPrice(ride.discountAed)}` : ''}
-                      {` + VAT: ${formatPrice(ride.vatAed)}`}
+                      Base: {formatAmountForCountry(ride.baseFareAed, rMeta.currency)} + KM Fare: {formatAmountForCountry(ride.distanceFareAed, rMeta.currency)}
+                      {ride.airportFeeAed > 0 ? ` + Airport: ${formatAmountForCountry(ride.airportFeeAed, rMeta.currency)}` : ''}
+                      {ride.discountAed > 0 ? ` - Promo: ${formatAmountForCountry(ride.discountAed, rMeta.currency)}` : ''}
+                      {` + VAT: ${formatAmountForCountry(ride.vatAed, rMeta.currency)}`}
                     </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                     <div className="text-right mr-1">
                       <div className="text-base font-black text-slate-950 tabular-nums">
-                        {formatPrice(ride.totalAed)}
+                        {formatAmountForCountry(ride.totalAed, rMeta.currency)}
                       </div>
                       <div className="text-[10px] font-bold uppercase text-slate-500">
                         Total Fare
@@ -1150,7 +1221,8 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                     </select>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1763,7 +1835,10 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
               Rider Referral Codes &amp; Bonus Balances ({referralStore.profiles.length})
             </h3>
             <div className="space-y-2.5">
-              {referralStore.profiles.map((prof) => (
+              {referralStore.profiles.map((prof) => {
+                const profMeta = resolveCountryMeta({ phone: prof.userPhone });
+                const formattedProfPhone = formatPhoneWithCountryCode(prof.userPhone, profMeta.code);
+                return (
                 <div
                   key={prof.userKey}
                   className="rounded-xl border border-slate-200 p-3.5 bg-slate-50/70 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
@@ -1771,6 +1846,10 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-extrabold text-slate-950">{prof.userName}</span>
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-black text-slate-800">
+                        <CountryFlagBadge code={profMeta.code} flag={profMeta.flag} name={profMeta.name} size={13} />
+                        <span>{profMeta.code} ({profMeta.dialCode}) · {profMeta.currency}</span>
+                      </span>
                       <span className="px-2 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-indigo-950 font-mono text-xs font-black">
                         {prof.referralCode}
                       </span>
@@ -1781,12 +1860,12 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                       )}
                     </div>
                     <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-0.5 tabular-nums">
-                      <span>Phone: {prof.userPhone}</span>
+                      <span>Phone: <span className="font-mono">{formattedProfPhone}</span></span>
                       <span>Invited Friends: <strong>{prof.invitedCount}</strong></span>
-                      <span>Total Earned: <strong>{formatPrice(prof.totalEarnedAed)}</strong></span>
-                      <span>Withdrawn: <strong>{formatPrice(prof.withdrawnAed)}</strong></span>
+                      <span>Total Earned: <strong>{formatAmountForCountry(prof.totalEarnedAed, profMeta.currency)}</strong></span>
+                      <span>Withdrawn: <strong>{formatAmountForCountry(prof.withdrawnAed, profMeta.currency)}</strong></span>
                       <span className="text-emerald-700 font-bold">
-                        Available: {formatPrice(prof.availableBonusAed)}
+                        Available: {formatAmountForCountry(prof.availableBonusAed, profMeta.currency)}
                       </span>
                     </div>
                   </div>
@@ -1822,7 +1901,8 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -1870,7 +1950,10 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
             </div>
           ) : (
             <div className="space-y-3">
-              {filteredWithdrawals.map((req) => (
+              {filteredWithdrawals.map((req) => {
+                const wMeta = resolveCountryMeta({ phone: req.userPhone });
+                const formattedWPhone = formatPhoneWithCountryCode(req.userPhone, wMeta.code);
+                return (
                 <div
                   key={req.id}
                   className="rounded-xl border border-slate-200 p-4 bg-slate-50/70 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
@@ -1878,6 +1961,10 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="font-black text-slate-950">#{req.id}</span>
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-black text-slate-800">
+                        <CountryFlagBadge code={wMeta.code} flag={wMeta.flag} name={wMeta.name} size={13} />
+                        <span>{wMeta.code} ({wMeta.dialCode}) · {wMeta.currency}</span>
+                      </span>
                       <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 font-mono font-bold">
                         {req.referralCode}
                       </span>
@@ -1896,7 +1983,13 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                       </span>
                     </div>
                     <div className="text-sm font-extrabold text-slate-900">
-                      {req.userName} · {req.userPhone}
+                      {req.userName} · <span className="font-mono text-xs">{formattedWPhone}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-700 bg-white border border-slate-200 rounded-lg px-2.5 py-1">
+                      <span>Name: <strong className="text-slate-950">{req.userName}</strong></span>
+                      <span>Mobile: <strong className="font-mono text-slate-950">{formattedWPhone}</strong></span>
+                      <span>Gmail: <strong className="text-slate-950">{req.userEmail || '—'}</strong></span>
+                      <span>ID Card No: <strong className="font-mono text-slate-950">{req.userIdNumber || '—'}</strong></span>
                     </div>
                     <div className="text-xs text-slate-600">
                       Method: <strong>{req.method}</strong> · Account: <strong>{req.accountDetail}</strong>
@@ -1908,7 +2001,7 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <span className="text-lg font-black text-slate-950 tabular-nums mr-2">
-                      {formatPrice(req.amountAed)}
+                      {formatAmountForCountry(req.amountAed, wMeta.currency)}
                     </span>
 
                     {(req.status === 'Pending' || req.status === 'Approved') && (
@@ -1958,7 +2051,8 @@ export const AdminSectionTaxi: React.FC<AdminSectionTaxiProps> = ({
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

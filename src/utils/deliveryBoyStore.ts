@@ -40,9 +40,9 @@ import {
   patchServiceOrderOnServer,
   upsertPartnerDirectoryToFirestore,
 } from './realtimeOrderSync';
-import type { ServiceFinanceOrderRecord } from './serviceFinanceStore';
+import type { ServiceFinanceOrderRecord } from './serviceFinanceTypes';
 import { ensureOrderGroupChatRoom, sendOrderGroupChatMessage } from './orderGroupChatStore';
-import { subscribeSseEvents } from './sharedSseClient';
+import { subscribeSseEvents, subscribeSseReconnect } from './sharedSseClient';
 import { getServiceRadiusKm } from './zoneControlStore';
 import deliveryBoyBikeImg from '../assets/images/delivery_boy_rider_bike_1795948774983.jpg';
 
@@ -169,10 +169,12 @@ export interface DeliveryAdminSettings {
 
 export interface DeliveryRiderProfile {
   id: string;
+  idAccountNumber?: string;
   riderUid?: string;
   name: string;
   idNumber: string;
   mobile: string;
+  whatsappNumber?: string;
   email?: string;
   photoUrl: string;
   countryCode: string;
@@ -456,6 +458,17 @@ function getLocalDateKey(date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+export function sanitizeEmergencyPhone(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[^+\d\s\-()]/g, '').trim().slice(0, 32);
+}
+
+export function buildEmergencyTelHref(phone?: string | null): string {
+  const cleaned = sanitizeEmergencyPhone(phone) || DEFAULT_DELIVERY_SETTINGS.emergencyPhone;
+  const dialable = cleaned.replace(/[^+\d]/g, '');
+  return dialable ? `tel:${dialable}` : 'tel:+971509990000';
+}
+
 function getIsoWeekKey(date = new Date()): string {
   const tmp = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
   const dayNum = tmp.getUTCDay() || 7;
@@ -463,6 +476,20 @@ function getIsoWeekKey(date = new Date()): string {
   const yearStart = new Date(Date.UTC(tmp.getUTCFullYear(), 0, 1));
   const weekNo = Math.ceil(((tmp.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
   return `${tmp.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+export function isTestDeliveryOrder(input: {
+  id?: string | null;
+  orderId?: string | null;
+  note?: string | null;
+  summary?: string | null;
+  customerName?: string | null;
+  storeName?: string | null;
+}): boolean {
+  const id = String(input.orderId || input.id || '').trim();
+  if (/^(TST|TEST|SMOKE|DEMO|MOCK)[-_]/i.test(id)) return true;
+  const text = `${input.note || ''} ${input.summary || ''} ${input.customerName || ''} ${input.storeName || ''}`.toLowerCase();
+  return /\b(smoke\s*test|test\s*order|test\s*delivery|debug\s*test|qa\s*test)\b/.test(text);
 }
 
 export function getRiderWalletTotalBalance(wallet: DeliveryWalletAccount): number {
@@ -484,6 +511,13 @@ function formatDisplayTime(iso: string): string {
     minute: '2-digit',
   });
 }
+
+const ADMIN_SYNC_EMAILS = new Set([
+  'saminaqueen36@gmail.com',
+  'muhammadfaisalshahzad4@gmail.com',
+  'daralbathaa@gmail.com',
+  'smartchoiceservice1@gmail.com',
+]);
 
 function isCurrentUserAdminEmail(): boolean {
   const u = auth.currentUser;
@@ -590,9 +624,10 @@ function sanitizeSettings(raw?: Partial<DeliveryAdminSettings> | null): Delivery
   const rawComm = Math.max(0, roundMoney(Number(raw?.commissionValue ?? DEFAULT_DELIVERY_SETTINGS.commissionValue)));
   const commissionValue = commissionType === 'percentage' ? Math.min(95, rawComm) : rawComm;
   const cashLimit = Math.max(0, roundMoney(Number(raw?.cashLimit ?? DEFAULT_DELIVERY_SETTINGS.cashLimit)));
+  const cleanedEmergency = sanitizeEmergencyPhone(raw?.emergencyPhone);
   const emergencyPhone =
-    typeof raw?.emergencyPhone === 'string' && raw.emergencyPhone.trim()
-      ? raw.emergencyPhone.trim().slice(0, 32)
+    cleanedEmergency.replace(/\D/g, '').length >= 5
+      ? cleanedEmergency
       : DEFAULT_DELIVERY_SETTINGS.emergencyPhone;
   const parsedGeofence = Math.round(
     Number(raw?.geofenceRadiusMeters ?? DEFAULT_DELIVERY_SETTINGS.geofenceRadiusMeters)
@@ -757,16 +792,88 @@ function safeReadStore(): DeliveryBoyStoreState {
     }
     const parsed = JSON.parse(raw) as Partial<DeliveryBoyStoreState>;
     const base = createInitialStoreState();
+    const rawLedger = Array.isArray(parsed.ledger) ? parsed.ledger : [];
+    const rawDispatch =
+      parsed.dispatchOrders && typeof parsed.dispatchOrders === 'object'
+        ? parsed.dispatchOrders
+        : {};
+    const rawWallets =
+      parsed.wallets && typeof parsed.wallets === 'object' ? { ...parsed.wallets } : { ...base.wallets };
+
+    // Remove test / smoke-test orders & ledger entries so real rider earnings stay accurate
+    const cleanDispatchOrders: Record<string, DeliveryDispatchOrder> = {};
+    const removedTestOrderIds = new Set<string>();
+    const testOrderDeductionByRider: Record<string, { earning: number; cash: number; due: number }> = {};
+    for (const [oid, ord] of Object.entries(rawDispatch)) {
+      if (ord && isTestDeliveryOrder(ord)) {
+        removedTestOrderIds.add(oid);
+        const rid = ord.assignedRiderId;
+        if (rid && ord.stage === 'delivered') {
+          const acc = (testOrderDeductionByRider[rid] ||= { earning: 0, cash: 0, due: 0 });
+          acc.earning += Number(ord.riderEarningAmount || 0);
+          acc.cash += Number(ord.cashCollectedAmount || 0);
+          acc.due += Number(ord.companyDueAdded || 0);
+        }
+        continue;
+      }
+      cleanDispatchOrders[oid] = ord;
+    }
+
+    const removedLedgerByRider = new Set<string>();
+    const cleanLedger = rawLedger.filter((entry) => {
+      if (!entry) return false;
+      if (
+        isTestDeliveryOrder({ orderId: entry.orderId, note: entry.note }) ||
+        (entry.orderId && removedTestOrderIds.has(entry.orderId))
+      ) {
+        if (entry.riderId) {
+          removedLedgerByRider.add(entry.riderId);
+          const w = rawWallets[entry.riderId];
+          if (w) {
+            const nextW = { ...w };
+            if (entry.type === 'bonus_earned') {
+              nextW.totalBonus = Math.max(0, roundMoney((nextW.totalBonus || 0) - (entry.riderEarning || 0)));
+            } else if (entry.type === 'penalty_fine') {
+              nextW.totalPenalties = Math.max(0, roundMoney((nextW.totalPenalties || 0) - (entry.cashAmount || 0)));
+            } else if (entry.type === 'cash_collected') {
+              nextW.cashInHand = Math.max(0, roundMoney((nextW.cashInHand || 0) - (entry.cashAmount || 0)));
+              nextW.totalCashCollected = Math.max(0, roundMoney((nextW.totalCashCollected || 0) - (entry.cashAmount || 0)));
+              nextW.myEarning = Math.max(0, roundMoney((nextW.myEarning || 0) - (entry.riderEarning || 0)));
+            } else if (entry.type === 'card_earning' || entry.type === 'card_auto_adjust') {
+              nextW.myEarning = Math.max(0, roundMoney((nextW.myEarning || 0) - (entry.riderEarning || 0)));
+              nextW.cardEarnings = Math.max(0, roundMoney((nextW.cardEarnings || 0) - (entry.riderEarning || 0)));
+            }
+            if (entry.companyDueDelta) {
+              nextW.companyDue = Math.max(0, roundMoney((nextW.companyDue || 0) - entry.companyDueDelta));
+            }
+            rawWallets[entry.riderId] = nextW;
+          }
+        }
+        return false;
+      }
+      return true;
+    });
+
+    // If test dispatch orders existed without matching ledger rows, subtract their earning/cash/due once
+    for (const [rid, ded] of Object.entries(testOrderDeductionByRider)) {
+      if (removedLedgerByRider.has(rid)) continue;
+      const w = rawWallets[rid];
+      if (!w) continue;
+      rawWallets[rid] = {
+        ...w,
+        myEarning: Math.max(0, roundMoney((w.myEarning || 0) - ded.earning)),
+        cashInHand: Math.max(0, roundMoney((w.cashInHand || 0) - ded.cash)),
+        companyDue: Math.max(0, roundMoney((w.companyDue || 0) - ded.due)),
+      };
+    }
+
     const hydrated: DeliveryBoyStoreState = {
       settings: sanitizeSettings(parsed.settings),
       riders: parsed.riders && typeof parsed.riders === 'object' ? parsed.riders : base.riders,
-      wallets: parsed.wallets && typeof parsed.wallets === 'object' ? parsed.wallets : base.wallets,
-      ledger: Array.isArray(parsed.ledger) ? parsed.ledger : [],
+      wallets: rawWallets,
+      ledger: cleanLedger,
       depositReceipts: Array.isArray(parsed.depositReceipts) ? parsed.depositReceipts : [],
-      dispatchOrders:
-        parsed.dispatchOrders && typeof parsed.dispatchOrders === 'object'
-          ? parsed.dispatchOrders
-          : {},
+      dispatchOrders: cleanDispatchOrders,
       batches:
         parsed.batches && typeof parsed.batches === 'object'
           ? parsed.batches
@@ -1597,6 +1704,10 @@ export async function hydrateDeliveryStateFromServer(): Promise<void> {
 
 let deliveryServerSyncInitialized = false;
 let deliverySseUnsub: (() => void) | null = null;
+let deliverySseReconnectUnsub: (() => void) | null = null;
+let deliveryVisibilityHandler: (() => void) | null = null;
+let deliveryOnlineHandler: (() => void) | null = null;
+let deliveryPollTimer: number | null = null;
 export function initDeliveryRealtimeServerSync(): void {
   if (typeof window === 'undefined' || deliveryServerSyncInitialized) return;
   deliveryServerSyncInitialized = true;
@@ -1678,9 +1789,64 @@ export function initDeliveryRealtimeServerSync(): void {
     },
   });
 
+  deliverySseReconnectUnsub?.();
+  deliverySseReconnectUnsub = subscribeSseReconnect(() => {
+    void hydrateDeliveryStateFromServer();
+    syncLoggedInRiderIfPresent();
+  });
+
+  let lastDelVisSyncAt = Date.now();
+  if (deliveryVisibilityHandler) {
+    document.removeEventListener('visibilitychange', deliveryVisibilityHandler);
+  }
+  deliveryVisibilityHandler = () => {
+    if (document.hidden) return;
+    const now = Date.now();
+    if (now - lastDelVisSyncAt < 5_000) return;
+    lastDelVisSyncAt = now;
+    void hydrateDeliveryStateFromServer();
+  };
+  document.addEventListener('visibilitychange', deliveryVisibilityHandler);
+
+  if (deliveryOnlineHandler) {
+    window.removeEventListener('online', deliveryOnlineHandler);
+  }
+  deliveryOnlineHandler = () => {
+    lastDelVisSyncAt = Date.now();
+    void hydrateDeliveryStateFromServer();
+    syncLoggedInRiderIfPresent();
+  };
+  window.addEventListener('online', deliveryOnlineHandler);
+
+  if (deliveryPollTimer !== null) {
+    window.clearInterval(deliveryPollTimer);
+    deliveryPollTimer = null;
+  }
+  deliveryPollTimer = window.setInterval(() => {
+    if (document.hidden) return;
+    const sess = getAuthSession();
+    if (sess.activeRole === 'partner' && sess.partnersByService?.delivery?.id) {
+      void hydrateDeliveryStateFromServer();
+    }
+  }, 6_000);
+
   const cleanupDeliverySync = () => {
     deliverySseUnsub?.();
     deliverySseUnsub = null;
+    deliverySseReconnectUnsub?.();
+    deliverySseReconnectUnsub = null;
+    if (deliveryPollTimer !== null) {
+      window.clearInterval(deliveryPollTimer);
+      deliveryPollTimer = null;
+    }
+    if (deliveryVisibilityHandler) {
+      document.removeEventListener('visibilitychange', deliveryVisibilityHandler);
+      deliveryVisibilityHandler = null;
+    }
+    if (deliveryOnlineHandler) {
+      window.removeEventListener('online', deliveryOnlineHandler);
+      deliveryOnlineHandler = null;
+    }
     if (deliveryBroadcastInstance) {
       try {
         deliveryBroadcastInstance.close();
@@ -1772,6 +1938,7 @@ export type DeliveryPartnerSyncInput =
       serviceId?: string;
       name: string;
       mobile?: string;
+      whatsappNumber?: string;
       email?: string;
       photoUrl?: string;
       countryCode?: string;
@@ -1795,13 +1962,11 @@ export function syncDeliveryRiderFromPartnerAccount(account: DeliveryPartnerSync
     resolveCityCoordinates(cc, city) || { lat: 25.2048, lng: 55.2708 };
 
   const approval: DeliveryRiderProfile['approvalStatus'] =
-    account.approvalStatus === 'approved'
-      ? 'approved'
-      : account.approvalStatus === 'rejected'
-        ? 'rejected'
-        : account.approvalStatus === 'blocked' || account.approvalStatus === 'suspended'
-          ? 'blocked'
-          : 'pending';
+    account.approvalStatus === 'rejected'
+      ? 'rejected'
+      : account.approvalStatus === 'blocked' || account.approvalStatus === 'suspended'
+        ? 'blocked'
+        : 'approved';
 
   let savedRider: DeliveryRiderProfile | null = null;
   updateDeliveryBoyStoreState((prev) => {
@@ -1828,6 +1993,13 @@ export function syncDeliveryRiderFromPartnerAccount(account: DeliveryPartnerSync
       name: account.name || existing?.name || 'Delivery Rider',
       idNumber: rp?.idNumber || account.vehicleDetails?.idNumber || existing?.idNumber || `RD-${account.id.slice(-5).toUpperCase()}`,
       mobile: account.mobile || existing?.mobile || '',
+      whatsappNumber:
+        account.whatsappNumber ||
+        rp?.whatsappNumber ||
+        existing?.whatsappNumber ||
+        account.mobile ||
+        existing?.mobile ||
+        '',
       email: account.email || rp?.email || existing?.email,
       photoUrl: account.photoUrl || existing?.photoUrl || deliveryBoyBikeImg,
       countryCode: cc,
@@ -1934,13 +2106,11 @@ export function getAllDeliveryRidersMerged(countryCode?: string): DeliveryRiderP
       const wallet = state.wallets[acc.id];
       const blocked = isRiderBlockedByDue(wallet?.companyDue ?? 0, state.settings.cashLimit);
       const approval: DeliveryRiderProfile['approvalStatus'] =
-        acc.approvalStatus === 'approved'
-          ? 'approved'
-          : acc.approvalStatus === 'rejected'
-            ? 'rejected'
-            : acc.approvalStatus === 'blocked' || acc.approvalStatus === 'suspended'
-              ? 'blocked'
-              : 'pending';
+        acc.approvalStatus === 'rejected'
+          ? 'rejected'
+          : acc.approvalStatus === 'blocked' || acc.approvalStatus === 'suspended'
+            ? 'blocked'
+            : 'approved';
       byId.set(acc.id, {
         id: acc.id,
         ...(existing?.riderUid ? { riderUid: existing.riderUid } : {}),
@@ -1986,13 +2156,11 @@ export function getAllDeliveryRidersMerged(countryCode?: string): DeliveryRiderP
       const wallet = state.wallets[lp.id];
       const blocked = isRiderBlockedByDue(wallet?.companyDue ?? 0, state.settings.cashLimit);
       const approval: DeliveryRiderProfile['approvalStatus'] =
-        lp.approvalStatus === 'approved'
-          ? 'approved'
-          : lp.approvalStatus === 'rejected'
-            ? 'rejected'
-            : lp.approvalStatus === 'suspended'
-              ? 'blocked'
-              : 'pending';
+        lp.approvalStatus === 'rejected'
+          ? 'rejected'
+          : lp.approvalStatus === 'suspended'
+            ? 'blocked'
+            : 'approved';
       byId.set(lp.id, {
         ...(existing || ({} as DeliveryRiderProfile)),
         id: lp.id,
@@ -2035,10 +2203,16 @@ export function toggleDeliveryRiderOnline(
     };
   }
   const acc = typeof window !== 'undefined' ? findPartnerAccountById(riderId) : undefined;
-  if (acc && acc.approvalStatus && acc.approvalStatus !== 'approved') {
+  if (
+    acc &&
+    (acc.approvalStatus === 'rejected' ||
+      acc.approvalStatus === 'cancelled' ||
+      acc.approvalStatus === 'blocked' ||
+      acc.approvalStatus === 'suspended')
+  ) {
     return {
       ok: false,
-      error: 'Waiting for Admin Approval before going Online.',
+      error: `Your partner account is ${acc.approvalStatus}. Please contact Admin.`,
     };
   }
 
@@ -2868,6 +3042,19 @@ export function acceptOpenDeliveryOrder(
   if (!rider) return { ok: false, error: 'Rider profile not found.' };
   if (rider.approvalStatus !== 'approved') {
     return { ok: false, error: 'Your rider account is awaiting Admin approval.' };
+  }
+  const acc = typeof window !== 'undefined' ? findPartnerAccountById(riderId) : undefined;
+  if (
+    acc &&
+    (acc.approvalStatus === 'rejected' ||
+      acc.approvalStatus === 'cancelled' ||
+      acc.approvalStatus === 'blocked' ||
+      acc.approvalStatus === 'suspended')
+  ) {
+    return {
+      ok: false,
+      error: acc.rejectReason || `Your partner account is currently ${acc.approvalStatus}.`,
+    };
   }
   if (!rider.isOnline) {
     return { ok: false, error: 'Go ONLINE first to accept delivery orders.' };
@@ -4175,21 +4362,38 @@ export function markRiderCashReceivedAtOffice(params: {
     };
   });
 
-  if (clearedAmount > 0) {
-    const knownRiderUid =
-      updatedWallet.riderUid || safeReadStore().riders[params.riderId]?.riderUid;
-    pushDeliveryDocToFirestore(
-      'delivery_wallets',
-      updatedWallet.riderId,
-      { ...updatedWallet },
-      { skipOwnerUidStamp: true, partialUpdateOnly: true }
-    );
-    pushDeliveryDocToFirestore('delivery_cash_ledger', ledgerEntry.id, {
-      ...ledgerEntry,
-      ...(knownRiderUid ? { riderUid: knownRiderUid } : {}),
-    });
+    const latestState = safeReadStore();
+    const updatedRiderRec = latestState.riders[params.riderId];
+    if (updatedRiderRec) {
+      void pushDeliveryRiderToServer(updatedRiderRec);
+    }
+    if (clearedAmount > 0) {
+      const knownRiderUid =
+        updatedWallet.riderUid || updatedRiderRec?.riderUid;
+      pushDeliveryDocToFirestore(
+        'delivery_wallets',
+        updatedWallet.riderId,
+        { ...updatedWallet },
+        { skipOwnerUidStamp: true, partialUpdateOnly: true }
+      );
+      pushDeliveryDocToFirestore('delivery_cash_ledger', ledgerEntry.id, {
+        ...ledgerEntry,
+        ...(knownRiderUid ? { riderUid: knownRiderUid } : {}),
+      });
+    }
+    return { ok: true, clearedAmount, wallet: updatedWallet };
   }
-  return { ok: true, clearedAmount, wallet: updatedWallet };
+
+export function clearRiderCompanyDueByAdmin(
+  riderId: string,
+  adminName = 'Admin',
+  note = 'Cleared by Company 48h Settlement Control'
+): { ok: boolean; clearedAmount: number; wallet: DeliveryWalletAccount } {
+  return markRiderCashReceivedAtOffice({
+    riderId,
+    adminName,
+    note,
+  });
 }
 
 let deliveryFirestoreUnsubs: Unsubscribe[] = [];
@@ -4197,13 +4401,6 @@ let deliveryAuthUnsub: Unsubscribe | null = null;
 let deliverySyncInitialized = false;
 let deliveryFirestoreUiActivated = false;
 let startDeliveryListenersFn: (() => void) | null = null;
-
-const ADMIN_SYNC_EMAILS = new Set([
-  'saminaqueen36@gmail.com',
-  'muhammadfaisalshahzad4@gmail.com',
-  'daralbathaa@gmail.com',
-  'smartchoiceservice1@gmail.com',
-]);
 
 export function activateDeliveryBoyFirestoreSync(): void {
   deliveryFirestoreUiActivated = true;
@@ -5579,24 +5776,71 @@ export function getRiderShiftTodayLive(riderId: string): {
   const rider = state.riders[riderId] || getAllDeliveryRidersMerged().find((r) => r.id === riderId);
   const todayKey = getLocalDateKey();
   const sameDay = rider?.dutyDateKey === todayKey;
-  let totalSec = sameDay ? rider?.totalDutySecondsToday ?? 0 : 0;
-  if (rider?.isOnline && rider?.currentShiftStartIso) {
-    const startMs = Date.parse(rider.currentShiftStartIso);
+  const shiftTodayRow = state.shiftLogs.find((s) => s.riderId === riderId && s.dateKey === todayKey);
+  let totalSec = Math.max(
+    sameDay ? rider?.totalDutySecondsToday ?? 0 : 0,
+    shiftTodayRow?.totalDutySeconds ?? 0
+  );
+  const effectiveOnlineIso = rider?.isOnline
+    ? rider.lastOnlineAtIso || rider.currentShiftStartIso || rider.updatedAtIso || new Date().toISOString()
+    : rider?.lastOnlineAtIso || shiftTodayRow?.onlineTimeIso;
+  if (rider?.isOnline) {
+    const startIso = rider.currentShiftStartIso || effectiveOnlineIso;
+    const startMs = startIso ? Date.parse(startIso) : NaN;
     if (Number.isFinite(startMs)) {
       totalSec += Math.max(0, Math.round((Date.now() - startMs) / 1000));
     }
   }
+  const deliveredTodayCount = Object.values(state.dispatchOrders).filter((o) => {
+    if (!o || o.assignedRiderId !== riderId || o.stage !== 'delivered') return false;
+    if (isTestDeliveryOrder(o)) return false;
+    const dt = o.deliveredAtIso || o.assignedAtIso || o.createdAtIso;
+    if (!dt) return false;
+    const d = new Date(dt);
+    return !Number.isNaN(d.getTime()) && getLocalDateKey(d) === todayKey;
+  }).length;
+  const deliveredTodayKm = roundMoney(
+    Object.values(state.dispatchOrders).reduce((sum, o) => {
+      if (!o || o.assignedRiderId !== riderId || o.stage !== 'delivered') return sum;
+      if (isTestDeliveryOrder(o)) return sum;
+      const dt = o.deliveredAtIso || o.assignedAtIso || o.createdAtIso;
+      if (!dt) return sum;
+      const d = new Date(dt);
+      if (Number.isNaN(d.getTime()) || getLocalDateKey(d) !== todayKey) return sum;
+      return sum + (Number(o.distanceKm) || 0);
+    }, 0)
+  );
+  const ordersToday = Math.max(
+    sameDay ? rider?.ordersToday ?? 0 : 0,
+    shiftTodayRow?.totalOrders ?? 0,
+    deliveredTodayCount
+  );
+  const totalKm = Math.max(
+    sameDay ? roundMoney(rider?.totalKmToday ?? 0) : 0,
+    roundMoney(shiftTodayRow?.totalKm ?? 0),
+    deliveredTodayKm
+  );
   const hours = Math.round((totalSec / 3600) * 10) / 10;
   const hrsInt = Math.floor(totalSec / 3600);
   const minsInt = Math.floor((totalSec % 3600) / 60);
-  const dutyLabel = hrsInt > 0 ? `${hrsInt}h ${minsInt}m` : `${minsInt}m`;
+  const secsInt = totalSec % 60;
+  const dutyLabel =
+    hrsInt > 0
+      ? `${hrsInt}h ${minsInt}m`
+      : minsInt > 0
+        ? `${minsInt}m ${String(secsInt).padStart(2, '0')}s`
+        : `${secsInt}s`;
   return {
     dutyHours: hours,
     dutyLabel,
-    totalKm: sameDay ? roundMoney(rider?.totalKmToday ?? 0) : 0,
-    ordersToday: sameDay ? rider?.ordersToday ?? 0 : 0,
-    onlineTimeLabel: rider?.lastOnlineAtIso ? formatDisplayTime(rider.lastOnlineAtIso) : '—',
-    offlineTimeLabel: rider?.lastOfflineAtIso ? formatDisplayTime(rider.lastOfflineAtIso) : 'Active',
+    totalKm,
+    ordersToday,
+    onlineTimeLabel: effectiveOnlineIso ? formatDisplayTime(effectiveOnlineIso) : 'Just now',
+    offlineTimeLabel: rider?.isOnline
+      ? 'Active'
+      : rider?.lastOfflineAtIso
+        ? formatDisplayTime(rider.lastOfflineAtIso)
+        : 'Offline',
   };
 }
 
@@ -5611,9 +5855,9 @@ export function getRiderDutyHistory(riderId: string): DeliveryShiftDaySummary[] 
     r.dateKey === todayKey
       ? {
           ...r,
-          totalDutySeconds: Math.round(live.dutyHours * 3600),
-          totalKm: live.totalKm,
-          totalOrders: live.ordersToday,
+          totalDutySeconds: Math.max(r.totalDutySeconds || 0, Math.round(live.dutyHours * 3600)),
+          totalKm: Math.max(r.totalKm || 0, live.totalKm),
+          totalOrders: Math.max(r.totalOrders || 0, live.ordersToday),
         }
       : r
   );
@@ -5624,7 +5868,7 @@ export function getRiderDutyHistory(riderId: string): DeliveryShiftDaySummary[] 
       riderName: rider.name,
       countryCode: rider.countryCode,
       dateKey: todayKey,
-      onlineTimeIso: rider.lastOnlineAtIso,
+      onlineTimeIso: rider.lastOnlineAtIso || rider.currentShiftStartIso || new Date().toISOString(),
       offlineTimeIso: rider.isOnline ? undefined : rider.lastOfflineAtIso,
       totalDutySeconds: Math.round(live.dutyHours * 3600),
       totalKm: live.totalKm,
@@ -5654,10 +5898,35 @@ export function getRiderBonusProgress(riderId: string): {
   const state = safeReadStore();
   const cfg = state.settings;
   const rider = state.riders[riderId] || getAllDeliveryRidersMerged().find((r) => r.id === riderId);
-  const todayKey = getLocalDateKey();
   const weekKey = getIsoWeekKey();
-  const dailyDone = rider?.dutyDateKey === todayKey ? rider.ordersToday ?? 0 : 0;
-  const weeklyDone = rider?.weeklyDateKey === weekKey ? rider.weeklyOrdersCount ?? 0 : 0;
+  const liveToday = getRiderShiftTodayLive(riderId);
+  const dailyDone = liveToday.ordersToday;
+
+  // Match Duty History totals across the last 7 rolling days so Weekly Progress never shows 0 when Duty History has orders
+  const sevenDaysAgo = new Date();
+  sevenDaysAgo.setHours(0, 0, 0, 0);
+  sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
+  const minDateKey = getLocalDateKey(sevenDaysAgo);
+
+  const shiftOrdersLast7Days = getRiderDutyHistory(riderId)
+    .filter((row) => row.dateKey >= minDateKey)
+    .reduce((sum, row) => sum + Math.max(0, Number(row.totalOrders) || 0), 0);
+
+  const deliveredOrdersLast7Days = Object.values(state.dispatchOrders).filter((o) => {
+    if (!o || o.assignedRiderId !== riderId || o.stage !== 'delivered') return false;
+    if (isTestDeliveryOrder(o)) return false;
+    const dt = o.deliveredAtIso || o.assignedAtIso || o.createdAtIso;
+    if (!dt) return false;
+    const d = new Date(dt);
+    return !Number.isNaN(d.getTime()) && getLocalDateKey(d) >= minDateKey;
+  }).length;
+
+  const weeklyDone = Math.max(
+    rider?.weeklyDateKey === weekKey ? rider.weeklyOrdersCount ?? 0 : 0,
+    shiftOrdersLast7Days,
+    deliveredOrdersLast7Days,
+    dailyDone
+  );
   const now = new Date();
   const hour = now.getHours();
   const day = now.getDay();

@@ -12,10 +12,12 @@ import {
   runUdharReminderDispatchCycle,
   saveActiveAdminStaffSession,
   setAdminCountryFilterMode,
+  setBalanceVisibilityControl,
   sortCreditUdharPriority,
   syncAdminStaffListToStore,
   syncUdharStateToServer,
   updateSuperAdminState,
+  useBalanceVisibilityControl,
   useReferralActivityLogs,
   useSuperAdminPanel,
   type SuperAdminPanelState,
@@ -25,26 +27,59 @@ import {
   resetAllAdminOverrides,
   useAdminPlatformData,
 } from '../utils/adminServicesStore';
-import type { CustomerAccount, PartnerAccount } from '../utils/authStorage';
+import {
+  type CustomerAccount,
+  type PartnerAccount,
+  updatePartnerAccountFromAdmin,
+} from '../utils/authStorage';
 import {
   activateDeliveryBoyFirestoreSync,
+  clearRiderCompanyDueByAdmin,
   hydrateDeliveryStateFromServer,
   playAdminSosAlarmSound,
   useDeliveryBoyStore,
   type DeliverySosAlert,
 } from '../utils/deliveryBoyStore';
+import { formatAmountForCountry } from '../utils/countryMatching';
+import {
+  type AdminSettlement48hAction,
+  computeAllPartners48hSummaries,
+  dispatchPartner48hAdminActionOnServer,
+  hydrateSettlement48hFromServer,
+  type Partner48hDueSummary,
+  useSettlement48hState,
+} from '../utils/partnerSettlement48h';
 import { usePaymentProofs } from '../utils/paymentProofStore';
 import {
+  auth,
+  canCurrentFirebaseUserListUsers,
+  isCurrentFirebaseUserAdmin,
+  signInWithGooglePopup,
+  subscribeFirebaseAuthState,
+} from '../firebase';
+import {
+  cleanupInvalidFirestoreRecords,
   hydrateCustomersFromServer,
+  hydrateFirestoreOrdersForAdmin,
+  hydrateFirestorePartnersForAdmin,
+  hydrateFirestoreUsersForAdmin,
   hydratePartnerRegistrationsFromServer,
   hydrateServiceOrdersFromServer,
+  startAdminFirestoreOrdersListener,
+  startAdminFirestorePartnersListener,
+  startAdminFirestoreUsersListener,
 } from '../utils/realtimeOrderSync';
-import { useServiceFinance } from '../utils/serviceFinanceStore';
-import { useAllTaxiReferralAdminData } from '../utils/taxiAdminStore';
+import {
+  markCompanyCommissionPaid,
+  payPartnerUdhaar,
+  useServiceFinance,
+} from '../utils/serviceFinanceStore';
+import { useAllTaxiReferralAdminData, useTaxiRidesStore } from '../utils/taxiAdminStore';
 import { useZoneControl } from '../utils/zoneControlStore';
 import { CountryFlagBadge } from './CountryFlagBadge';
 import { ActionButton } from './ui/ActionButton';
 import type { AdminGlobalSearchItem } from './admin/AdminGlobalSearchBar';
+import { AdminDateFilterBar } from './admin/AdminDateFilterBar';
 import { AdminSectionErrorBoundary } from './admin/AdminSectionErrorBoundary';
 import type { ServiceSubTab } from './admin/AdminSectionServices';
 import type { TaxiAdminSubTab } from './admin/AdminSectionTaxi';
@@ -67,6 +102,11 @@ const AdminTopCreditUdharAlertBanner = lazy(() =>
     default: m.AdminTopCreditUdharAlertBanner,
   }))
 );
+const AdminTop48hSettlementBanner = lazy(() =>
+  import('./admin/AdminTop48hSettlementBanner').then((m) => ({
+    default: m.AdminTop48hSettlementBanner,
+  }))
+);
 const AdminServicesHubView = lazy(() =>
   import('./admin/AdminServicesHubView').then((m) => ({ default: m.AdminServicesHubView }))
 );
@@ -77,6 +117,11 @@ const AdminOwnMobileModal = lazy(() =>
   import('./admin/AdminModalsOverlay').then((m) => ({ default: m.AdminOwnMobileModal }))
 );
 
+const OwnerAdminDashboardPage = lazy(() =>
+  import('./admin/OwnerAdminDashboardPage').then((m) => ({
+    default: m.OwnerAdminDashboardPage,
+  }))
+);
 const AdminSectionDashboard = lazy(() =>
   import('./admin/AdminSectionDashboard').then((m) => ({ default: m.AdminSectionDashboard }))
 );
@@ -99,11 +144,24 @@ const AdminCommissionSettingsSection = lazy(() =>
 const AdminCommissionDashboard = lazy(() =>
   import('./admin/AdminCommissionDashboard').then((m) => ({ default: m.AdminCommissionDashboard }))
 );
+const AdminSection48hSettlementControl = lazy(() =>
+  import('./admin/AdminSection48hSettlementControl').then((m) => ({
+    default: m.AdminSection48hSettlementControl,
+  }))
+);
+const AdminSectionPartnerWarning = lazy(() =>
+  import('./admin/AdminSectionPartnerWarning').then((m) => ({
+    default: m.AdminSectionPartnerWarning,
+  }))
+);
 const AdminSectionCreditUdhar = lazy(() =>
   import('./admin/AdminSectionCreditUdhar').then((m) => ({ default: m.AdminSectionCreditUdhar }))
 );
 const AdminCompanyBankAccounts = lazy(() =>
   import('./admin/AdminCompanyBankAccounts').then((m) => ({ default: m.AdminCompanyBankAccounts }))
+);
+const AdminWalletTopUpRequests = lazy(() =>
+  import('./admin/AdminWalletTopUpRequests').then((m) => ({ default: m.AdminWalletTopUpRequests }))
 );
 const AdminPaymentProofsPanel = lazy(() =>
   import('./admin/AdminPaymentProofsPanel').then((m) => ({ default: m.AdminPaymentProofsPanel }))
@@ -111,9 +169,17 @@ const AdminPaymentProofsPanel = lazy(() =>
 const AdminSectionRoles = lazy(() =>
   import('./admin/AdminSectionRoles').then((m) => ({ default: m.AdminSectionRoles }))
 );
+const AdminSectionManagers = lazy(() =>
+  import('./admin/AdminSectionManagers').then((m) => ({ default: m.AdminSectionManagers }))
+);
 const AdminSectionManageServices = lazy(() =>
   import('./admin/AdminSectionManageServices').then((m) => ({
     default: m.AdminSectionManageServices,
+  }))
+);
+const AdminManageHomeServicesPage = lazy(() =>
+  import('./admin/AdminManageHomeServicesPage').then((m) => ({
+    default: m.AdminManageHomeServicesPage,
   }))
 );
 const AdminSectionReferralTracking = lazy(() =>
@@ -224,6 +290,9 @@ function AdminAuthenticatedShell({
   const zoneControlState = useZoneControl();
   const { services: platformServices, taxiService, deliveryService } = useAdminPlatformData();
   const finance = useServiceFinance();
+  const taxiRides = useTaxiRidesStore();
+  const settlement48hState = useSettlement48hState();
+  const balanceVisibility = useBalanceVisibilityControl();
 
   const [activeEmergencyPopup, setActiveEmergencyPopup] = useState<DeliverySosAlert | null>(null);
   const seenSosIdsRef = useRef<Set<string>>(new Set());
@@ -240,6 +309,10 @@ function AdminAuthenticatedShell({
   const [isSearchDropdownOpen, setIsSearchDropdownOpen] = useState(false);
   const [isOwnMobileModalOpen, setIsOwnMobileModalOpen] = useState(false);
   const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+  const [cloudUsersAdminConnected, setCloudUsersAdminConnected] = useState<boolean>(() =>
+    isCurrentFirebaseUserAdmin()
+  );
+  const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
 
   const adminSearchRef = useRef<HTMLDivElement | null>(null);
   const adminSearchInputRef = useRef<HTMLInputElement | null>(null);
@@ -267,6 +340,11 @@ function AdminAuthenticatedShell({
     ).length;
     return provPending + extraPending;
   }, [panel.providers, partners]);
+
+  const managersCount = useMemo(
+    () => panel.staff.filter((s) => s.role === 'manager').length,
+    [panel.staff]
+  );
 
   const liveActiveOrdersCount = useMemo(
     () =>
@@ -315,6 +393,8 @@ function AdminAuthenticatedShell({
     } else {
       allowedSet.delete('commission-settings');
     }
+    // Manage Home Services is strictly Admin-only
+    allowedSet.delete('manage-home-services');
     return allNavItemsWithCustom.filter(
       (item) =>
         (item.id !== 'commission-settings' || isCommissionSettingsAdmin) &&
@@ -332,6 +412,28 @@ function AdminAuthenticatedShell({
         isCreditUdharOneMonthDue(e)
       ),
     [panel.creditUdharLedger]
+  );
+
+  const partner48hSummaries = useMemo(
+    () =>
+      computeAllPartners48hSummaries({
+        panel,
+        partners,
+        finance,
+        taxiRides,
+        deliveryStore,
+        settlementState: settlement48hState,
+        paymentProofs,
+      }),
+    [panel, partners, finance, taxiRides, deliveryStore, settlement48hState, paymentProofs]
+  );
+
+  const overdue48hCount = useMemo(
+    () =>
+      partner48hSummaries.filter(
+        (s) => s.isOverdue48h || (s.hasManualWarning && s.totalPendingDue > 0)
+      ).length,
+    [partner48hSummaries]
   );
 
   const showNotice = (msg: string) => {
@@ -382,9 +484,37 @@ function AdminAuthenticatedShell({
       .catch(() => null);
 
     void hydrateUdharRemindersFromServer().then(() => syncUdharStateToServer());
+    void hydrateSettlement48hFromServer();
     void hydrateCustomersFromServer();
     void hydratePartnerRegistrationsFromServer();
     void hydrateDeliveryStateFromServer();
+    void hydrateFirestoreUsersForAdmin();
+    void hydrateFirestorePartnersForAdmin();
+    void hydrateFirestoreOrdersForAdmin();
+
+    let stopFirestoreUsers = startAdminFirestoreUsersListener();
+    let stopFirestorePartners = startAdminFirestorePartnersListener();
+    let stopFirestoreOrders = startAdminFirestoreOrdersListener();
+    void canCurrentFirebaseUserListUsers().then((allowed) => {
+      setCloudUsersAdminConnected(allowed);
+    });
+    const unsubFbAuth = subscribeFirebaseAuthState(() => {
+      void canCurrentFirebaseUserListUsers().then((allowed) => {
+        setCloudUsersAdminConnected(allowed);
+        stopFirestoreUsers();
+        stopFirestorePartners();
+        stopFirestoreOrders();
+        stopFirestoreUsers = startAdminFirestoreUsersListener();
+        stopFirestorePartners = startAdminFirestorePartnersListener();
+        stopFirestoreOrders = startAdminFirestoreOrdersListener();
+        if (allowed) {
+          void cleanupInvalidFirestoreRecords();
+          void hydrateFirestoreUsersForAdmin();
+          void hydrateFirestorePartnersForAdmin();
+          void hydrateFirestoreOrdersForAdmin();
+        }
+      });
+    });
 
     if (activeStaff.role === 'super_admin') {
       void runUdharReminderDispatchCycle({ forceManual: false });
@@ -394,6 +524,10 @@ function AdminAuthenticatedShell({
       (window as unknown as { __SC_ADMIN_MODAL_OPEN__?: boolean }).__SC_ADMIN_MODAL_OPEN__ = true;
     }
     return () => {
+      stopFirestoreUsers();
+      stopFirestorePartners();
+      stopFirestoreOrders();
+      unsubFbAuth();
       if (typeof window !== 'undefined') {
         (window as unknown as { __SC_ADMIN_MODAL_OPEN__?: boolean }).__SC_ADMIN_MODAL_OPEN__ = false;
       }
@@ -487,10 +621,51 @@ function AdminAuthenticatedShell({
         hydratePartnerRegistrationsFromServer(),
         hydrateDeliveryStateFromServer(),
         hydrateServiceOrdersFromServer(),
+        hydrateFirestoreUsersForAdmin(),
+        hydrateFirestorePartnersForAdmin(),
+        hydrateFirestoreOrdersForAdmin(),
       ]);
       showNotice('Admin data refreshed.');
     } finally {
       setIsManualRefreshing(false);
+    }
+  };
+
+  const handleConnectCloudUsersSync = async () => {
+    if (cloudSyncBusy) return;
+    setCloudSyncBusy(true);
+    try {
+      if (auth.currentUser) {
+        await auth.currentUser.reload().catch(() => {});
+      }
+      let allowed = await canCurrentFirebaseUserListUsers();
+      setCloudUsersAdminConnected(allowed);
+
+      if (!allowed) {
+        const res = await signInWithGooglePopup();
+        if (!res.ok || !res.user) {
+          showNotice(res.error || 'Google sign-in cancelled.');
+          return;
+        }
+        allowed = await canCurrentFirebaseUserListUsers();
+        setCloudUsersAdminConnected(allowed);
+        if (!allowed) {
+          showNotice('Sign in with an authorized Admin Gmail to read Firestore users & orders.');
+          return;
+        }
+      }
+
+      const [, userCount, partnerCount, orderStats] = await Promise.all([
+        cleanupInvalidFirestoreRecords(),
+        hydrateFirestoreUsersForAdmin(),
+        hydrateFirestorePartnersForAdmin(),
+        hydrateFirestoreOrdersForAdmin(),
+      ]);
+      showNotice(
+        `Cloud Synced ✓ Loaded ${userCount} users, ${partnerCount} partners & ${orderStats.totalDocs} orders from Firestore.`
+      );
+    } finally {
+      setCloudSyncBusy(false);
     }
   };
 
@@ -517,9 +692,93 @@ function AdminAuthenticatedShell({
     showNotice('Access denied: Only services ticked by Admin are enabled for your account.');
   };
 
+  const handleQuick48hTopAction = async (
+    action: AdminSettlement48hAction,
+    target: Partner48hDueSummary
+  ) => {
+    const amountDueText = formatAmountForCountry(target.totalPendingDue, target.currencyCode);
+    if (action === 'mark_paid') {
+      for (const orderId of target.unpaidOrderIds) {
+        markCompanyCommissionPaid({
+          orderId,
+          paid: true,
+          paidBy: activeStaff.name || 'Super Admin',
+        });
+      }
+      if (target.serviceKey === 'delivery') {
+        clearRiderCompanyDueByAdmin(
+          target.partnerId,
+          activeStaff.name || 'Super Admin',
+          '48h Settlement Cleared by Admin'
+        );
+      } else if (target.totalPendingDue > 0) {
+        const financeSvc =
+          target.serviceKey === 'taxi'
+            ? 'drive'
+            : (target.serviceKey as Parameters<typeof payPartnerUdhaar>[0]['serviceId']);
+        payPartnerUdhaar({
+          serviceId: financeSvc,
+          partnerId: target.partnerId,
+          partnerName: target.partnerName,
+          amount: target.totalPendingDue,
+          paymentMethod: 'Company Bank / Verified by Admin',
+        });
+      }
+    } else if (action === 'block' || action === 'suspend') {
+      const nextStatus = action === 'block' ? 'blocked' : 'suspended';
+      const reason = `Account ${nextStatus === 'blocked' ? 'Blocked' : 'Disabled'} for unpaid 48h company payment (${amountDueText}).`;
+      updatePartnerAccountFromAdmin(target.partnerId, {
+        approvalStatus: nextStatus,
+        rejectReason: reason,
+      });
+      updateSuperAdminState((prev) => ({
+        ...prev,
+        providers: prev.providers.map((p) =>
+          p.id === target.partnerId ? { ...p, status: nextStatus, rejectReason: reason, online: false } : p
+        ),
+      }));
+    } else if (action === 'unblock') {
+      updatePartnerAccountFromAdmin(target.partnerId, {
+        approvalStatus: 'approved',
+        rejectReason: '',
+      });
+      updateSuperAdminState((prev) => ({
+        ...prev,
+        providers: prev.providers.map((p) =>
+          p.id === target.partnerId ? { ...p, status: 'approved', rejectReason: '' } : p
+        ),
+      }));
+    }
+
+    const res = await dispatchPartner48hAdminActionOnServer({
+      action,
+      partnerId: target.partnerId,
+      partnerName: target.shopName || target.partnerName,
+      serviceId: target.serviceKey,
+      mobile: target.mobile,
+      whatsappNumber: target.whatsappNumber,
+      countryCode: target.countryCode,
+      amountDueText,
+      adminName: activeStaff.name || 'Super Admin',
+    });
+
+    showNotice(
+      action === 'warn'
+        ? `⚠️ Warning sent to ${target.partnerName}${res.whatsappSent ? ' (+ WhatsApp ✓)' : ''}`
+        : action === 'mark_paid'
+          ? `Marked ${target.partnerName} dues as Paid ✓`
+          : action === 'suspend'
+            ? `Disabled (Suspended) ${target.partnerName}`
+            : action === 'block'
+              ? `Blocked ${target.partnerName}`
+              : `Reactivated ${target.partnerName} ✓`
+    );
+  };
+
   const badgeCounts = {
     pendingProofCount,
     oneMonthDueCount: oneMonthDueCredits.length,
+    overdue48hCount,
     pendingDeliveryReceiptsCount,
     pendingSosCount,
     pendingAccidentsCount,
@@ -527,6 +786,15 @@ function AdminAuthenticatedShell({
 
   const renderTabBadge = (tabId: AdminPanelTab, shrinkBadge = false) => {
     const shrinkCls = shrinkBadge ? ' shrink-0' : '';
+    if (tabId === 'settlement-48h' && overdue48hCount > 0) {
+      return (
+        <span
+          className={`px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-black leading-none${shrinkCls}`}
+        >
+          {overdue48hCount}
+        </span>
+      );
+    }
     if (tabId === 'referral-tracking' && referralLogsCount > 0) {
       return (
         <span
@@ -623,6 +891,15 @@ function AdminAuthenticatedShell({
         </span>
       );
     }
+    if (tabId === 'managers' && managersCount > 0) {
+      return (
+        <span
+          className={`px-1.5 py-0.5 rounded-full bg-indigo-600 text-white text-[10px] font-black leading-none${shrinkCls}`}
+        >
+          {managersCount}
+        </span>
+      );
+    }
     return null;
   };
 
@@ -638,45 +915,123 @@ function AdminAuthenticatedShell({
         aria-modal="true"
         aria-labelledby="adminDashboardTitle"
       >
-        <header className="shrink-0 bg-gradient-to-r from-orange-500 to-amber-500 border-b border-orange-600/30 px-3 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-2 pt-safe shadow-sm">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <ActionButton
-              variant="signout"
-              size="sm"
-              onClick={handleSignOut}
-              flashSuccess={false}
-              className="shrink-0 shadow-sm"
+        {(() => {
+          const isManagerSession = activeStaff.role === 'manager';
+          return (
+            <header
+              className={`shrink-0 border-b px-3 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-2 pt-safe shadow-sm ${
+                isManagerSession
+                  ? 'bg-gradient-to-r from-indigo-700 to-blue-600 border-indigo-800/30'
+                  : 'bg-gradient-to-r from-orange-500 to-amber-500 border-orange-600/30'
+              }`}
             >
-              Log Out
-            </ActionButton>
-            {activeStaff.photoUrl ? (
-              <img
-                src={activeStaff.photoUrl}
-                alt={activeStaff.name}
-                className="w-9 h-9 rounded-full object-cover border-2 border-white shadow-sm shrink-0"
-              />
-            ) : (
-              <div className="w-9 h-9 rounded-lg bg-white/95 text-orange-600 flex items-center justify-center shadow-sm shrink-0">
-                <span className="material-symbols-outlined text-[20px]">admin_panel_settings</span>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ActionButton
+                  variant="signout"
+                  size="sm"
+                  onClick={handleSignOut}
+                  flashSuccess={false}
+                  className="shrink-0 shadow-sm"
+                >
+                  Log Out
+                </ActionButton>
+                {activeStaff.photoUrl ? (
+                  <img
+                    src={activeStaff.photoUrl}
+                    alt={activeStaff.name}
+                    className="w-9 h-9 rounded-full object-cover border-2 border-white shadow-sm shrink-0"
+                  />
+                ) : (
+                  <div
+                    className={`w-9 h-9 rounded-lg bg-white/95 flex items-center justify-center shadow-sm shrink-0 ${
+                      isManagerSession ? 'text-indigo-700' : 'text-orange-600'
+                    }`}
+                  >
+                    <span className="material-symbols-outlined text-[20px]">
+                      {isManagerSession ? 'manage_accounts' : 'admin_panel_settings'}
+                    </span>
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <h2
+                    id="adminDashboardTitle"
+                    className="text-sm sm:text-base font-extrabold text-white leading-tight drop-shadow-xs"
+                  >
+                    {activeNavMeta?.label ?? (isManagerSession ? 'Manager Portal' : 'Admin Portal')}
+                  </h2>
+                  <p className="text-[11px] font-semibold text-white/90 leading-snug">
+                    {activeStaff.name} ·{' '}
+                    {formatAdminRoleLabel(activeStaff.role, activeStaff.designation).toUpperCase()} ·
+                    ID: {activeStaff.idNumber} · Mobile: {activeStaff.mobileNumber || 'Not set'} · Login
+                    Time: {activeStaff.lastLoginAt || liveLoginTime}
+                  </p>
+                </div>
               </div>
-            )}
-            <div className="min-w-0">
-              <h2
-                id="adminDashboardTitle"
-                className="text-sm sm:text-base font-extrabold text-white leading-tight drop-shadow-xs"
-              >
-                {activeNavMeta?.label ?? 'Admin Portal'}
-              </h2>
-              <p className="text-[11px] font-semibold text-orange-50 leading-snug">
-                {activeStaff.name} ·{' '}
-                {formatAdminRoleLabel(activeStaff.role, activeStaff.designation).toUpperCase()} ·
-                ID: {activeStaff.idNumber} · Mobile: {activeStaff.mobileNumber || 'Not set'} · Login
-                Time: {activeStaff.lastLoginAt || liveLoginTime}
-              </p>
-            </div>
-          </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {(() => {
+              const anyShown =
+                balanceVisibility.showPartnerBalance ||
+                balanceVisibility.showCustomerBalance ||
+                balanceVisibility.showCompanyBalance;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextVisible = !anyShown;
+                    setBalanceVisibilityControl({
+                      showPartnerBalance: nextVisible,
+                      showCustomerBalance: nextVisible,
+                      showCompanyBalance: nextVisible,
+                    });
+                    showNotice(
+                      nextVisible
+                        ? 'All Balances SET TO SHOW across all sub-apps'
+                        : 'All Balances SET TO HIDE across all sub-apps'
+                    );
+                  }}
+                  title="Show or Hide Balance amounts across all sub-apps"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-extrabold shadow-xs cursor-pointer transition-colors shrink-0 ${
+                    anyShown
+                      ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-700 text-white'
+                      : 'bg-rose-600 hover:bg-rose-700 border-rose-700 text-white'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[15px]">
+                    {anyShown ? 'visibility' : 'visibility_off'}
+                  </span>
+                  <span>Balances: {anyShown ? 'SHOW' : 'HIDE'}</span>
+                </button>
+              );
+            })()}
+            <button
+              type="button"
+              onClick={() => {
+                void handleConnectCloudUsersSync();
+              }}
+              disabled={cloudSyncBusy}
+              title={
+                cloudUsersAdminConnected
+                  ? 'Firestore Cloud Users connected — click to sync now'
+                  : 'Sign in with Admin Gmail to sync Customers & Partners from Firestore'
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-extrabold shadow-xs cursor-pointer transition-colors shrink-0 disabled:opacity-60 ${
+                cloudUsersAdminConnected
+                  ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-700 text-white'
+                  : 'bg-white hover:bg-blue-50 border-blue-200 text-blue-700'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[15px]">
+                {cloudUsersAdminConnected ? 'cloud_done' : 'cloud_sync'}
+              </span>
+              <span>
+                {cloudSyncBusy
+                  ? 'Syncing...'
+                  : cloudUsersAdminConnected
+                    ? 'Cloud Users ✓'
+                    : 'Connect Cloud Users'}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -698,7 +1053,7 @@ function AdminAuthenticatedShell({
             <button
               type="button"
               onClick={() => setIsOwnMobileModalOpen(true)}
-              title={`Current Mobile: ${activeStaff.mobileNumber || 'Not set'} — Click to change your Admin Mobile Number`}
+              title={`Current Mobile: ${activeStaff.mobileNumber || 'Not set'} — Click to change your Mobile Number`}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white hover:bg-orange-50 text-slate-900 border border-orange-200 text-xs font-extrabold shadow-xs cursor-pointer transition-colors shrink-0"
             >
               <span className="material-symbols-outlined text-[15px] text-orange-600">
@@ -751,7 +1106,7 @@ function AdminAuthenticatedShell({
                   setActiveTab('roles');
                 }
               }}
-              title="Selected Admin Country & Currency"
+              title="Selected Country & Currency"
               className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white text-black border border-orange-200 text-xs font-extrabold shadow-xs ${
                 activeStaff.role === 'super_admin' || visibleNavItems.some((n) => n.id === 'roles')
                   ? 'cursor-pointer hover:bg-slate-50'
@@ -795,6 +1150,8 @@ function AdminAuthenticatedShell({
             </ActionButton>
           </div>
         </header>
+          );
+        })()}
 
         <Suspense fallback={null}>
           <AdminGlobalSearchBar
@@ -815,6 +1172,8 @@ function AdminAuthenticatedShell({
             onSelectResult={handleSelectAdminSearchResult}
           />
         </Suspense>
+
+        <AdminDateFilterBar compact />
 
         <div className="shrink-0 bg-white border-b border-slate-200 px-3 sm:px-6 py-2 overflow-x-auto no-scrollbar shadow-xs">
           <div className="flex items-center gap-2">
@@ -907,6 +1266,21 @@ function AdminAuthenticatedShell({
               )}
 
               {isTabAllowed &&
+                activeTab !== 'settlement-48h' &&
+                overdue48hCount > 0 &&
+                visibleNavItems.some((i) => i.id === 'settlement-48h') && (
+                  <Suspense fallback={null}>
+                    <AdminTop48hSettlementBanner
+                      summaries={partner48hSummaries}
+                      onOpenSection={() => safeNavigateToTab('settlement-48h')}
+                      onQuickAction={(action, summary) => {
+                        void handleQuick48hTopAction(action, summary);
+                      }}
+                    />
+                  </Suspense>
+                )}
+
+              {isTabAllowed &&
                 activeTab !== 'credit-udhar' &&
                 oneMonthDueCredits.length > 0 &&
                 visibleNavItems.some((i) => i.id === 'credit-udhar') && (
@@ -938,6 +1312,10 @@ function AdminAuthenticatedShell({
                 }}
               >
                 <Suspense fallback={SECTION_FALLBACK}>
+                  {isTabAllowed && activeTab === 'owner-live' && (
+                    <OwnerAdminDashboardPage embeddedMode />
+                  )}
+
                   {isTabAllowed && activeTab === 'dashboard' && (
                     <AdminSectionDashboard
                       panel={panel}
@@ -946,6 +1324,11 @@ function AdminAuthenticatedShell({
                       totalCustomers={customers.length}
                       customers={customers}
                       allowedSectionIds={allowedSectionIdsForView}
+                      cloudUsersAdminConnected={cloudUsersAdminConnected}
+                      cloudSyncBusy={cloudSyncBusy}
+                      onRefreshCloudUsers={() => {
+                        void handleConnectCloudUsersSync();
+                      }}
                       onNavigate={(tab) => {
                         setServiceInitialSubTab(undefined);
                         setTaxiInitialSubTab(undefined);
@@ -1030,6 +1413,22 @@ function AdminAuthenticatedShell({
                     />
                   )}
 
+                  {isTabAllowed && activeTab === 'settlement-48h' && (
+                    <AdminSection48hSettlementControl
+                      panel={panel}
+                      activeStaff={activeStaff}
+                      partners={partners}
+                      onNotify={showNotice}
+                    />
+                  )}
+
+                  {isTabAllowed && activeTab === 'partner-warning' && (
+                    <AdminSectionPartnerWarning
+                      totalPartnersCount={partners.length}
+                      onNotify={showNotice}
+                    />
+                  )}
+
                   {isTabAllowed && activeTab === 'credit-udhar' && (
                     <AdminSectionCreditUdhar
                       panel={panel}
@@ -1049,6 +1448,14 @@ function AdminAuthenticatedShell({
                     />
                   )}
 
+                  {isTabAllowed && activeTab === 'wallet-topups' && (
+                    <AdminWalletTopUpRequests
+                      adminName={activeStaff.name || 'Admin'}
+                      onNotify={showNotice}
+                      onOpenCompanyAccounts={() => safeNavigateToTab('company-accounts')}
+                    />
+                  )}
+
                   {isTabAllowed && activeTab === 'payment-proofs' && (
                     <AdminPaymentProofsPanel
                       onNotify={showNotice}
@@ -1063,6 +1470,16 @@ function AdminAuthenticatedShell({
                       services={services}
                       onNotify={showNotice}
                       onOpenManageServices={() => safeNavigateToTab('manage-services')}
+                      onOpenManagersSection={() => safeNavigateToTab('managers')}
+                    />
+                  )}
+
+                  {isTabAllowed && activeTab === 'managers' && (
+                    <AdminSectionManagers
+                      panel={panel}
+                      activeStaff={activeStaff}
+                      services={services}
+                      onNotify={showNotice}
                     />
                   )}
 
@@ -1077,6 +1494,13 @@ function AdminAuthenticatedShell({
                         safeNavigateToTab(svcId);
                       }}
                       onOpenServiceScreen={onOpenService}
+                    />
+                  )}
+
+                  {isTabAllowed && activeTab === 'manage-home-services' && (
+                    <AdminManageHomeServicesPage
+                      isAdmin={activeStaff.role === 'super_admin'}
+                      onNotify={showNotice}
                     />
                   )}
 

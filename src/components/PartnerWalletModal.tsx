@@ -14,11 +14,14 @@ import {
   getCountryPaymentLabels,
   getPartnerWalletSummary,
   isCashPaymentMethod,
+  isOrderPaymentReceived,
   submitPartnerWithdrawal,
   useServiceFinance,
 } from '../utils/serviceFinanceStore';
 import { CompanyWhatsAppBadge } from './CompanyWhatsAppBadge';
-import { getAuthSession } from '../utils/authStorage';
+import { PartnerIdAccountCard } from './PartnerIdAccountCard';
+import { getAuthSession, getPartnerAccounts } from '../utils/authStorage';
+import { resolvePartnerIdAccountInfo } from '../utils/partnerIdAccount';
 
 interface PartnerWalletModalProps {
   isOpen: boolean;
@@ -78,13 +81,61 @@ export function PartnerWalletModal({
   if (!isOpen) return null;
 
   const rule = finance.rules[activeService];
-  const summary = getPartnerWalletSummary(finance, activeService, { partnerName });
+  const partnerAccounts = getPartnerAccounts();
+  const activeSessPartner = isLockedPartner
+    ? Object.values(authSession.partnersByService)[0]
+    : authSession.partnersByService[activeService] || Object.values(authSession.partnersByService)[0];
+  const matchedPartnerAcc =
+    (activeSessPartner?.id
+      ? partnerAccounts.find((a) => a.id === activeSessPartner.id)
+      : undefined) ||
+    partnerAccounts.find(
+      (a) =>
+        a.serviceId === activeService &&
+        a.name.trim().toLowerCase() === partnerName.trim().toLowerCase()
+    );
+  const resolvedPartnerId =
+    activeSessPartner?.id || matchedPartnerAcc?.id || `partner-${activeService}`;
+  const resolvedPartnerName =
+    matchedPartnerAcc?.name || activeSessPartner?.name || partnerName;
+  const resolvedPartnerCountry =
+    (activeSessPartner?.countryCode || matchedPartnerAcc?.countryCode || selectedCountry.code).toUpperCase();
+  const partnerIdAccountInfo = resolvePartnerIdAccountInfo({
+    partnerId: resolvedPartnerId,
+    idAccountNumber: matchedPartnerAcc?.idAccountNumber || activeSessPartner?.idAccountNumber,
+    idNumber:
+      matchedPartnerAcc?.registrationProfile?.idNumber ||
+      matchedPartnerAcc?.vehicleDetails?.idNumber ||
+      '',
+    serviceId: activeService,
+    countryCode: resolvedPartnerCountry,
+    partnerName: resolvedPartnerName,
+    mobile: matchedPartnerAcc?.mobile || activeSessPartner?.mobile || '',
+    email: matchedPartnerAcc?.email || activeSessPartner?.email || '',
+  });
+
+  const summary = getPartnerWalletSummary(finance, activeService, {
+    partnerId: resolvedPartnerId,
+    partnerName: resolvedPartnerName,
+  });
   const orders = finance.orders.filter(
-    (o) => o.serviceId === activeService || o.rawServiceId === activeService
+    (o) =>
+      (o.serviceId === activeService || o.rawServiceId === activeService) &&
+      (!resolvedPartnerId.startsWith('partner-')
+        ? o.partnerId === resolvedPartnerId ||
+          o.providerId === resolvedPartnerId ||
+          (!o.partnerId &&
+            (o.partnerName || '').trim().toLowerCase() ===
+              resolvedPartnerName.trim().toLowerCase())
+        : true)
   );
   const withdrawals = finance.withdrawals.filter(
     (w) =>
       w.serviceId === activeService &&
+      (w.partnerId
+        ? w.partnerId === resolvedPartnerId
+        : (w.partnerName || '').trim().toLowerCase() ===
+          resolvedPartnerName.trim().toLowerCase()) &&
       (!w.countryCode || w.countryCode.toUpperCase() === selectedCountry.code.toUpperCase())
   );
 
@@ -102,9 +153,12 @@ export function PartnerWalletModal({
     const req = submitPartnerWithdrawal({
       serviceId: activeService,
       rawServiceId: activeService,
-      partnerId: `partner-${activeService}`,
-      partnerName,
-      countryCode: selectedCountry.code,
+      partnerId: resolvedPartnerId,
+      partnerName: resolvedPartnerName,
+      partnerMobile: partnerIdAccountInfo.mobile,
+      partnerEmail: partnerIdAccountInfo.email,
+      partnerIdNumber: partnerIdAccountInfo.idNumber,
+      countryCode: resolvedPartnerCountry,
       amount: amt,
       destinationType: destType,
       providerName,
@@ -179,6 +233,11 @@ export function PartnerWalletModal({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          <PartnerIdAccountCard
+            account={partnerIdAccountInfo}
+            compact
+            onNotify={onNotify}
+          />
           {/* Official Company WhatsApp Support (Shown to Partners) */}
           <CompanyWhatsAppBadge variant="compact" audience="Partner" />
 
@@ -192,12 +251,50 @@ export function PartnerWalletModal({
             </div>
           </div>
 
-          {/* Unified Combined Balance (Cash + Card + Bank Transfer / Raast + JazzCash + Easypaisa + Online Payment) */}
-          {balanceVisibility.showPartnerBalance && (
-            <div className="rounded-xl border p-4 bg-emerald-50 border-emerald-400">
-              <div className="text-lg sm:text-xl font-black text-emerald-800 tabular-nums">
-                Your Balance: {formatPrice(summary.combinedAllMethodsBalance)}
-              </div>
+          {/* Wallet Top: Total Balance / Company Share Pending / Your Earning */}
+          {(balanceVisibility.showPartnerBalance || balanceVisibility.showCompanyBalance) && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {balanceVisibility.showPartnerBalance && (
+                <div className="rounded-xl border p-3.5 bg-slate-900 border-slate-700 text-white">
+                  <div className="text-[11px] font-bold text-slate-300">Total Balance:</div>
+                  <div className="text-lg sm:text-xl font-black text-white tabular-nums mt-0.5">
+                    {formatPrice(summary.totalBalance)}
+                  </div>
+                </div>
+              )}
+              {balanceVisibility.showCompanyBalance && (
+                <div
+                  className={`rounded-xl border p-3.5 ${
+                    summary.companySharePending > 0
+                      ? 'bg-rose-50 border-rose-300'
+                      : 'bg-slate-50 border-slate-300'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold text-slate-800">Company Share Pending:</div>
+                  <div
+                    className={`text-lg sm:text-xl font-black tabular-nums mt-0.5 ${
+                      summary.companySharePending > 0 ? 'text-rose-700' : 'text-emerald-700'
+                    }`}
+                  >
+                    {formatPrice(summary.companySharePending)}
+                  </div>
+                  <div className="text-[10px] font-semibold text-slate-600 mt-0.5">
+                    {summary.companySharePending > 0
+                      ? 'Deducted after receipt · Auto-cut active'
+                      : summary.totalAutoDeducted > 0
+                        ? `Auto-Cut Adjusted: ${formatPrice(summary.totalAutoDeducted)}`
+                        : 'Clear · Deducted after receipt'}
+                  </div>
+                </div>
+              )}
+              {balanceVisibility.showPartnerBalance && (
+                <div className="rounded-xl border p-3.5 bg-emerald-50 border-emerald-400">
+                  <div className="text-[11px] font-bold text-emerald-900">Your Earning:</div>
+                  <div className="text-lg sm:text-xl font-black text-emerald-800 tabular-nums mt-0.5">
+                    {formatPrice(summary.yourEarning)}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -273,7 +370,9 @@ export function PartnerWalletModal({
             </div>
             {orders.map((ord) => {
               const cashOrder = isCashPaymentMethod(ord.paymentMethod);
-              const netEarned = ord.netPartnerCreditedAmount ?? ord.partnerEarningAmount;
+              const received = isOrderPaymentReceived(ord);
+              const commAmt = Math.round((ord.eatsCommissionAmount || 0) * 100) / 100;
+              const netEarned = Math.max(0, Math.round((ord.amount - commAmt) * 100) / 100);
               return (
               <div
                 key={ord.id}
@@ -291,19 +390,27 @@ export function PartnerWalletModal({
                     {ord.flowStageLabel} · {ord.payoutStatus}
                   </span>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200">
-                  <div>
-                    <span className="text-emerald-700 font-bold block">
-                      Amount Received
-                    </span>
-                    <strong className="text-emerald-700 text-sm">
-                      {formatPrice(netEarned)}
-                    </strong>
+                {received ? (
+                  <div className="pt-1.5 border-t border-slate-200 space-y-1 tabular-nums">
+                    <div className="flex items-center justify-between font-bold text-emerald-700">
+                      <span>Total Received:</span>
+                      <span>+ {formatPrice(ord.amount)}</span>
+                    </div>
+                    <div className="flex items-center justify-between font-bold text-rose-600">
+                      <span>Company Commission:</span>
+                      <span>- {formatPrice(commAmt)}</span>
+                    </div>
+                    <div className="flex items-center justify-between font-black text-slate-950 border-t border-slate-200 pt-1">
+                      <span>Your Net Earning:</span>
+                      <span>{formatPrice(netEarned)}</span>
+                    </div>
                   </div>
-                  <span className="text-[11px] font-extrabold text-emerald-700">
-                    You Received {formatPrice(netEarned)} for this Order
-                  </span>
-                </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200 font-bold text-emerald-700 tabular-nums">
+                    <span>Collect from Customer:</span>
+                    <span>{formatPrice(ord.amount)}</span>
+                  </div>
+                )}
               </div>
               );
             })}

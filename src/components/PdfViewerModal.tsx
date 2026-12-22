@@ -173,17 +173,31 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
               )}
 
               {viewerRole === 'driver' && (
-                <div className="space-y-1.5 text-xs bg-emerald-50 p-2.5 rounded-lg border border-emerald-200">
-                  <div className="flex justify-between text-emerald-800">
-                    <span>You Received {formatMoney(order.driverNet, countryCode)} for this Order</span>
+                order.status === 'completed' ? (
+                  <div className="space-y-1.5 text-xs bg-emerald-50 p-2.5 rounded-lg border border-emerald-200 tabular-nums">
+                    <div className="flex justify-between font-bold text-emerald-700">
+                      <span>Total Received</span>
+                      <span className="font-mono">+ {formatMoney(order.totalAmount, countryCode)}</span>
+                    </div>
+                    <div className="flex justify-between font-bold text-rose-600">
+                      <span>Company Commission</span>
+                      <span className="font-mono">- {formatMoney(order.adminCommission, countryCode)}</span>
+                    </div>
+                    <div className="flex justify-between font-headline font-bold text-sm text-emerald-900 border-t border-emerald-200 pt-1.5">
+                      <span>Your Net Earning</span>
+                      <span className="font-mono">{formatMoney(order.driverNet, countryCode)}</span>
+                    </div>
                   </div>
-                  <div className="flex justify-between font-headline font-bold text-sm text-emerald-900 border-t border-emerald-200 pt-1.5">
-                    <span>Amount Received</span>
-                    <span className="font-mono">
-                      {formatMoney(order.driverNet, countryCode)}
-                    </span>
+                ) : (
+                  <div className="space-y-1.5 text-xs bg-emerald-50 p-2.5 rounded-lg border border-emerald-200">
+                    <div className="flex justify-between font-headline font-bold text-sm text-emerald-900">
+                      <span>Collect from Customer</span>
+                      <span className="font-mono">
+                        {formatMoney(order.totalAmount, countryCode)}
+                      </span>
+                    </div>
                   </div>
-                </div>
+                )
               )}
 
               {viewerRole === 'admin' && (

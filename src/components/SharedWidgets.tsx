@@ -344,7 +344,7 @@ export const AdminLoginModal: React.FC = () => {
     e.preventDefault();
     if (busy) return;
     if (!mobile.trim() || mobile.replace(/\D/g, '').length < 7) {
-      setErrorMsg('Please enter a valid Admin or Manager mobile number.');
+      setErrorMsg('Please enter a valid Admin mobile number.');
       return;
     }
     if (!/^\d{4,8}$/.test(pin.trim())) {
@@ -521,7 +521,7 @@ export const AdminLoginModal: React.FC = () => {
             </div>
             <div>
               <h3 className="font-headline font-bold text-sm text-navy uppercase tracking-wider">
-                {viewMode === 'login' ? 'Admin & Manager Login' : 'Reset Admin PIN'}
+                {viewMode === 'login' ? 'Admin Login' : 'Reset Admin PIN'}
               </h3>
               <span className="text-[10px] text-slate-500">
                 {viewMode === 'login'
@@ -551,7 +551,7 @@ export const AdminLoginModal: React.FC = () => {
         {viewMode === 'login' ? (
           <form onSubmit={handleLoginSubmit} className="space-y-3 text-xs">
             <div>
-              <label className="block font-bold text-slate-700 mb-1">Admin / Manager Mobile Number:</label>
+              <label className="block font-bold text-slate-700 mb-1">Admin Mobile Number:</label>
               <input
                 type="tel"
                 placeholder={masterAdmin.mobile || '0588070355'}
@@ -1137,9 +1137,7 @@ export const DriverIncomingOrderPopup: React.FC = () => {
       setActiveOrderId(incomingOrderAlert.id);
       showToast(
         `Order Accepted #${incomingOrderAlert.id}`,
-        incomingOrderAlert.paymentMethod === 'cash'
-          ? `Collect Cash ${formatAmount(incomingOrderAlert.totalAmount)} on delivery.`
-          : `Your payout: +${formatAmount(incomingOrderAlert.driverNet)}.`,
+        `Collect from Customer: ${formatAmount(incomingOrderAlert.totalAmount)}`,
         'success'
       );
       navigate('map');
@@ -1332,13 +1330,9 @@ export const DriverIncomingOrderPopup: React.FC = () => {
 
         {/* Payout Banner */}
         <div className="p-3 rounded-2xl bg-navy text-white flex items-center justify-between text-xs">
-          <span>
-            {incomingOrderAlert.paymentMethod === 'cash' ? 'Collect Cash from Customer:' : 'Your Net Payout:'}
-          </span>
+          <span>Collect from Customer:</span>
           <strong className="font-headline font-black text-lg text-emerald-400 font-mono">
-            {incomingOrderAlert.paymentMethod === 'cash'
-              ? formatAmount(incomingOrderAlert.totalAmount)
-              : `+ ${formatAmount(incomingOrderAlert.driverNet)}`}
+            {formatAmount(incomingOrderAlert.totalAmount)}
           </strong>
         </div>
 

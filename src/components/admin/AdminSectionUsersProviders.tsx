@@ -1,6 +1,11 @@
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
-import { useGlobalCurrency } from '../../context/CurrencyContext';
 import { ALL_COUNTRIES, findCountryByCode } from '../../data/countriesData';
+import { CountryFlagBadge } from '../CountryFlagBadge';
+import {
+  formatAmountForCountry,
+  formatPhoneWithCountryCode,
+  resolveCountryMeta,
+} from '../../utils/countryMatching';
 import {
   clearAuthSession,
   getAuthSession,
@@ -51,6 +56,7 @@ import {
   upsertPartnerDriveVehicle,
   usePartnerPortal,
 } from '../../utils/partnerPortalStore';
+import { resolvePartnerIdAccountInfo } from '../../utils/partnerIdAccount';
 import {
   AppServiceId,
   getServiceRule,
@@ -145,7 +151,6 @@ export function AdminSectionUsersProviders({
   onNotify,
   onJumpToServiceCommission,
 }: AdminSectionUsersProvidersProps) {
-  const { formatPrice } = useGlobalCurrency();
   const mapsConfig = useGoogleMapsClientConfig();
   const finance = useServiceFinance();
   const auto6hEnabled = useAutoApproveDocs6Hours();
@@ -198,6 +203,7 @@ export function AdminSectionUsersProviders({
   const detailTopRef = useRef<HTMLElement | null>(null);
   const rejectInputRef = useRef<HTMLInputElement | null>(null);
   const [mobileShowDetail, setMobileShowDetail] = useState(false);
+  const [provSearch, setProvSearch] = useState<string>('');
   const [provServiceFilter, setProvServiceFilter] = useState<string>('all');
   const [provStatusFilter, setProvStatusFilter] = useState<string>('all');
   const [providersPage, setProvidersPage] = useState(1);
@@ -211,7 +217,7 @@ export function AdminSectionUsersProviders({
 
   useEffect(() => {
     setProvidersPage(1);
-  }, [provServiceFilter, provStatusFilter, effectiveCountryFilter]);
+  }, [provSearch, provServiceFilter, provStatusFilter, effectiveCountryFilter]);
   const [rejectReasonInput, setRejectReasonInput] = useState('');
   const [inlineRejectError, setInlineRejectError] = useState<string | null>(null);
   const [moreDocsNoteInput, setMoreDocsNoteInput] = useState('');
@@ -445,6 +451,19 @@ export function AdminSectionUsersProviders({
       filteredUsers.find((u) => u.id === selectedUserId) ?? filteredUsers[0] ?? null,
     [selectedUserId, filteredUsers]
   );
+  const activeUserMeta = useMemo(
+    () =>
+      activeUser
+        ? resolveCountryMeta({
+            countryCode: activeUser.countryCode,
+            city: activeUser.city,
+            mobile: activeUser.mobile,
+          })
+        : null,
+    [activeUser]
+  );
+  const fmtUserAmt = (amt: number) =>
+    formatAmountForCountry(amt, activeUserMeta?.currency || activeUser?.countryCode || 'AED');
 
   // Merge registered partner accounts into provider directory if not already listed
   const mergedProviders = useMemo<AdminProviderRecord[]>(() => {
@@ -476,6 +495,7 @@ export function AdminSectionUsersProviders({
           : undefined;
       return {
         ...prov,
+        ...(acc.idAccountNumber && !prov.idAccountNumber ? { idAccountNumber: acc.idAccountNumber } : {}),
         ...(typeof acc.autoVerified === 'boolean' ? { autoVerified: acc.autoVerified } : {}),
         ...(mergedRp ? { registrationProfile: mergedRp as AdminProviderRecord['registrationProfile'] } : {}),
       };
@@ -484,6 +504,7 @@ export function AdminSectionUsersProviders({
   }, [panel.providers, partners]);
 
   const filteredProviders = useMemo(() => {
+    const q = provSearch.trim().toLowerCase();
     return mergedProviders.filter((p) => {
       if (!matchesAdminCountryFilter(p, effectiveCountryFilter)) return false;
       if (provServiceFilter !== 'all') {
@@ -503,15 +524,55 @@ export function AdminSectionUsersProviders({
         }
       }
       if (provStatusFilter !== 'all' && p.status !== provStatusFilter) return false;
-      return true;
+      if (!q) return true;
+      const cc = resolveRecordCountryCode({
+        countryCode: p.countryCode || p.registrationProfile?.countryCode,
+        city: p.city || p.registrationProfile?.city,
+        area: p.area,
+        contactNumber: p.contactNumber,
+      });
+      const idAcct = resolvePartnerIdAccountInfo({
+        partnerId: p.id,
+        idAccountNumber: p.idAccountNumber,
+        idNumber: p.registrationProfile?.idNumber,
+        serviceId: p.originalServiceId || p.serviceId,
+        countryCode: cc,
+      });
+      const hay = [
+        p.name,
+        p.id,
+        idAcct.idAccountNumber,
+        p.contactNumber,
+        p.email,
+        p.city,
+        p.registrationProfile?.idNumber,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
     });
-  }, [mergedProviders, provServiceFilter, provStatusFilter, effectiveCountryFilter]);
+  }, [mergedProviders, provSearch, provServiceFilter, provStatusFilter, effectiveCountryFilter]);
 
   const activeProvider = useMemo(
     () =>
       filteredProviders.find((p) => p.id === selectedProviderId) ?? filteredProviders[0] ?? null,
     [selectedProviderId, filteredProviders]
   );
+  const activeProvMeta = useMemo(
+    () =>
+      activeProvider
+        ? resolveCountryMeta({
+            countryCode: activeProvider.countryCode || activeProvider.registrationProfile?.countryCode,
+            city: activeProvider.city || activeProvider.registrationProfile?.city,
+            area: activeProvider.area || activeProvider.registrationProfile?.area,
+            contactNumber: activeProvider.contactNumber,
+          })
+        : null,
+    [activeProvider]
+  );
+  const fmtProvAmt = (amt: number) =>
+    formatAmountForCountry(amt, activeProvMeta?.currency || activeProvider?.countryCode || 'AED');
 
   // Sync controlled profile inputs whenever activeProvider changes
   useEffect(() => {
@@ -634,6 +695,7 @@ export function AdminSectionUsersProviders({
         userId: user.id,
         email: user.email,
         city: user.city,
+        countryCode: user.countryCode,
         photoUrl: user.photoUrl,
         contactOverride: user.mobile,
         blocked: user.blocked,
@@ -791,7 +853,13 @@ export function AdminSectionUsersProviders({
                   (Math.min(usersPage, Math.max(1, Math.ceil(filteredUsers.length / 20))) - 1) * 20,
                   Math.min(usersPage, Math.max(1, Math.ceil(filteredUsers.length / 20))) * 20
                 )
-                .map((u) => (
+                .map((u) => {
+                  const uMeta = resolveCountryMeta({
+                    countryCode: u.countryCode,
+                    city: u.city,
+                    mobile: u.mobile,
+                  });
+                  return (
                 <button
                   key={u.id}
                   type="button"
@@ -850,12 +918,19 @@ export function AdminSectionUsersProviders({
                                 : 'Active'}
                       </span>
                     </div>
-                    <div className="text-[11px] text-slate-600 truncate">
-                      {u.mobile} · {u.city} · Joined {u.joinDate}
+                    <div className="text-[11px] text-slate-600 truncate flex items-center gap-1.5 mt-0.5">
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-black text-slate-800 shrink-0">
+                        <CountryFlagBadge code={uMeta.code} flag={uMeta.flag} name={uMeta.name} size={11} />
+                        <span>{uMeta.code} · {uMeta.currency}</span>
+                      </span>
+                      <span className="truncate font-mono">
+                        {formatPhoneWithCountryCode(u.mobile, uMeta.code)} · {u.city}
+                      </span>
                     </div>
                   </div>
                 </button>
-              ))
+                  );
+                })
             )}
           </div>
           <AdminPaginationBar
@@ -887,7 +962,7 @@ export function AdminSectionUsersProviders({
                       setUserPhotoZoom({
                         url: resolved,
                         title: activeUser.name,
-                        subtitle: `Customer Profile Photo · ${activeUser.mobile}`,
+                        subtitle: `Customer Profile Photo · ${formatPhoneWithCountryCode(activeUser.mobile, activeUserMeta?.code)}`,
                       });
                     }}
                     title="Open Customer Profile Photo"
@@ -909,6 +984,19 @@ export function AdminSectionUsersProviders({
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-base font-bold text-slate-950">{activeUser.name}</h3>
+                      {activeUserMeta && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[10px] font-black text-slate-800">
+                          <CountryFlagBadge
+                            code={activeUserMeta.code}
+                            flag={activeUserMeta.flag}
+                            name={activeUserMeta.name}
+                            size={12}
+                          />
+                          <span>
+                            {activeUserMeta.code} ({activeUserMeta.dialCode}) · {activeUserMeta.currency}
+                          </span>
+                        </span>
+                      )}
                       {activeUser.approvalStatus === 'active' && activeUser.autoVerified && (
                         <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-300 text-emerald-800 text-[10px] font-extrabold inline-flex items-center gap-0.5">
                           <span className="material-symbols-outlined text-[12px]">verified</span>
@@ -920,8 +1008,8 @@ export function AdminSectionUsersProviders({
                       ID: {activeUser.id} · {activeUser.email}
                     </div>
                     <div className="text-xs text-blue-700 font-semibold mt-0.5 flex flex-wrap items-center gap-2">
-                      <span>
-                        {activeUser.mobile}
+                      <span className="font-mono">
+                        {formatPhoneWithCountryCode(activeUser.mobile, activeUserMeta?.code)}
                         {activeUser.email && activeUser.email !== '—' ? ` · ${activeUser.email}` : ''}
                         {` · ${activeUser.city}`}
                       </span>
@@ -1136,7 +1224,7 @@ export function AdminSectionUsersProviders({
                 <div className="rounded-lg bg-orange-50 p-3 border border-orange-200">
                   <div className="text-[11px] font-semibold text-orange-800">Total Spent</div>
                   <div className="text-lg font-extrabold text-slate-950 tabular-nums">
-                    {formatPrice(activeUser.totalSpent)}
+                    {fmtUserAmt(activeUser.totalSpent)}
                   </div>
                 </div>
                 <div className="rounded-lg bg-red-50 p-3 border border-red-200">
@@ -1148,7 +1236,7 @@ export function AdminSectionUsersProviders({
                 <div className="rounded-lg bg-emerald-50 p-3 border border-emerald-200">
                   <div className="text-[11px] font-semibold text-emerald-800">Wallet Balance</div>
                   <div className="text-lg font-extrabold text-emerald-700 tabular-nums">
-                    {formatPrice(activeUser.walletBalance)}
+                    {fmtUserAmt(activeUser.walletBalance)}
                   </div>
                 </div>
               </div>
@@ -1171,7 +1259,7 @@ export function AdminSectionUsersProviders({
                       upsertUserOverride(activeUser, {
                         walletBalance: activeUser.walletBalance + amt,
                       });
-                      onNotify(`Added ${formatPrice(amt)} to ${activeUser.name}'s wallet.`);
+                      onNotify(`Added ${fmtUserAmt(amt)} to ${activeUser.name}'s wallet.`);
                     }}
                     className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
                   >
@@ -1184,7 +1272,7 @@ export function AdminSectionUsersProviders({
                       upsertUserOverride(activeUser, {
                         walletBalance: Math.max(0, activeUser.walletBalance - amt),
                       });
-                      onNotify(`Deducted ${formatPrice(amt)} from ${activeUser.name}'s wallet.`);
+                      onNotify(`Deducted ${fmtUserAmt(amt)} from ${activeUser.name}'s wallet.`);
                     }}
                     className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer"
                   >
@@ -1651,6 +1739,13 @@ export function AdminSectionUsersProviders({
             </div>
           </div>
         )}
+        <input
+          type="search"
+          value={provSearch}
+          onChange={(e) => setProvSearch(e.target.value)}
+          placeholder="Search Name, ID Account, Partner ID, Mobile..."
+          className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-orange-500"
+        />
         <div className="grid grid-cols-2 gap-2">
           <select
             value={provServiceFilter}
@@ -1690,6 +1785,12 @@ export function AdminSectionUsersProviders({
             )
             .map((prov) => {
             const hasExpiringDoc = prov.documents.some((d) => isDocExpiringSoon(d.expiryDate));
+            const pMeta = resolveCountryMeta({
+              countryCode: prov.countryCode || prov.registrationProfile?.countryCode,
+              city: prov.city || prov.registrationProfile?.city,
+              area: prov.area || prov.registrationProfile?.area,
+              contactNumber: prov.contactNumber,
+            });
             const displayTitle =
               prov.serviceId === 'drive' && prov.vehicleModel
                 ? `${prov.name} — ${prov.vehicleModel}`
@@ -1751,11 +1852,28 @@ export function AdminSectionUsersProviders({
                           : prov.status}
                     </span>
                   </div>
-                  <div className="text-[11px] text-slate-600 break-words whitespace-normal">
-                    {prov.originalServiceId === 'taxi' || prov.registrationProfile?.taxiDetails
-                      ? 'Taxi Service Partner'
-                      : SERVICE_TYPE_LABELS[prov.serviceId]}{' '}
-                    · {prov.city} ({prov.area})
+                  <div className="text-[11px] text-slate-600 break-words whitespace-normal flex flex-wrap items-center gap-1.5 mt-0.5">
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-black text-slate-800">
+                      <CountryFlagBadge code={pMeta.code} flag={pMeta.flag} name={pMeta.name} size={11} />
+                      <span>{pMeta.code} · {pMeta.currency}</span>
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-900 text-amber-300 font-mono text-[10px] font-black">
+                      {
+                        resolvePartnerIdAccountInfo({
+                          partnerId: prov.id,
+                          idAccountNumber: prov.idAccountNumber,
+                          idNumber: prov.registrationProfile?.idNumber,
+                          serviceId: prov.originalServiceId || prov.serviceId,
+                          countryCode: pMeta.code,
+                        }).idAccountNumber
+                      }
+                    </span>
+                    <span>
+                      {prov.originalServiceId === 'taxi' || prov.registrationProfile?.taxiDetails
+                        ? 'Taxi Service Partner'
+                        : SERVICE_TYPE_LABELS[prov.serviceId]}{' '}
+                      · {prov.city} · <span className="font-mono">{formatPhoneWithCountryCode(prov.contactNumber, pMeta.code)}</span>
+                    </span>
                   </div>
                   {hasExpiringDoc && (
                     <div className="text-[10px] text-amber-700 font-bold mt-0.5">
@@ -1810,6 +1928,30 @@ export function AdminSectionUsersProviders({
                     ? `${activeProvider.name} — ${activeProvider.vehicleModel}`
                     : activeProvider.name}
                 </h3>
+                {(() => {
+                  const idAcct = resolvePartnerIdAccountInfo({
+                    partnerId: activeProvider.id,
+                    idAccountNumber: activeProvider.idAccountNumber,
+                    idNumber: activeProvider.registrationProfile?.idNumber,
+                    serviceId: activeProvider.originalServiceId || activeProvider.serviceId,
+                    countryCode: activeProvMeta?.code || activeProvider.countryCode || 'AE',
+                  });
+                  return (
+                    <div className="flex flex-wrap items-center gap-1.5 my-1 text-[11px] font-mono">
+                      <span className="px-2 py-0.5 rounded-md bg-slate-900 text-amber-300 font-black">
+                        ID Account: {idAcct.idAccountNumber}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-800 font-bold">
+                        Partner ID: {activeProvider.id}
+                      </span>
+                      {activeProvider.registrationProfile?.idNumber && (
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-800 font-bold">
+                          ID Card: {activeProvider.registrationProfile.idNumber}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div className="text-xs text-slate-600 break-words whitespace-normal">
                   Provider Status:{' '}
                   <span
@@ -1999,12 +2141,15 @@ export function AdminSectionUsersProviders({
                     </div>
                     <div className="rounded-lg bg-white border border-slate-200 p-3">
                       <div className="text-[11px] font-bold text-slate-500 uppercase">
-                        Contact Number
+                        Contact Number ({activeProvMeta?.dialCode || '+971'})
                       </div>
-                      <div className="text-sm font-bold text-slate-950 break-all whitespace-normal mt-0.5 tabular-nums">
-                        {activeProvider.contactNumber}
+                      <div className="text-sm font-bold text-slate-950 break-all whitespace-normal mt-0.5 tabular-nums font-mono">
+                        {formatPhoneWithCountryCode(
+                          activeProvider.contactNumber,
+                          activeProvMeta?.code
+                        )}
                         {activeProvider.registrationProfile?.otpVerified && (
-                          <span className="ml-2 inline-block px-1.5 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-[10px] font-bold text-emerald-800">
+                          <span className="ml-2 inline-block px-1.5 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-[10px] font-bold font-sans text-emerald-800">
                             OTP Verified
                           </span>
                         )}
@@ -2031,14 +2176,26 @@ export function AdminSectionUsersProviders({
                     </div>
                     <div className="rounded-lg bg-white border border-slate-200 p-3">
                       <div className="text-[11px] font-bold text-slate-500 uppercase">
-                        Country / City / Area Pin &amp; Address
+                        Country / Currency / City &amp; Area
                       </div>
-                      <div className="text-sm font-semibold text-slate-900 break-words whitespace-normal mt-0.5">
-                        {activeProvider.registrationProfile?.countryName
-                          ? `${activeProvider.registrationProfile.countryName} · `
-                          : ''}
-                        {activeProvider.area}, {activeProvider.city} ({activeProvider.lat.toFixed(4)},{' '}
-                        {activeProvider.lng.toFixed(4)})
+                      <div className="text-sm font-semibold text-slate-900 break-words whitespace-normal mt-1 space-y-1">
+                        {activeProvMeta && (
+                          <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-xs font-extrabold text-slate-900">
+                            <CountryFlagBadge
+                              code={activeProvMeta.code}
+                              flag={activeProvMeta.flag}
+                              name={activeProvMeta.name}
+                              size={14}
+                            />
+                            <span>
+                              {activeProvMeta.name} ({activeProvMeta.code} · {activeProvMeta.dialCode}) · {activeProvMeta.currency}
+                            </span>
+                          </div>
+                        )}
+                        <div>
+                          {activeProvider.area}, {activeProvider.city} ({activeProvider.lat.toFixed(4)},{' '}
+                          {activeProvider.lng.toFixed(4)})
+                        </div>
                       </div>
                       {(activeProvider.registrationProfile?.fullAddress ||
                         activeProvider.registrationProfile?.shopAddress) && (
@@ -2213,8 +2370,8 @@ export function AdminSectionUsersProviders({
                             <div>
                               App Wallet:{' '}
                               <span className="font-bold text-emerald-700">
-                                Earned {formatPrice(activeProvider.totalEarning)} · Pending{' '}
-                                {formatPrice(activeProvider.pendingPayout)}
+                                Earned {fmtProvAmt(activeProvider.totalEarning)} · Pending{' '}
+                                {fmtProvAmt(activeProvider.pendingPayout)}
                               </span>
                             </div>
                             <div>
@@ -2785,7 +2942,7 @@ export function AdminSectionUsersProviders({
                                 onClick={() =>
                                   openZoom({
                                     title: item.name,
-                                    subtitle: `${formatPrice(item.price)}${item.durationLabel ? ` · ${item.durationLabel}` : ''}`,
+                                    subtitle: `${fmtProvAmt(item.price)}${item.durationLabel ? ` · ${item.durationLabel}` : ''}`,
                                     src: imgSrc,
                                     filePath: '',
                                   })
@@ -2811,7 +2968,7 @@ export function AdminSectionUsersProviders({
                                   {item.name}
                                 </button>
                                 <div className="text-xs font-extrabold text-orange-600 tabular-nums">
-                                  {formatPrice(item.price)}
+                                  {fmtProvAmt(item.price)}
                                   {item.durationLabel && (
                                     <span className="text-slate-700 font-semibold">
                                       {' '}
@@ -4093,7 +4250,7 @@ export function AdminSectionUsersProviders({
                     <div className="rounded-lg bg-orange-50 p-3 border border-orange-200">
                       <div className="text-[11px] font-bold text-orange-800">Total Earning</div>
                       <div className="text-lg font-extrabold text-orange-700 tabular-nums">
-                        {formatPrice(activeProvider.totalEarning)}
+                        {fmtProvAmt(activeProvider.totalEarning)}
                       </div>
                     </div>
                     <div className="rounded-lg bg-emerald-50 p-3 border border-emerald-200 space-y-1">
@@ -4113,6 +4270,8 @@ export function AdminSectionUsersProviders({
                       </div>
                       <InlineEditableAmount
                         value={activeProvider.pendingPayout}
+                        countryCode={activeProvMeta?.code}
+                        currencyCode={activeProvMeta?.currency}
                         valueClassName="text-lg font-extrabold text-emerald-700"
                         onSave={(nextPending) => {
                           upsertProviderRecord(activeProvider, {
@@ -4121,7 +4280,7 @@ export function AdminSectionUsersProviders({
                             pendingPayout: nextPending,
                           });
                           onNotify(
-                            `Updated ${activeProvider.name} Pending Payout to ${formatPrice(nextPending)}.`
+                            `Updated ${activeProvider.name} Pending Payout to ${fmtProvAmt(nextPending)}.`
                           );
                         }}
                       />
@@ -4167,6 +4326,8 @@ export function AdminSectionUsersProviders({
                     remainingAmount={remAmt}
                     isFullyPaid={isFullyPaid}
                     isPartiallyPaid={isPartiallyPaid}
+                    countryCode={activeProvMeta?.code}
+                    currencyCode={activeProvMeta?.currency}
                     history={activeProvider.payoutHistory ?? []}
                   />
                 </div>
@@ -4296,7 +4457,7 @@ export function AdminSectionUsersProviders({
                 onClick={() =>
                   openZoom({
                     title: serviceItemDetailModal.name,
-                    subtitle: formatPrice(serviceItemDetailModal.price),
+                    subtitle: fmtProvAmt(serviceItemDetailModal.price),
                     src:
                       serviceItemDetailModal.photos?.[0] ||
                       `/assets/services/svc_${serviceItemDetailModal.serviceId}.jpg`,
@@ -4324,7 +4485,7 @@ export function AdminSectionUsersProviders({
                 <div className="rounded-lg bg-[#F5F7FA] border border-slate-200 p-2.5">
                   <div className="text-[10px] font-bold text-slate-500 uppercase">Price</div>
                   <div className="text-sm font-extrabold text-orange-600">
-                    {formatPrice(serviceItemDetailModal.price)}
+                    {fmtProvAmt(serviceItemDetailModal.price)}
                   </div>
                 </div>
                 <div className="rounded-lg bg-[#F5F7FA] border border-slate-200 p-2.5">
@@ -4537,6 +4698,8 @@ export function AdminSectionUsersProviders({
             title: `Edit & Partial Pay — ${activeProvider.name}`,
             subtitle: `${SERVICE_TYPE_LABELS[activeProvider.serviceId]} · ${activeProvider.city}`,
             amountLabel: 'Total Payout',
+            countryCode: activeProvMeta?.code,
+            currencyCode: activeProvMeta?.currency,
             originalAmount: origAmt,
             totalAmount: totalPayable,
             paidAmount: paidAmt,
@@ -4549,7 +4712,7 @@ export function AdminSectionUsersProviders({
                 pendingPayout: nextRem,
               });
               onNotify(
-                `Updated ${activeProvider.name} Total Payout to ${formatPrice(nextTotal)} (Remaining: ${formatPrice(nextRem)}).`
+                `Updated ${activeProvider.name} Total Payout to ${fmtProvAmt(nextTotal)} (Remaining: ${fmtProvAmt(nextRem)}).`
               );
             },
             onSubmitPay: (payAmount, allowExceedTotal, note) => {
@@ -4586,8 +4749,8 @@ export function AdminSectionUsersProviders({
               });
               onNotify(
                 nextRem <= 0
-                  ? `${activeProvider.name} Payout Fully Paid (${formatPrice(payAmount)})!`
-                  : `Paid ${formatPrice(payAmount)} to ${activeProvider.name} · Remaining ${formatPrice(nextRem)}.`
+                  ? `${activeProvider.name} Payout Fully Paid (${fmtProvAmt(payAmount)})!`
+                  : `Paid ${fmtProvAmt(payAmount)} to ${activeProvider.name} · Remaining ${fmtProvAmt(nextRem)}.`
               );
               return { ok: true };
             },

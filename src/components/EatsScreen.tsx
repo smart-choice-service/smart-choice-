@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  EatsMartBottomNav,
+  type EatsMartNavTab,
+  EatsMartTopBar,
+  ProfileRiderSectionCard,
+} from './EatsMartChrome';
 import { useGlobalCurrency } from '../context/CurrencyContext';
 import { useAppTranslations } from '../utils/appTranslations';
 import { CountryItem } from '../data/countriesData';
@@ -22,6 +28,7 @@ import { getNewBusinessPromoStatus, sortWithSevenDayTop } from '../utils/newBusi
 import { usePartnerPortal } from '../utils/partnerPortalStore';
 import { openDeviceAppMicrophoneSettings } from '../utils/microphonePermission';
 import {
+  hydratePartnerRegistrationsFromServer,
   resolveAssignedPartner,
   syncCustomerAccountToServer,
 } from '../utils/realtimeOrderSync';
@@ -29,9 +36,9 @@ import { useTaxiReferralUser } from '../utils/taxiAdminStore';
 import {
   advanceFinanceOrderFlow,
   cancelFinanceOrder,
-  checkCountryPartnerAvailability,
   type CollectedPaymentType,
   completeFinanceOrderWithPayment,
+  ensureCountryPartnerAvailabilityWithServer,
   getCountryPaymentLabels,
   getCustomerBookingStatusInfo,
   getOrderPaymentBadgeType,
@@ -43,7 +50,9 @@ import {
   UNIFIED_LIVE_TRACKING_STEPS,
   useServiceFinance,
 } from '../utils/serviceFinanceStore';
-import { getCustomerOrdersCountryBanner } from '../utils/countryMatching';
+import {
+  extractCityFromText,
+} from '../utils/countryMatching';
 import { calculateDeliveryCharge, useDeliveryBoyStore } from '../utils/deliveryBoyStore';
 import { getServiceRadiusKm } from '../utils/zoneControlStore';
 import { processSuperAppCustomerPayment } from '../utils/customerWalletLedger';
@@ -54,6 +63,7 @@ import {
 } from './CustomerBookingsStatusSection';
 import { CustomerAssignedRiderCard } from './CustomerAssignedRiderCard';
 import { LiveOrderTrackingBar } from './LiveOrderTrackingBar';
+import { useOrderChatUnreadCounts } from '../utils/orderGroupChatStore';
 import { OrderGroupChatView } from './OrderGroupChatView';
 import { PartnerAccountShell } from './PartnerAccountShell';
 import {
@@ -70,6 +80,7 @@ import {
 } from './GoogleMapsWidgets';
 import type { ServiceBillData } from '../utils/pdfGenerator';
 import { ServiceInvoiceModal } from './ServiceInvoiceModal';
+import { CustomerRangeDebugBanner } from './CustomerRangeDebugBanner';
 
 interface EatsScreenProps {
   service: ServiceItem;
@@ -131,10 +142,18 @@ export function EatsScreen({
         !o.countryCode ||
         o.countryCode.toUpperCase() === selectedCountry.code.toUpperCase())
   );
+  const { totalUnread: eatsUnreadChatCount } = useOrderChatUnreadCounts(
+    'customer',
+    session.customer?.id || session.customer?.email || 'customer',
+    'eats',
+    { fallbackOrderIds: eatsOrders.map((o) => o.id) }
+  );
 
   const [isFrameLoaded, setIsFrameLoaded] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+  const [profileModalMode, setProfileModalMode] = useState<'wallet' | 'profile'>('profile');
+  const [eatsSearchQuery, setEatsSearchQuery] = useState('');
   const [isGroupChatOpen, setIsGroupChatOpen] = useState(false);
   const [eatsChatOrderId, setEatsChatOrderId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<BookingStatusFilter>('all');
@@ -401,8 +420,13 @@ export function EatsScreen({
   }, []);
 
   useEffect(() => {
+    void hydratePartnerRegistrationsFromServer({ summary: true });
+  }, []);
+
+  useEffect(() => {
     const seenBridgeIds = new Set<string>();
-    const onMsg = (ev: MessageEvent) => {
+    const pendingBridgeIds = new Set<string>();
+    const onMsg = async (ev: MessageEvent) => {
       if (!ev.data || typeof ev.data !== 'object') return;
       if (ev.data.type === 'SC_EATS_BACK_HANDLED') {
         if (eatsBackTimerRef.current) {
@@ -479,11 +503,39 @@ export function EatsScreen({
           address?: string;
         };
         const ordId = (rawOrder.id || `EB-${Math.floor(1000 + Math.random() * 8999)}`).replace(/^#/, '');
-        if (seenBridgeIds.has(ordId)) return;
-        seenBridgeIds.add(ordId);
+        if (seenBridgeIds.has(ordId) || pendingBridgeIds.has(ordId)) return;
 
         const amt = Number(rawOrder.amount || 0);
         if (!Number.isFinite(amt) || amt <= 0) return;
+
+        pendingBridgeIds.add(ordId);
+        let availability: Awaited<ReturnType<typeof ensureCountryPartnerAvailabilityWithServer>>;
+        try {
+          availability = await ensureCountryPartnerAvailabilityWithServer({
+            serviceId: 'eats',
+            countryCode: session.customer?.countryCode || selectedCountry.code,
+            address: rawOrder.address,
+            customerLat: eatsCustomerCoords?.lat,
+            customerLng: eatsCustomerCoords?.lng,
+            distanceKm:
+              ((rawOrder as { fulfillmentType?: string }).fulfillmentType === 'pickup'
+                ? 'pickup'
+                : fulfillmentType) === 'pickup'
+                ? 0
+                : typeof (rawOrder as { distanceKm?: number }).distanceKm === 'number'
+                  ? Number((rawOrder as { distanceKm?: number }).distanceKm)
+                  : deliveryDistanceKm,
+            preferredPartnerId: rawOrder.restaurantId,
+            preferredPartnerName: rawOrder.restaurantName || restaurantName || 'Restaurant Partner',
+          });
+        } finally {
+          pendingBridgeIds.delete(ordId);
+        }
+        if (!availability.matched) {
+          onOrderConfirmed(availability.message);
+          return;
+        }
+        seenBridgeIds.add(ordId);
 
         const chosenCustomer =
           session.customer?.name ||
@@ -498,20 +550,6 @@ export function EatsScreen({
           typeof (rawOrder as { distanceKm?: number }).distanceKm === 'number'
             ? Number((rawOrder as { distanceKm?: number }).distanceKm)
             : deliveryDistanceKm;
-        const availability = checkCountryPartnerAvailability({
-          serviceId: 'eats',
-          countryCode: session.customer?.countryCode || selectedCountry.code,
-          address: rawOrder.address,
-          customerLat: eatsCustomerCoords?.lat,
-          customerLng: eatsCustomerCoords?.lng,
-          distanceKm: orderFulfillment === 'pickup' ? 0 : rawDistKm,
-          preferredPartnerId: rawOrder.restaurantId,
-          preferredPartnerName: rawOrder.restaurantName || restaurantName || 'Restaurant Partner',
-        });
-        if (!availability.matched) {
-          onOrderConfirmed(availability.message);
-          return;
-        }
 
         const resolvedEatsPartner = resolveAssignedPartner({
           serviceId: 'eats',
@@ -561,7 +599,7 @@ export function EatsScreen({
           paymentMethod: rawOrder.paymentMethod || paymentMethod || 'Card',
           countryCode: availability.countryCode,
           orderCountry: availability.orderCountry,
-          orderCity: resolvedEatsPartner.partnerCity ?? availability.partnerCity,
+          orderCity: extractCityFromText(rawOrder.address, availability.countryCode) || undefined,
           vehicleType: deliveryVehicleType || undefined,
           vehicleLabel:
             deliveryVehicleType === 'bike'
@@ -571,6 +609,7 @@ export function EatsScreen({
                 : undefined,
           customerLat: eatsCustomerCoords?.lat,
           customerLng: eatsCustomerCoords?.lng,
+          hasExplicitLocation: Boolean(eatsCustomerCoords),
           fulfillmentType: orderFulfillment,
           deliveryCharge: orderDeliveryFee,
           distanceKm: orderFulfillment === 'delivery' ? deliveryDistanceKm : 0,
@@ -603,7 +642,7 @@ export function EatsScreen({
         }
 
         onOrderConfirmed(
-          `EATS #${rec.id} sent to ${rec.partnerName} (OTP: ${rec.deliveryOtp}) · Total ${formatPrice(rec.amount)}`
+          `EATS #${rec.id} sent to ${rec.partnerName} · Total ${formatPrice(rec.amount)}`
         );
       }
     };
@@ -656,7 +695,7 @@ export function EatsScreen({
     setEatsOrderBusy(true);
     try {
       await new Promise((r) => setTimeout(r, 140));
-      const availability = checkCountryPartnerAvailability({
+      const availability = await ensureCountryPartnerAvailabilityWithServer({
         serviceId: 'eats',
         countryCode: session.customer?.countryCode || selectedCountry.code,
         customerLat: eatsCustomerCoords?.lat,
@@ -672,6 +711,7 @@ export function EatsScreen({
       const preOrderId = `EAT-${Math.floor(1000 + Math.random() * 8999)}`;
       const walletRes = processSuperAppCustomerPayment({
         serviceLabel: 'EATS',
+        serviceScope: 'eats',
         orderId: preOrderId,
         amount: amt,
         paymentMethod,
@@ -704,7 +744,7 @@ export function EatsScreen({
         paymentMethod,
         countryCode: availability.countryCode,
         orderCountry: availability.orderCountry,
-        orderCity: resolvedEatsPartner.partnerCity ?? availability.partnerCity,
+        orderCity: undefined,
         vehicleType: deliveryVehicleType || undefined,
         vehicleLabel:
           deliveryVehicleType === 'bike'
@@ -714,6 +754,7 @@ export function EatsScreen({
               : undefined,
         customerLat: eatsCustomerCoords?.lat,
         customerLng: eatsCustomerCoords?.lng,
+        hasExplicitLocation: Boolean(eatsCustomerCoords),
         fulfillmentType,
         deliveryCharge: eatsDeliveryFee,
         distanceKm: fulfillmentType === 'delivery' ? deliveryDistanceKm : 0,
@@ -745,8 +786,8 @@ export function EatsScreen({
       setTimeout(() => setEatsOrderSuccess(false), 1800);
       onOrderConfirmed(
         walletRes.mode === 'wallet_debit'
-          ? `EATS #${rec.id} placed (OTP: ${rec.deliveryOtp}) · Deducted ${formatPrice(rec.amount)} from Smart Choice Wallet`
-          : `EATS #${rec.id} placed (OTP: ${rec.deliveryOtp}) · Total ${formatPrice(rec.amount)}`
+          ? `EATS #${rec.id} placed · Deducted ${formatPrice(rec.amount)} from Smart Choice Wallet`
+          : `EATS #${rec.id} placed · Total ${formatPrice(rec.amount)}`
       );
     } finally {
       eatsOrderLockRef.current = false;
@@ -767,101 +808,71 @@ export function EatsScreen({
     );
   }
 
+  const activeEatsNavTab: EatsMartNavTab = isGroupChatOpen
+    ? 'chat'
+    : isDrawerOpen
+      ? 'bookings'
+      : isProfileModalOpen
+        ? profileModalMode === 'wallet'
+          ? 'wallet'
+          : 'profile'
+        : 'home';
+
+  const handleSelectEatsNavTab = (tab: EatsMartNavTab) => {
+    if (tab === 'home') {
+      setIsDrawerOpen(false);
+      setIsGroupChatOpen(false);
+      setIsProfileModalOpen(false);
+      setShowTopEatsMap(false);
+      return;
+    }
+    if (tab === 'bookings') {
+      setIsGroupChatOpen(false);
+      setIsProfileModalOpen(false);
+      setShowTopEatsMap(false);
+      setIsDrawerOpen(true);
+      return;
+    }
+    if (tab === 'wallet') {
+      setIsDrawerOpen(false);
+      setIsGroupChatOpen(false);
+      setShowTopEatsMap(false);
+      setProfileModalMode('wallet');
+      setIsProfileModalOpen(true);
+      return;
+    }
+    if (tab === 'chat') {
+      setIsDrawerOpen(false);
+      setIsProfileModalOpen(false);
+      setShowTopEatsMap(false);
+      setEatsChatOrderId(eatsOrders[0]?.id || null);
+      setIsGroupChatOpen(true);
+      return;
+    }
+    setIsDrawerOpen(false);
+    setIsGroupChatOpen(false);
+    setShowTopEatsMap(false);
+    setProfileModalMode('profile');
+    setIsProfileModalOpen(true);
+  };
+
   return (
-    <div className="h-[100dvh] w-full flex flex-col bg-white text-on-surface overflow-hidden relative">
-      {/* Inline Top Header with Back Button + Country Strip + Actions */}
-      <header className="sticky top-0 z-40 px-2.5 py-1.5 bg-emerald-50 border-b border-emerald-200 text-emerald-900 text-[11px] font-bold flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={handleEatsTopBackButton}
-            aria-label="Back to Menu"
-            className="h-7 px-2.5 rounded-lg bg-[#050d25] hover:bg-slate-800 text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs transition-colors cursor-pointer shrink-0"
-          >
-            <span className="material-symbols-outlined text-[15px]">arrow_back</span>
-            <span>Back</span>
-          </button>
-          <span className="truncate hidden sm:inline">
-            {getCustomerOrdersCountryBanner(session.customer?.countryCode || selectedCountry.code)}
-          </span>
-        </div>
-        <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar shrink">
-          <button
-            type="button"
-            onClick={() =>
-              setFulfillmentType((prev) => (prev === 'delivery' ? 'pickup' : 'delivery'))
-            }
-            className={`px-2 py-0.5 rounded-lg border text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-              fulfillmentType === 'delivery'
-                ? 'bg-amber-400 border-amber-500 text-black'
-                : 'bg-white border-emerald-300 text-emerald-900'
-            }`}
-          >
-            <span className="material-symbols-outlined text-[13px]">
-              {fulfillmentType === 'delivery' ? 'delivery_dining' : 'storefront'}
-            </span>
-            <span>
-              {fulfillmentType === 'delivery'
-                ? `Rider (${formatPrice(calculateDeliveryCharge(deliveryDistanceKm))})`
-                : 'Pickup (Free)'}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setIsProfileModalOpen(true)}
-            className="px-2 py-0.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-900 hover:bg-indigo-100 text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors"
-          >
-            <span className="material-symbols-outlined text-[13px] text-indigo-600">
-              qr_code_2
-            </span>
-            <span>Profile &amp; QR</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setEatsChatOrderId(eatsOrders[0]?.id || null);
-              setIsGroupChatOpen(true);
-            }}
-            className="px-2 py-0.5 rounded-lg border border-orange-300 bg-orange-50 text-orange-800 hover:bg-orange-100 text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors"
-          >
-            <span className="material-symbols-outlined text-[13px] text-[#FF6B35]">
-              forum
-            </span>
-            <span>Group Chat</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowTopEatsMap((v) => !v)}
-            className={`px-2 py-0.5 rounded-lg border text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-              showTopEatsMap
-                ? 'bg-slate-900 border-slate-900 text-white'
-                : 'bg-white border-emerald-300 text-emerald-800 hover:bg-emerald-100'
-            }`}
-          >
-            <span className="material-symbols-outlined text-[13px] text-[#FF6B35]">
-              location_on
-            </span>
-            <span>{showTopEatsMap ? 'Hide Map' : 'Live Map'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setIsDrawerOpen((v) => !v)}
-            className={`px-2 py-0.5 rounded-lg border text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors ${
-              isDrawerOpen
-                ? 'bg-slate-900 border-slate-900 text-white'
-                : 'bg-white border-orange-300 text-orange-900 hover:bg-orange-50'
-            }`}
-          >
-            <span className="material-symbols-outlined text-[13px] text-[#FF6B35]">
-              receipt_long
-            </span>
-            <span>Orders ({eatsOrders.length})</span>
-          </button>
-          <span className="text-[10px] font-mono bg-white border border-emerald-200 px-1.5 py-0.5 rounded shrink-0">
-            {selectedCountry.flag} {selectedCountry.code}
-          </span>
-        </div>
-      </header>
+    <div className="h-[100dvh] w-full flex flex-col bg-white text-on-surface overflow-hidden relative pb-16">
+      {/* Clean Unified Top Bar: Menu, Title, Search only */}
+      <EatsMartTopBar
+        currentServiceId="eats"
+        title="SMART CHOICE EATS"
+        onGoHome={handleEatsTopBackButton}
+        searchQuery={eatsSearchQuery}
+        onSearchChange={(q) => {
+          setEatsSearchQuery(q);
+          iframeRef.current?.contentWindow?.postMessage(
+            { type: 'SC_EATS_SEARCH', query: q },
+            '*'
+          );
+        }}
+        searchPlaceholder="Search Food, Restaurants, Biryani, Pizza..."
+      />
 
       {showTopEatsMap && (() => {
         const centerCoords = resolveEntityCoords({
@@ -1293,6 +1304,15 @@ export function EatsScreen({
                         )}
                       </button>
                     </div>
+                    <CustomerRangeDebugBanner
+                      serviceId="eats"
+                      countryCode={session.customer?.countryCode || selectedCountry.code}
+                      lat={eatsCustomerCoords?.lat}
+                      lng={eatsCustomerCoords?.lng}
+                      distanceKm={fulfillmentType === 'pickup' ? 0 : deliveryDistanceKm}
+                      preferredPartnerName={restaurantName.trim() || 'Restaurant Partner'}
+                      theme="light"
+                    />
                   </form>
 
                   {/* EATS Bookings & Live Status Filter Tabs + List */}
@@ -1338,11 +1358,6 @@ export function EatsScreen({
                                 <span className="ml-2 px-2 py-0.5 rounded bg-orange-100 text-orange-800 font-bold text-[10px]">
                                   {ord.paymentMethod}
                                 </span>
-                                {ord.deliveryOtp && !statusInfo.isCancelled && (
-                                  <span className="ml-2 px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-extrabold text-[10px]">
-                                    OTP: {ord.deliveryOtp}
-                                  </span>
-                                )}
                                 <span className="ml-2 px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-bold text-[10px]">
                                   {ord.fulfillmentType === 'pickup'
                                     ? 'Pickup by Customer'
@@ -1573,7 +1588,7 @@ export function EatsScreen({
                       <span className="material-symbols-outlined text-[18px] text-[#FF6B35]">
                         forum
                       </span>
-                      <span>EATS Order Group Chat (Customer · Restaurant · Delivery Boy)</span>
+                      <span>Order Chat</span>
                     </div>
                     <button
                       type="button"
@@ -1644,12 +1659,38 @@ export function EatsScreen({
         serviceTitle={service.title}
         session={session}
         onNotify={onOrderConfirmed}
+        viewMode={profileModalMode}
+        headerTitle={
+          profileModalMode === 'wallet'
+            ? 'SMART CHOICE EATS — Wallet'
+            : 'SMART CHOICE EATS — Profile'
+        }
+        profileTopSection={
+          <ProfileRiderSectionCard
+            memberName={customerName || session.customer?.name || 'Smart Choice Member'}
+            memberId={session.customer?.id}
+            riderFeeLabel={formatPrice(calculateDeliveryCharge(deliveryDistanceKm))}
+            fulfillmentType={fulfillmentType}
+            onToggleFulfillment={() =>
+              setFulfillmentType((prev) => (prev === 'delivery' ? 'pickup' : 'delivery'))
+            }
+            onOpenWallet={() => setProfileModalMode('wallet')}
+          />
+        }
       />
       <ServiceInvoiceModal
         open={Boolean(invoiceBill)}
         onClose={() => setInvoiceBill(null)}
         bill={invoiceBill}
         onNotify={onOrderConfirmed}
+      />
+      {/* Unified 5-Item Bottom Navigation: Home | Bookings | Wallet | Chat | Profile */}
+      <EatsMartBottomNav
+        activeTab={activeEatsNavTab}
+        onSelectTab={handleSelectEatsNavTab}
+        bookingsCount={eatsOrders.length}
+        unreadChatCount={eatsUnreadChatCount}
+        ariaLabel="SMART CHOICE EATS Navigation"
       />
     </div>
   );

@@ -14,6 +14,7 @@ import {
 } from '../utils/authStorage';
 import { normalizePartnerServiceKey } from '../utils/countryMatching';
 import { clearRecaptchaVerifier, sendRealPhoneOtp, verifyRealPhoneOtp } from '../utils/phoneOtpAuth';
+import { sendFirebaseEmailPasswordReset } from '../firebase';
 import {
   hydrateCustomersFromServer,
   hydratePartnerRegistrationsFromServer,
@@ -56,6 +57,7 @@ export function ForgotPasswordModal({
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [emailResetSentTo, setEmailResetSentTo] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const otpRefs = useRef<Array<HTMLInputElement | null>>([]);
@@ -80,6 +82,7 @@ export function ForgotPasswordModal({
     setShowNewPassword(false);
     setShowConfirmPassword(false);
     setErrorMsg(null);
+    setEmailResetSentTo(null);
     setBusy(false);
     return () => {
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
@@ -134,13 +137,23 @@ export function ForgotPasswordModal({
     try {
       const canonicalServiceId = normalizePartnerServiceKey(serviceId ?? '');
       const trimmedInput = mobile.trim();
-      const isEmailEntry = !isCustomer && trimmedInput.includes('@');
+      const isEmailEntry = trimmedInput.includes('@');
       const hasIntlPrefix =
         !isEmailEntry && (trimmedInput.startsWith('+') || trimmedInput.startsWith('00'));
       const lookupCountry =
         (hasIntlPrefix ? inferCountryFromPhone(trimmedInput) : null) ??
         country ??
         DEFAULT_COUNTRY;
+
+      if (isEmailEntry) {
+        const emailResetRes = await sendFirebaseEmailPasswordReset(trimmedInput);
+        if (!emailResetRes.ok) {
+          setErrorMsg(emailResetRes.error || 'Could not send Gmail password reset link.');
+          return;
+        }
+        setEmailResetSentTo(trimmedInput.toLowerCase());
+        return;
+      }
 
       let serverRegisteredPhone = '';
       let check:
@@ -447,9 +460,7 @@ export function ForgotPasswordModal({
 
                   <div className="space-y-1">
                     <label htmlFor="resetMobileInput" className="block text-xs font-semibold text-[#333333]">
-                      {isCustomer
-                        ? at.step1EnterMobile
-                        : at.step1EnterMobileOrEmail}
+                      {at.step1EnterMobileOrEmail}
                     </label>
                     <div className="flex items-stretch gap-2">
                       <CountrySelector
@@ -481,8 +492,8 @@ export function ForgotPasswordModal({
                       <input
                         id="resetMobileInput"
                         name="sc-reset-mobile"
-                        type={isCustomer ? 'tel' : 'text'}
-                        inputMode={isCustomer ? 'tel' : 'email'}
+                        type="text"
+                        inputMode="email"
                         autoComplete="one-time-code"
                         data-lpignore="true"
                         data-form-type="other"
@@ -490,8 +501,9 @@ export function ForgotPasswordModal({
                         onChange={(e) => {
                           setMobile(e.target.value);
                           setErrorMsg(null);
+                          setEmailResetSentTo(null);
                         }}
-                        placeholder={isCustomer ? at.enterMobileNumber : at.mobileOrEmailLabel}
+                        placeholder={at.mobileOrEmailLabel}
                         className={`flex-1 min-w-0 bg-[#F5F5F5] border border-[#E0E0E0] rounded-xl px-3 py-2.5 text-xs text-[#000000] placeholder-[#777777] focus:outline-none ${focusBorderClass}`}
                       />
                     </div>
@@ -499,6 +511,15 @@ export function ForgotPasswordModal({
                 </>
               );
             })()}
+
+            {emailResetSentTo && (
+              <div className="text-xs py-2.5 px-3 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-900 font-medium space-y-1">
+                <div className="font-bold">Password reset email sent to {emailResetSentTo}</div>
+                <p className="text-[11px] text-emerald-800">
+                  Check your Gmail inbox (and Spam folder), open the link to set your new password, then sign in with your Gmail and new password.
+                </p>
+              </div>
+            )}
 
             {displayError && (
               <div className="text-xs py-2 px-3 rounded-lg bg-red-50 border border-red-300 text-red-900 font-medium">
@@ -514,8 +535,16 @@ export function ForgotPasswordModal({
               className={`w-full h-11 text-xs sm:text-sm font-bold rounded-xl shadow-lg flex items-center justify-center gap-1.5 transition-all active:scale-[0.98] cursor-pointer disabled:opacity-60 ${accentBtnClass}`}
               style={{ fontFamily: 'Space Grotesk, sans-serif' }}
             >
-              <span>{busy ? at.checkingAccount : at.sendOtpBtn}</span>
-              <span className="material-symbols-outlined text-[18px]">sms</span>
+              <span>
+                {busy
+                  ? at.checkingAccount
+                  : mobile.includes('@')
+                    ? 'Send Reset Link to Gmail'
+                    : at.sendOtpBtn}
+              </span>
+              <span className="material-symbols-outlined text-[18px]">
+                {mobile.includes('@') ? 'mail' : 'sms'}
+              </span>
             </button>
           </form>
         )}

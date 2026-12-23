@@ -1,0 +1,52 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "smartchoiceservice.app",
+      "sha256_cert_fingerprints": [
+        "1D:BA:04:9B:52:3C:3A:0A:E7:80:0D:BB:9B:BF:01:C1:69:A3:DB:26:98:6D:E1:59:16:E9:2C:1F:FD:10:9E:54"
+      ]
+    }
+  },
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "app.smartchoiceservice",
+      "sha256_cert_fingerprints": [
+        "1D:BA:04:9B:52:3C:3A:0A:E7:80:0D:BB:9B:BF:01:C1:69:A3:DB:26:98:6D:E1:59:16:E9:2C:1F:FD:10:9E:54"
+      ]
+    }
+  },
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.smartchoiceservice.app",
+      "sha256_cert_fingerprints": [
+        "1D:BA:04:9B:52:3C:3A:0A:E7:80:0D:BB:9B:BF:01:C1:69:A3:DB:26:98:6D:E1:59:16:E9:2C:1F:FD:10:9E:54"
+      ]
+    }
+  },
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.smartchoice.services",
+      "sha256_cert_fingerprints": [
+        "1D:BA:04:9B:52:3C:3A:0A:E7:80:0D:BB:9B:BF:01:C1:69:A3:DB:26:98:6D:E1:59:16:E9:2C:1F:FD:10:9E:54"
+      ]
+    }
+  },
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "app.run.europe_west2.ais_pre_2li6yb5clvvu3cag6htyny_281598140875.twa",
+      "sha256_cert_fingerprints": [
+        "1D:BA:04:9B:52:3C:3A:0A:E7:80:0D:BB:9B:BF:01:C1:69:A3:DB:26:98:6D:E1:59:16:E9:2C:1F:FD:10:9E:54"
+      ]
+    }
+  }
+]
